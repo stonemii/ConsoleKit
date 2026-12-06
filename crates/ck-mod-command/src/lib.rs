@@ -117,6 +117,90 @@ fn strip_ansi(line: &str) -> String {
     out.trim_end().to_string()
 }
 
+/// 展开环境变量值里的引用。
+///
+/// 支持三种写法（Windows 习惯 / 通用花括号 / POSIX 裸变量）：
+/// - `%JAVA_HOME%\bin`、`${JAVA_HOME}/bin`、`$JAVA_HOME/bin`
+///
+/// 解析顺序：本环境里同名变量 → 系统环境 → 都没有就**原样保留**（`%FOO%` 留在值里是可见的，
+/// 比悄悄变成空串好排查）。
+/// 引用自己（`PATH=%JAVA_HOME%\bin;%PATH%` 里的第二个 PATH）取系统原值，即"追加"语义。
+/// `depth` 防止 A→B→A 互相引用时无限递归。
+fn render_env_value(
+    raw: &str,
+    key: &str,
+    vars: &std::collections::BTreeMap<String, String>,
+    depth: u8,
+    ambient: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    if depth == 0 {
+        return raw.to_string();
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        // %NAME%
+        if c == '%' {
+            if let Some(len) = chars[i + 1..].iter().position(|&x| x == '%') {
+                let name: String = chars[i + 1..i + 1 + len].iter().collect();
+                if is_env_name(&name) {
+                    out.push_str(&resolve_env_name(&name, key, vars, depth, ambient));
+                    i += len + 2;
+                    continue;
+                }
+            }
+        }
+        // ${NAME}
+        if c == '$' && chars.get(i + 1) == Some(&'{') {
+            if let Some(len) = chars[i + 2..].iter().position(|&x| x == '}') {
+                let name: String = chars[i + 2..i + 2 + len].iter().collect();
+                if !name.is_empty() {
+                    out.push_str(&resolve_env_name(&name, key, vars, depth, ambient));
+                    i += len + 3;
+                    continue;
+                }
+            }
+        }
+        // $NAME（POSIX 裸写法）
+        if c == '$' && chars.get(i + 1).is_some_and(|x| x.is_ascii_alphabetic() || *x == '_') {
+            let mut j = i + 1;
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            let name: String = chars[i + 1..j].iter().collect();
+            out.push_str(&resolve_env_name(&name, key, vars, depth, ambient));
+            i = j;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn is_env_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn resolve_env_name(
+    name: &str,
+    key: &str,
+    vars: &std::collections::BTreeMap<String, String>,
+    depth: u8,
+    ambient: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    // 引用自己 = 系统原有值（PATH 追加）
+    if name.eq_ignore_ascii_case(key) {
+        return ambient(name).unwrap_or_else(|| format!("%{name}%"));
+    }
+    if let Some((k, v)) = vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+        return render_env_value(v, k, vars, depth - 1, ambient);
+    }
+    ambient(name).unwrap_or_else(|| format!("%{name}%"))
+}
+
 /// fetch_item 的返回：name / body / workdir / shell / envProfileId / terminal
 type ItemTuple = (String, String, String, String, Option<i64>, String);
 
@@ -336,8 +420,20 @@ impl CommandHandle {
         let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
             return Vec::new();
         };
-        map.into_iter()
+        let vars: std::collections::BTreeMap<String, String> = map
+            .into_iter()
             .filter_map(|(k, v)| v.as_str().map(|sv| (k, sv.to_string())))
+            .collect();
+        // 值里可以引用别的变量：`%JAVA_HOME%\bin;%PATH%` / `${JAVA_HOME}/bin:${PATH}`。
+        // 引用「自己」（PATH 里的 %PATH%）取的是系统原有的值 —— 这才是"追加"的正确写法，
+        // 否则用户只能手抄一遍完整 PATH。
+        vars.iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    render_env_value(v, k, &vars, 4, &|name| std::env::var(name).ok()),
+                )
+            })
             .collect()
     }
 
@@ -1212,6 +1308,64 @@ mod tests {
     use super::*;
     use ck_kernel::ModuleRegistry;
     use std::sync::mpsc;
+
+    /// 环境变量值的引用展开：%VAR% / ${VAR} / $VAR，引用自己取系统原值（追加语义）
+    #[test]
+    fn env_value_reference_expansion() {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("JAVA_HOME".to_string(), "C:\\jdk".to_string());
+        vars.insert("PATH".to_string(), "%JAVA_HOME%\\bin;%PATH%".to_string());
+        vars.insert(
+            "CLASSPATH".to_string(),
+            ".;%JAVA_HOME%\\lib\\tools.jar".to_string(),
+        );
+        let ambient = |n: &str| match n {
+            "PATH" => Some("C:\\Windows".to_string()),
+            "HOME" => Some("/home/lei".to_string()),
+            _ => None,
+        };
+
+        // 引用别的变量 + 引用自己 = 追加
+        assert_eq!(
+            render_env_value("%JAVA_HOME%\\bin;%PATH%", "PATH", &vars, 4, &ambient),
+            "C:\\jdk\\bin;C:\\Windows"
+        );
+        // 只有被引用的变量需要展开时也能展开（不要求顺序）
+        assert_eq!(
+            render_env_value(".;%JAVA_HOME%\\lib\\tools.jar", "CLASSPATH", &vars, 4, &ambient),
+            ".;C:\\jdk\\lib\\tools.jar"
+        );
+        // POSIX 两种写法
+        assert_eq!(
+            render_env_value("${JAVA_HOME}/bin:${PATH}", "PATH", &vars, 4, &ambient),
+            "C:\\jdk/bin:C:\\Windows"
+        );
+        assert_eq!(
+            render_env_value("$HOME/proj", "PYTHONPATH", &vars, 4, &ambient),
+            "/home/lei/proj"
+        );
+        // 解析不到的变量原样保留（可见才好排查，而不是悄悄变空串）
+        assert_eq!(
+            render_env_value("%NOPE%\\a", "X", &vars, 4, &ambient),
+            "%NOPE%\\a"
+        );
+        // 纯文本不动
+        assert_eq!(
+            render_env_value("--max-old-space-size=4096", "NODE_OPTIONS", &vars, 4, &ambient),
+            "--max-old-space-size=4096"
+        );
+    }
+
+    /// 互相引用不能无限递归（depth 截断后原样返回）
+    #[test]
+    fn env_value_recursion_is_bounded() {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("A".to_string(), "%B%".to_string());
+        vars.insert("B".to_string(), "%A%".to_string());
+        let ambient = |_: &str| None;
+        let out = render_env_value("%A%", "C", &vars, 4, &ambient);
+        assert!(out.len() < 64, "不应无限展开：{out}");
+    }
 
     fn setup() -> (Arc<KernelDb>, Arc<EventBus>, ModuleRegistry) {
         let db = Arc::new(KernelDb::open_in_memory().unwrap());

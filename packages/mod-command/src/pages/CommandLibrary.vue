@@ -6,12 +6,14 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PageHeader, FilterBar, ConfirmDialog, CloseButton } from '@ck/ui'
+import { usePlatform } from '@ck/kernel'
 import { useCommandStore } from '../store'
 import type { CommandRow } from '../store'
 
 const router = useRouter()
 const route = useRoute()
 const store = useCommandStore()
+const { isMac } = usePlatform()
 
 /** 分类 pill：全部 + 后端分类表（可增删改） */
 const categories = computed(() => ['全部', ...store.categories.map((c) => c.name)])
@@ -59,6 +61,15 @@ function openEnvNew() {
   envEdit.value = { name: '', rows: [{ k: '', v: '' }] }
 }
 
+/** 列表里显示"几个变量"，不要把整串 JSON 摊出来 */
+function envVarCount(vars: string): number {
+  try {
+    return Object.keys(JSON.parse(vars) as Record<string, string>).length
+  } catch {
+    return 0
+  }
+}
+
 function openEnvEdit(p: { id: number; name: string; vars: string }) {
   let rows: EnvPair[] = []
   try {
@@ -73,18 +84,6 @@ function openEnvEdit(p: { id: number; name: string; vars: string }) {
 
 function addEnvRow() {
   envEdit.value?.rows.push({ k: '', v: '' })
-}
-
-/** 预设只补 KEY（VALUE 留给用户填）；已存在的在界面上置灰 */
-function addEnvPreset(key: string) {
-  const rows = envEdit.value?.rows
-  if (!rows) return
-  if (rows.some((r) => r.k.trim().toUpperCase() === key)) return
-  rows.push({ k: key, v: '' })
-}
-
-function envPresetUsed(key: string): boolean {
-  return (envEdit.value?.rows ?? []).some((r) => r.k.trim().toUpperCase() === key)
 }
 
 function removeEnvRow(i: number) {
@@ -148,14 +147,150 @@ const paramValues = ref<Record<string, string>>({})
 /** 参数占位帮助卡 */
 const paramHelp = ref(false)
 
-/** 常见环境变量预设：点一下只补 KEY，VALUE 留给用户填 */
-const ENV_PRESETS = [
-  { k: 'JAVA_HOME', hint: 'JDK 安装目录，如 C:\Program Files\Java\jdk-21' },
-  { k: 'MAVEN_HOME', hint: 'Maven 目录，供 mvn 脚本引用' },
-  { k: 'NODE_OPTIONS', hint: '如 --max-old-space-size=4096' },
-  { k: 'PYTHONPATH', hint: '额外模块搜索路径' },
-  { k: 'PATH', hint: '想要追加还是覆盖？建议完整写出目标值' },
+/**
+ * 常见场景：一个场景 = 一组必须配齐的变量 + 可照着改的示例值。
+ * 单变量清单的问题是「知道 JAVA_HOME 要填，但不知道还要配 PATH」，
+ * 场景化以后点一下就把这一套填好，用户只负责把路径改成本机的。
+ */
+type EnvVarSpec = { k: string; win: string; posix: string; note: string }
+type EnvScenario = { id: string; label: string; desc: string; vars: EnvVarSpec[] }
+
+const ENV_SCENARIOS: EnvScenario[] = [
+  {
+    id: 'java',
+    label: 'Java 开发',
+    desc: 'javac / java 能在命令行直接跑，Maven、Gradle 项目也依赖这套',
+    vars: [
+      {
+        k: 'JAVA_HOME',
+        win: 'C:\\Program Files\\Java\\jdk-21',
+        posix: '/Library/Java/JavaVirtualMachines/jdk-21.jdk/Contents/Home',
+        note: 'JDK 根目录（不含 bin），改成你本机的安装路径',
+      },
+      {
+        k: 'PATH',
+        win: '%JAVA_HOME%\\bin;%PATH%',
+        posix: '${JAVA_HOME}/bin:${PATH}',
+        note: '把 JDK 的 bin 追加到 PATH；%PATH% / ${PATH} 指系统原有值',
+      },
+      {
+        k: 'CLASSPATH',
+        win: '.;%JAVA_HOME%\\lib\\tools.jar',
+        posix: '.:${JAVA_HOME}/lib/tools.jar',
+        note: 'JDK 9+ 基本不需要；老项目 / 教学环境才配',
+      },
+    ],
+  },
+  {
+    id: 'node',
+    label: 'Node 前端',
+    desc: '大项目构建常缺内存、或要走国内镜像',
+    vars: [
+      {
+        k: 'NODE_OPTIONS',
+        win: '--max-old-space-size=4096',
+        posix: '--max-old-space-size=4096',
+        note: '放开 Node 的内存上限，Vite/webpack 大项目常见 OOM 用这个',
+      },
+      {
+        k: 'NPM_CONFIG_REGISTRY',
+        win: 'https://registry.npmmirror.com',
+        posix: 'https://registry.npmmirror.com',
+        note: '换成国内镜像；不需要就删掉这一行',
+      },
+    ],
+  },
+  {
+    id: 'python',
+    label: 'Python 开发',
+    desc: '主要治 Windows 下的中文乱码与编码问题',
+    vars: [
+      { k: 'PYTHONUTF8', win: '1', posix: '1', note: '让 Python 默认按 UTF-8 读写文件' },
+      {
+        k: 'PYTHONIOENCODING',
+        win: 'utf-8',
+        posix: 'utf-8',
+        note: '控制台输出编码，配合上一项防中文乱码',
+      },
+      {
+        k: 'PYTHONPATH',
+        win: 'C:\\proj\\src',
+        posix: '${HOME}/proj/src',
+        note: '额外的模块搜索路径，改成你自己的源码目录',
+      },
+    ],
+  },
+  {
+    id: 'maven',
+    label: 'Maven',
+    desc: 'mvn 不在 PATH、或想指定某一份 Maven',
+    vars: [
+      {
+        k: 'MAVEN_HOME',
+        win: 'C:\\Program Files\\apache-maven-3.9.9',
+        posix: '${HOME}/.sdkman/candidates/maven/current',
+        note: 'Maven 安装目录',
+      },
+      {
+        k: 'PATH',
+        win: '%MAVEN_HOME%\\bin;%PATH%',
+        posix: '${MAVEN_HOME}/bin:${PATH}',
+        note: '把 mvn 命令加进 PATH',
+      },
+    ],
+  },
+  {
+    id: 'proxy',
+    label: 'HTTP 代理',
+    desc: '命令行里 npm / pip / git 要走本机代理时',
+    vars: [
+      {
+        k: 'HTTP_PROXY',
+        win: 'http://127.0.0.1:7890',
+        posix: 'http://127.0.0.1:7890',
+        note: '改成你代理软件的实际端口',
+      },
+      {
+        k: 'HTTPS_PROXY',
+        win: 'http://127.0.0.1:7890',
+        posix: 'http://127.0.0.1:7890',
+        note: '一般与 HTTP_PROXY 相同',
+      },
+      {
+        k: 'NO_PROXY',
+        win: 'localhost,127.0.0.1,.local',
+        posix: 'localhost,127.0.0.1,.local',
+        note: '这些地址不走代理',
+      },
+    ],
+  },
 ]
+
+/** 点开哪个场景的说明卡（同时把该场景缺的变量填进去） */
+const scenarioHint = ref<string>('')
+
+function scenarioValue(v: EnvVarSpec): string {
+  return isMac ? v.posix : v.win
+}
+
+function scenarioHasVar(s: EnvScenario, k: string): boolean {
+  return (envEdit.value?.rows ?? []).some((r) => r.k.trim().toUpperCase() === k)
+}
+
+/** 一键填入：只补缺的，已有的值绝不覆盖（用户可能已经改成自己的路径了） */
+function applyScenario(s: EnvScenario) {
+  const rows = envEdit.value?.rows
+  if (!rows) return
+  for (const v of s.vars) {
+    if (scenarioHasVar(s, v.k)) continue
+    rows.push({ k: v.k, v: scenarioValue(v) })
+  }
+  scenarioHint.value = s.id
+}
+
+function activeScenario(): EnvScenario | undefined {
+  return ENV_SCENARIOS.find((s) => s.id === scenarioHint.value)
+}
 
 onMounted(async () => {
   await store.init()
@@ -564,7 +699,7 @@ function fmtTime(ms: number | null): string {
           <template v-if="!envEdit">
             <div v-for="p in store.envProfiles" :key="p.id" class="mgr-row">
               <span class="mgr-name">{{ p.name }}</span>
-              <span class="mgr-count mono">{{ p.vars }}</span>
+              <span class="mgr-count mono">{{ envVarCount(p.vars) }} 个变量</span>
               <button class="mini" type="button" @click="openEnvEdit(p as unknown as { id: number; name: string; vars: string })">编辑</button>
               <button class="mini danger" type="button" @click="deleteEnv(p.id)">删除</button>
             </div>
@@ -590,18 +725,47 @@ function fmtTime(ms: number | null): string {
                 <button class="kv-add" type="button" @click="addEnvRow">＋ 添加变量</button>
               </div>
               <div class="env-presets">
-                <span class="env-presets-label">常见变量</span>
-                <button
-                  v-for="p in ENV_PRESETS"
-                  :key="p.k"
-                  class="env-chip mono"
-                  type="button"
-                  :title="p.hint"
-                  :disabled="envPresetUsed(p.k)"
-                  @click="addEnvPreset(p.k)"
-                >
-                  ＋ {{ p.k }}
-                </button>
+                <div class="env-presets-head">
+                  <span class="env-presets-label">常见场景</span>
+                  <span class="env-presets-tip">
+                    点一下把该场景要配的变量和示例值一起填好，再把路径改成你本机的
+                  </span>
+                </div>
+                <div class="env-chips">
+                  <button
+                    v-for="s in ENV_SCENARIOS"
+                    :key="s.id"
+                    class="env-chip"
+                    :class="{ active: scenarioHint === s.id }"
+                    type="button"
+                    :title="s.desc"
+                    @click="applyScenario(s)"
+                  >
+                    {{ s.label }}
+                  </button>
+                </div>
+                <div v-if="activeScenario()" class="env-scenario">
+                  <div class="env-scenario-head">
+                    <b>{{ activeScenario()!.label }}</b>
+                    <span class="env-scenario-desc">{{ activeScenario()!.desc }}</span>
+                  </div>
+                  <div class="env-scenario-rows">
+                    <div v-for="v in activeScenario()!.vars" :key="v.k" class="env-scenario-row">
+                      <div class="env-scenario-line">
+                        <span class="env-scenario-k mono">{{ v.k }}</span>
+                        <span class="env-scenario-eq">=</span>
+                        <span class="env-scenario-v mono" :title="scenarioValue(v)">
+                          {{ scenarioValue(v) }}
+                        </span>
+                      </div>
+                      <div class="env-scenario-note">{{ v.note }}</div>
+                    </div>
+                  </div>
+                  <div class="env-scenario-foot">
+                    值里可以引用别的变量：<code>%JAVA_HOME%</code> 或 <code>${JAVA_HOME}</code>；
+                    引用 <code>%PATH%</code> 取的是系统原有 PATH（即“追加”），不用手抄一遍完整路径。
+                  </div>
+                </div>
               </div>
             </div>
             <div class="dialog-actions">
@@ -716,33 +880,130 @@ function fmtTime(ms: number | null): string {
   line-height: 1.6;
 }
 .env-presets {
+  margin-top: 10px;
+}
+.env-presets-head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
 }
 .env-presets-label {
   font-size: 10px;
   color: var(--ck-on-surface-3);
+  flex: none;
+}
+.env-presets-tip {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+  opacity: 0.8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.env-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .env-chip {
-  height: 22px;
-  padding: 0 8px;
+  height: 24px;
+  padding: 0 10px;
   border: 1px solid var(--ck-line);
   border-radius: 999px;
   background: var(--ck-panel);
   color: var(--ck-on-surface-2);
-  font-size: 10px;
+  font-size: 11px;
   cursor: pointer;
 }
-.env-chip:hover:not(:disabled) {
+.env-chip:hover {
   color: var(--ck-accent);
   border-color: var(--ck-accent);
 }
-.env-chip:disabled {
-  opacity: 0.4;
-  cursor: default;
+.env-chip.active {
+  background: var(--ck-accent-soft);
+  border-color: var(--ck-accent);
+  color: var(--ck-accent);
+}
+/* 场景说明卡：把「配哪几个、填成什么样」摊开给人看，不用再去搜 */
+.env-scenario {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+}
+.env-scenario-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.env-scenario-head b {
+  font-size: 11px;
+  color: var(--ck-on-surface);
+}
+.env-scenario-desc {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.env-scenario-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+/* 弹窗只有 400 多像素宽：四列排不下（示例路径会被截成 "…VirtualMac…"），
+   改成「KEY = 示例值」一行 + 说明一行，读起来更顺 */
+.env-scenario-row {
+  padding: 5px 0;
+  font-size: 10px;
+}
+.env-scenario-row + .env-scenario-row {
+  border-top: 1px dashed var(--ck-line);
+}
+.env-scenario-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.env-scenario-k {
+  color: var(--ck-accent);
+  font-weight: 600;
+  flex: none;
+}
+.env-scenario-eq {
+  color: var(--ck-on-surface-3);
+  flex: none;
+}
+.env-scenario-v {
+  color: var(--ck-on-surface-2);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.env-scenario-note {
+  margin-top: 2px;
+  color: var(--ck-on-surface-3);
+  line-height: 1.55;
+}
+.env-scenario-foot {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--ck-line);
+  font-size: 10px;
+  line-height: 1.7;
+  color: var(--ck-on-surface-3);
+}
+.env-scenario-foot code {
+  font-family: var(--ck-mono);
+  font-size: 9px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--ck-panel);
+  border: 1px solid var(--ck-line);
 }
 
 .cmd-page {
