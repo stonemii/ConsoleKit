@@ -101,6 +101,26 @@ function filesIn(d: string) {
     return rest !== null && !rest.includes('/')
   })
 }
+/**
+ * 可见目录：任何一个祖先被折叠，这一支就整段隐藏。
+ * 原来的 v-for 直接遍历 dirs（后端给的是扁平全集），折叠时只藏了文件、子文件夹照旧显示，
+ * 看起来就是"收起了但没收干净"。
+ */
+const visibleDirs = computed(() =>
+  dirs.value.filter((d) => {
+    const parts = d.split('/')
+    for (let i = 1; i < parts.length; i += 1) {
+      if (collapsed.value[parts.slice(0, i).join('/')]) return false
+    }
+    return true
+  })
+)
+
+/** 有子文件或子文件夹才给展开箭头（空文件夹不该出现可点的三角） */
+function hasChildren(d: string): boolean {
+  return filesIn(d).length > 0 || dirs.value.some((x) => parentOf(x) === d)
+}
+
 function toggleDir(d: string) {
   collapsed.value = { ...collapsed.value, [d]: !collapsed.value[d] }
 }
@@ -288,8 +308,18 @@ async function dropJustCreated(r: { path: string; kind: 'file' | 'dir' }) {
   }
 }
 
-/** 回车 / 失焦：改名落盘；名字没动就只是退出编辑态 */
+/**
+ * 回车 / 失焦：改名落盘；名字没动就只是退出编辑态。
+ *
+ * ⚠ 两个坑都在这里，缺任一条就会报「找不到 新建文件.md」：
+ *  1) 必须在 await 之前先退出改名态。`store.openDetail()` 一刷新，被改名那一行就没了，
+ *     输入框卸载 → 触发 @blur → 再进一次 commitRename；此时旧名文件已被改走，
+ *     第二次 rename 必然失败，于是"改名明明成功却弹了个错"。
+ *  2) `renameBusy` 兜住 Enter 与 blur 的并发（同一个 tick 里两者都可能触发）。
+ */
+let renameBusy = false
 async function commitRename() {
+  if (renameBusy) return
   const r = renaming.value
   const d = store.detail
   if (!r || !d) return
@@ -306,14 +336,24 @@ async function commitRename() {
   }
   const parent = parentOf(r.path)
   const target = parent ? `${parent}/${draft}` : draft
+  renameBusy = true
+  renaming.value = null
+  popRenameLayer()
   try {
     await ipc('skill', 'rename', { dir: d.dir, from: r.path, to: target })
     await store.openDetail(d.id)
     if (activeFile.value === r.path) doSwitchFile(target)
-    renaming.value = null
-    popRenameLayer()
   } catch (e) {
     treeError.value = errText(e)
+    // 改名失败（重名 / 非法字符）：把输入框还回去让用户接着改，而不是直接丢掉
+    renaming.value = { ...r }
+    pushRenameLayer()
+    void nextTick(() => {
+      renameInput.value?.focus()
+      renameInput.value?.select()
+    })
+  } finally {
+    renameBusy = false
   }
 }
 
@@ -809,14 +849,21 @@ async function leaveEditor() {
           </div>
 
           <!-- 文件夹（含子文件夹，按层级缩进） -->
-          <div v-for="d in dirs" :key="d" class="ft-dir">
+          <div v-for="d in visibleDirs" :key="d" class="ft-dir">
             <div
               class="ft-dir-row"
               :class="{ selected: activeDir === d }"
               :style="{ paddingLeft: `${6 + depthOf(d) * 12}px` }"
               @contextmenu.prevent.stop="openTreeMenu($event, d, { path: d, kind: 'dir' })"
             >
-              <button class="ft-toggle" type="button" :title="collapsed[d] ? '展开' : '折叠'" @click="toggleDir(d)">
+              <button
+                class="ft-toggle"
+                :class="{ blank: !hasChildren(d) }"
+                type="button"
+                :disabled="!hasChildren(d)"
+                :title="collapsed[d] ? '展开' : '折叠'"
+                @click="toggleDir(d)"
+              >
                 <svg class="ft-chev" :class="{ collapsed: collapsed[d] }" viewBox="0 0 16 16" aria-hidden="true">
                   <path d="M4.5 6.5 8 10l3.5-3.5" />
                 </svg>
@@ -861,7 +908,7 @@ async function leaveEditor() {
                 :key="f.name"
                 class="ft-row"
                 :class="{ active: f.name === activeFile }"
-                :style="{ paddingLeft: `${16 + depthOf(d) * 12}px` }"
+                :style="{ paddingLeft: `${32 + depthOf(d) * 12}px` }"
                 @contextmenu.prevent.stop="openTreeMenu($event, d, { path: f.name, kind: 'file' })"
               >
                 <input
@@ -1213,6 +1260,11 @@ async function leaveEditor() {
   height: 26px;
   border-radius: var(--ck-radius-s);
   padding-right: 4px;
+}
+/* 没有子项的文件夹：箭头留位但不可见，保持同层名字对齐 */
+.ft-toggle.blank {
+  visibility: hidden;
+  pointer-events: none;
 }
 .ft-toggle {
   width: 16px;

@@ -59,6 +59,9 @@ const envEdit = ref<{ id?: number; name: string; rows: EnvPair[] } | null>(null)
 
 function openEnvNew() {
   envEdit.value = { name: '', rows: [{ k: '', v: '' }] }
+  // 每次进来都回到安全默认：只补缺、不清用户已填的
+  scenarioMode.value = 'append'
+  scenarioHint.value = ''
 }
 
 /** 列表里显示"几个变量"，不要把整串 JSON 摊出来 */
@@ -80,6 +83,8 @@ function openEnvEdit(p: { id: number; name: string; vars: string }) {
   }
   if (rows.length === 0) rows = [{ k: '', v: '' }]
   envEdit.value = { id: p.id, name: p.name, rows }
+  scenarioMode.value = 'append'
+  scenarioHint.value = ''
 }
 
 function addEnvRow() {
@@ -268,6 +273,12 @@ const ENV_SCENARIOS: EnvScenario[] = [
 
 /** 点开哪个场景的说明卡（同时把该场景缺的变量填进去） */
 const scenarioHint = ref<string>('')
+/**
+ * 点场景时怎么处理已有的 KEY=VALUE：
+ * - append：保留已填的，只补缺的（默认，安全）
+ * - replace：先清空再填（换场景时想"只要这一套"就选它）
+ */
+const scenarioMode = ref<'append' | 'replace'>('append')
 
 function scenarioValue(v: EnvVarSpec): string {
   return isMac ? v.posix : v.win
@@ -281,10 +292,17 @@ function scenarioHasVar(s: EnvScenario, k: string): boolean {
 function applyScenario(s: EnvScenario) {
   const rows = envEdit.value?.rows
   if (!rows) return
-  for (const v of s.vars) {
-    if (scenarioHasVar(s, v.k)) continue
-    rows.push({ k: v.k, v: scenarioValue(v) })
+  if (scenarioMode.value === 'replace') {
+    // 换场景 = 只要这一套：先清空（用户明确点了「替换」才走这里）
+    rows.splice(0, rows.length)
+    for (const v of s.vars) rows.push({ k: v.k, v: scenarioValue(v) })
+  } else {
+    for (const v of s.vars) {
+      if (scenarioHasVar(s, v.k)) continue
+      rows.push({ k: v.k, v: scenarioValue(v) })
+    }
   }
+  if (rows.length === 0) rows.push({ k: '', v: '' })
   scenarioHint.value = s.id
 }
 
@@ -689,13 +707,14 @@ function fmtTime(ms: number | null): string {
     <!-- C1 环境管理弹窗 -->
     <Teleport to="body">
       <div v-if="envOpen" class="scrim" @click.self="envOpen = false; envEdit = null">
-        <div class="mgr-dialog">
+        <div class="mgr-dialog env-dialog">
           <div class="insp-head">
             <h2>环境管理</h2>
             <span class="spacer" />
             <CloseButton @close="envOpen = false; envEdit = null" />
           </div>
 
+          <div class="mgr-body">
           <template v-if="!envEdit">
             <div v-for="p in store.envProfiles" :key="p.id" class="mgr-row">
               <span class="mgr-name">{{ p.name }}</span>
@@ -730,6 +749,25 @@ function fmtTime(ms: number | null): string {
                   <span class="env-presets-tip">
                     点一下把该场景要配的变量和示例值一起填好，再把路径改成你本机的
                   </span>
+                  <span class="spacer" />
+                  <div class="env-mode" role="group" aria-label="应用场景时如何处理已有变量">
+                    <button
+                      type="button"
+                      :class="{ active: scenarioMode === 'append' }"
+                      title="保留已填的变量，只补这个场景缺的"
+                      @click="scenarioMode = 'append'"
+                    >
+                      追加
+                    </button>
+                    <button
+                      type="button"
+                      :class="{ active: scenarioMode === 'replace' }"
+                      title="先清空当前所有变量，只保留这个场景（已填的值会丢）"
+                      @click="scenarioMode = 'replace'"
+                    >
+                      替换
+                    </button>
+                  </div>
                 </div>
                 <div class="env-chips">
                   <button
@@ -768,11 +806,13 @@ function fmtTime(ms: number | null): string {
                 </div>
               </div>
             </div>
-            <div class="dialog-actions">
-              <button class="mini" type="button" @click="envEdit = null">取消</button>
-              <button class="btn primary" type="button" @click="saveEnv">保存</button>
-            </div>
           </template>
+          </div>
+          <!-- 底部按钮固定在弹窗底：内容再长也不跟着滚 -->
+          <div v-if="envEdit" class="dialog-actions">
+            <button class="mini" type="button" @click="envEdit = null">取消</button>
+            <button class="btn primary" type="button" @click="saveEnv">保存</button>
+          </div>
         </div>
       </div>
     </Teleport>
@@ -1472,6 +1512,62 @@ function fmtTime(ms: number | null): string {
   padding: 8px 10px;
   font-size: 12px;
   outline: none;
+}
+/* 环境弹窗：顶部标题与底部按钮固定，只有中间内容滚动。
+   （分类管理弹窗共用 .mgr-dialog，所以这些覆盖只挂在 .env-dialog 上） */
+.env-dialog {
+  overflow: hidden;
+  max-height: min(78vh, 620px);
+}
+.env-dialog .mgr-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* 滚动条别贴着圆角/边框 */
+  padding-right: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.env-dialog .mgr-body::-webkit-scrollbar {
+  width: 8px;
+}
+.env-dialog .mgr-body::-webkit-scrollbar-thumb {
+  background: var(--ck-line-strong);
+  border-radius: 999px;
+}
+.env-dialog .dialog-actions {
+  flex: none;
+  padding-top: 10px;
+  border-top: 1px solid var(--ck-line);
+}
+/* 场景应用方式：追加 / 替换 */
+.env-mode {
+  display: inline-flex;
+  flex: none;
+  border: 1px solid var(--ck-line);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.env-mode button {
+  height: 20px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
+  cursor: pointer;
+}
+.env-mode button + button {
+  border-left: 1px solid var(--ck-line);
+}
+.env-mode button:hover {
+  color: var(--ck-accent);
+}
+.env-mode button.active {
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+  font-weight: 600;
 }
 .dialog-actions {
   display: flex;

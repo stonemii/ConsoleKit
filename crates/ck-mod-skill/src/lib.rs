@@ -2087,6 +2087,81 @@ mod tests {
         (db, bus, registry, data_dir)
     }
 
+    /// 复现「新建文件后立刻改名」：save_file 建空文件 → rename 改掉
+    #[test]
+    fn create_then_rename_new_file() {
+        let (db, _bus, registry, data) = setup();
+        let root = std::env::temp_dir().join(format!("ck-skill-newname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let skill = make_skill_dir(&root, "demo", "x");
+        registry
+            .call(&db, DomainId::Skill, "scan", serde_json::json!({ "roots": [root.to_string_lossy()] }))
+            .unwrap();
+        let dir = skill.to_string_lossy().to_string();
+
+        // 根目录新建文件
+        registry
+            .call(
+                &db,
+                DomainId::Skill,
+                "save_file",
+                serde_json::json!({ "dir": dir, "name": "新建文件.md", "content": "" }),
+            )
+            .unwrap();
+        assert!(skill.join("新建文件.md").exists(), "save_file 应真的落盘");
+        registry
+            .call(
+                &db,
+                DomainId::Skill,
+                "rename",
+                serde_json::json!({ "dir": dir, "from": "新建文件.md", "to": "readme.md" }),
+            )
+            .unwrap();
+        assert!(!skill.join("新建文件.md").exists());
+        assert!(skill.join("readme.md").exists());
+
+        // 子目录里新建文件（名字里带父路径）
+        registry
+            .call(
+                &db,
+                DomainId::Skill,
+                "save_file",
+                serde_json::json!({ "dir": dir, "name": "drafts/新建文件.md", "content": "" }),
+            )
+            .unwrap();
+        registry
+            .call(
+                &db,
+                DomainId::Skill,
+                "rename",
+                serde_json::json!({ "dir": dir, "from": "drafts/新建文件.md", "to": "drafts/a.md" }),
+            )
+            .unwrap();
+        assert!(skill.join("drafts/a.md").exists(), "子目录里的新建+改名应成功");
+
+        // 新建文件夹后改名
+        registry
+            .call(
+                &db,
+                DomainId::Skill,
+                "dir_create",
+                serde_json::json!({ "dir": dir, "name": "新建文件夹" }),
+            )
+            .unwrap();
+        registry
+            .call(
+                &db,
+                DomainId::Skill,
+                "rename",
+                serde_json::json!({ "dir": dir, "from": "新建文件夹", "to": "assets" }),
+            )
+            .unwrap();
+        assert!(skill.join("assets").is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     fn make_skill_dir(root: &Path, name: &str, body: &str) -> PathBuf {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2606,7 +2681,9 @@ mod tests {
         let (db, bus, registry, data) = setup();
         let (tx, rx) = mpsc::channel::<String>();
         bus.subscribe_all(Box::new(move |t, _p| tx.send(t.to_string()).unwrap()));
-        let root = std::env::temp_dir().join(format!("ck-skill-del-{}", std::process::id()));
+        // ⚠ 目录名必须各自唯一：cargo test 多线程并行，与 uninstall_to_trash_and_restore
+        // 共用 ck-skill-del-{pid} 时会互相删对方的根目录，表现为偶发「dir moved to trash」失败
+        let root = std::env::temp_dir().join(format!("ck-skill-del-nested-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         make_skill_dir(&root, "delta", "正文 D");
         registry
