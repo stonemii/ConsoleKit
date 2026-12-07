@@ -1,6 +1,7 @@
 //! 应用域后端（M2）：CRUD + 跨平台启动 / 定位 + 分组 + 拖入导入 + 扫描本机 + PE 图标。
 //! 拖拽吸附成组手势已在前端；本层提供 set_order / group_assign 落库端。
 
+pub mod file_assoc;
 pub mod lnk_light;
 pub mod pe_icon;
 
@@ -874,6 +875,12 @@ impl AppHandle {
             .filter(|p| p.exists())
             .or_else(|| self.resolve_icon_source(&raw_path))
             .or_else(|| self.lnk_icon_location(&raw_path));
+        // 兜底：拖进来的不是可执行文件（.html / .pdf / .md…）时，用「系统默认打开它的程序」
+        // 的图标——否则这类条目只能显示首字母色块。
+        let source = source.or_else(|| {
+            crate::file_assoc::default_app_for(std::path::Path::new(&shellexpand_home(&raw_path)))
+        });
+
         let saved = source.and_then(|exe| {
             if !exe.exists() {
                 return None;
@@ -1571,6 +1578,39 @@ mod tests {
         let out = shellexpand_home("~/Tools/x");
         assert!(!out.starts_with('~'), "~ 应被展开，实际：{out}");
         assert_eq!(shellexpand_home("/usr/bin"), "/usr/bin");
+    }
+
+    /// macOS：拖进来的 .html 这类普通文件，取「默认打开它的程序」的图标
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_file_item_uses_host_app_icon() {
+        let (db, _bus, registry) = setup();
+        let dir = std::env::temp_dir().join(format!("ck-html-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("notes.html");
+        std::fs::write(&f, "<html><body>hi</body></html>").unwrap();
+
+        let created = registry
+            .call(
+                &db,
+                DomainId::App,
+                "upsert",
+                serde_json::json!({ "name": "notes.html", "path": f.to_string_lossy() }),
+            )
+            .unwrap();
+        let id = created["id"].as_i64().unwrap();
+        let r = registry
+            .call(&db, DomainId::App, "icon", serde_json::json!({ "id": id }))
+            .unwrap();
+        let url = r["dataUrl"].as_str().unwrap_or("");
+        assert!(
+            url.starts_with("data:image/png;base64,"),
+            "应为默认浏览器图标的 PNG，实际：{}",
+            &url[..url.len().min(40)]
+        );
+        assert!(url.len() > 1000, "PNG 太小，可能没真取到");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// macOS：被旧版 Windows 归一化搞坏的路径能自愈到真实 .app，并回写数据库

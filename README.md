@@ -70,4 +70,7 @@ ConsoleKit.exe          # 放任意目录，双击即用
 Gatekeeper 会把「未验证开发者」升级成「已损坏」；而且覆盖升级时旧数据会被一起丢掉。
 
 应用图标在 macOS 上走 `Contents/Resources/*.icns → sips → PNG`（Windows 走 PE 资源）。
+拖进来的普通文件（`.html` / `.pdf` / `.md`…）显示**系统默认打开它的程序**的图标：
+macOS 用 LaunchServices（`LSCopyDefaultApplicationURLForURL`），Windows 用 `AssocQueryStringW`，
+拿到应用后再走上面同一套取图；图标右下角带扩展名角标，用来区分同一程序打开的多种文件类型。
 构建：`pnpm --filter @ck/desktop tauri build`（macOS 加 `--target universal-apple-darwin --bundles app`）。

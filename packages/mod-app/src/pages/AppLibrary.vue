@@ -956,6 +956,21 @@ function onCardClick(it: AppRow) {
 }
 
 /**
+ * 文件类条目右下角的小角标：显示大写扩展名。
+ * 存在的意义：图标现在是「默认打开它的程序」的图标，两个都用 WPS 打开的
+ * .pdf 和 .docx 会长得一样，靠角标区分。可执行/应用本身不需要（它自己就是主体）。
+ */
+const NO_BADGE_EXT = new Set(['exe', 'app', 'lnk', 'desktop', 'command'])
+function extBadge(it: AppRow): string {
+  const base = (it.path ?? '').split(/[\\/]/).pop() ?? ''
+  const dot = base.lastIndexOf('.')
+  if (dot <= 0) return ''
+  const ext = base.slice(dot + 1).toLowerCase()
+  if (!ext || ext.length > 5 || NO_BADGE_EXT.has(ext)) return ''
+  return ext.toUpperCase()
+}
+
+/**
  * 双击启动「图标回应」动效（对齐 AppMgr）：图标本体弹跳 + 中心光环，
  * 卡片外壳不动、不抢戏。本地状态触发（不依赖 store.launching），用 ref 精确控制
  * 动画类的挂/撤，连点时先撤再加并强制回流，保证每次都能重播。
@@ -1202,6 +1217,7 @@ function onAssignChange() {
             <span v-else class="icon" :style="{ background: letterColor(n.item.name) }">{{
               n.item.name.slice(0, 1)
             }}</span>
+            <span v-if="extBadge(n.item)" class="ext-badge">{{ extBadge(n.item) }}</span>
           </span>
           <span class="card-name">{{ n.item.name }}</span>
           <span
@@ -1464,6 +1480,7 @@ function onAssignChange() {
                 <span v-else class="combo-tile-letter" :style="{ background: letterColor(m.name) }">{{
                   m.name.slice(0, 1)
                 }}</span>
+                <span v-if="extBadge(m)" class="ext-badge small">{{ extBadge(m) }}</span>
               </span>
               <span class="combo-tile-name">{{ m.name }}</span>
               <button
@@ -2022,10 +2039,38 @@ function onAssignChange() {
 .combo-tile.drop-after::after {
   right: -4px;
 }
+/* 文件类条目的扩展名角标：贴在图标右下角，小到不抢戏但一眼能分辨 */
+.ext-badge {
+  position: absolute;
+  /* 往图标外挪，尽量不压住图形本身（32px 档也要留出可辨认的主体） */
+  right: -5px;
+  bottom: -5px;
+  padding: 0 2.5px;
+  height: 12px;
+  line-height: 11px;
+  border-radius: 3px;
+  border: 1px solid var(--ck-line-strong);
+  background: var(--ck-panel);
+  color: var(--ck-on-surface-2);
+  font-size: 7px;
+  font-weight: 600;
+  font-family: var(--ck-mono);
+  letter-spacing: 0.01em;
+  pointer-events: none;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+.ext-badge.small {
+  right: -4px;
+  bottom: -4px;
+  height: 11px;
+  line-height: 10px;
+  font-size: 6.5px;
+}
 .combo-tile:hover {
   background: var(--ck-panel-sunken);
 }
 .combo-tile-icon {
+  position: relative;
   display: inline-flex;
   width: 44px;
   height: 44px;
