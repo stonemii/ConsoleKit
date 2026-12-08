@@ -571,6 +571,9 @@ impl CommandHandle {
         let id = opt_i64(args, "id")
             .ok_or_else(|| KernelError::Module("run_external: missing id".into()))?;
         let (_, body, workdir, shell, _, terminal) = self.fetch_item(id)?;
+        // shell / terminal 只在 windows 分支用得到；macOS 上 clippy 会报 unused
+        #[cfg(not(windows))]
+        let _ = (&body, &shell, &terminal);
         let params = args.get("params").cloned().unwrap_or(serde_json::json!({}));
         let body = substitute(&body, &params);
 

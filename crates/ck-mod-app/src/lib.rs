@@ -226,6 +226,9 @@ impl AppHandle {
             return Err(KernelError::Module(format!("路径不存在：{path}")));
         }
         let is_file = Path::new(&path).is_file();
+        // 只在 windows 分支用到（macOS 走 open/reveal 各自实现）
+        #[cfg(not(windows))]
+        let _ = is_file;
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1151,12 +1154,14 @@ fn normalize_path(input: &str) -> String {
 }
 
 /// 展开环境变量后判断存在性（lnk 的 target 常带 %ProgramFiles% 这类变量）
+#[cfg_attr(not(windows), allow(dead_code))]
 fn existing_path(raw: &str) -> Option<PathBuf> {
     let cand = PathBuf::from(expand_env_vars(raw.trim_matches('"')));
     cand.exists().then_some(cand)
 }
 
 /// lnk 的 IconLocation 形如 `C:\Windows\system32\imageres.dll,-123`：拆掉索引后判断宿主存在
+#[cfg_attr(not(windows), allow(dead_code))]
 fn icon_host_path(loc: &str) -> Option<PathBuf> {
     let host = loc.trim_matches('"').split(',').next()?.trim();
     if host.is_empty() {
