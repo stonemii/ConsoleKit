@@ -469,6 +469,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ck-mod-clippings"
+version = "0.3.8"
+dependencies = [
+ "base64 0.22.1",
+ "ck-kernel",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "ck-mod-command"
 version = "0.3.8"
 dependencies = [
@@ -508,6 +520,7 @@ dependencies = [
  "ck-kernel",
  "ck-mod-app",
  "ck-mod-bookmark",
+ "ck-mod-clippings",
  "ck-mod-command",
  "ck-mod-skill",
  "parking_lot",

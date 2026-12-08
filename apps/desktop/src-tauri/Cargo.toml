@@ -19,11 +19,13 @@ ck-mod-app = { path = "../../../crates/ck-mod-app" }
 ck-mod-skill = { path = "../../../crates/ck-mod-skill" }
 ck-mod-command = { path = "../../../crates/ck-mod-command" }
 ck-mod-bookmark = { path = "../../../crates/ck-mod-bookmark" }
+ck-mod-clippings = { path = "../../../crates/ck-mod-clippings" }
 
 [features]
 # 插件式验证：cargo build --no-default-features 时三模块全缺席，壳仍应编译
-default = ["mod-app", "mod-skill", "mod-command", "mod-bookmark"]
+default = ["mod-app", "mod-skill", "mod-command", "mod-bookmark", "mod-clippings"]
 mod-app = []
 mod-skill = []
 mod-command = []
 mod-bookmark = []
+mod-clippings = []

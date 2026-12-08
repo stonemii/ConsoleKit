@@ -52,6 +52,14 @@ fn build_registry(db: Arc<KernelDb>, bus: Arc<EventBus>, data_dir: &Path) -> Mod
         db.clone(),
         bus.clone(),
     )) as Arc<dyn DomainModule>);
+    #[cfg(feature = "mod-clippings")]
+    {
+        registry.register(Arc::new(ck_mod_clippings::ClippingsModule::new(
+            db.clone(),
+            bus.clone(),
+            data_dir.to_path_buf(),
+        )) as Arc<dyn DomainModule>);
+    }
     #[cfg(feature = "mod-bookmark")]
     {
         let bm_data = data_dir.join("bookmark");
@@ -79,6 +87,7 @@ fn domain_call(
         "skill" => DomainId::Skill,
         "command" => DomainId::Command,
         "bookmark" => DomainId::Bookmark,
+        "clippings" => DomainId::Clippings,
         other => return Err(format!("unknown domain: {other}")),
     };
     let registry = state.registry.read();

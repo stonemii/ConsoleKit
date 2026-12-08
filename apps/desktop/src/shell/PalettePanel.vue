@@ -30,6 +30,7 @@ interface Row {
 const SLASH_COMMANDS = [
   { cmd: '/app', label: '打开应用库', run: () => router.push('/app') },
   { cmd: '/skill', label: '打开技能库', run: () => router.push('/skill') },
+  { cmd: '/clippings', label: '打开剪藏库', run: () => router.push('/clippings') },
   { cmd: '/run', label: '打开运行中心', run: () => router.push('/command/runs') },
   { cmd: '/settings', label: '打开设置', run: () => router.push('/settings') },
 ]
@@ -94,7 +95,7 @@ const results = computed<Row[]>(() => {
 
   // 实体组：registry 聚合三域 palette.search（模块自己做模糊匹配）
   for (const item of registry.paletteSearch(q)) {
-    const domainName = ({ app: '应用', skill: '技能', command: '命令' } as Record<string, string>)[item.domain] ?? item.domain
+    const domainName = ({ app: '应用', skill: '技能', command: '命令', clippings: '剪藏' } as Record<string, string>)[item.domain] ?? item.domain
     rows.push({
       group: '实体',
       label: item.title,

@@ -1,6 +1,6 @@
 # ConsoleKit
 
-桌面端个人工作台：启动应用（应用域）· 管理技能资产（技能域）· 运行命令与监管进程（命令域）· 整理浏览器书签（书签域）。
+桌面端个人工作台：启动应用（应用域）· 管理技能资产（技能域）· 运行命令与监管进程（命令域）· 整理浏览器书签（书签域）· 看剪藏（剪藏域）。
 
 - 设计简报与 80 张画板：`design/brief.md`（画布 <https://ardot.tencent.com/file/752167863684987>）
 - 实现方案（插件式多域模块架构）：`docs/实现方案.md`
@@ -28,15 +28,48 @@ packages/mod-app     应用域（A 屏）
 packages/mod-skill   技能域（S 屏）
 packages/mod-command 命令域（C/R 屏）
 packages/mod-bookmark 书签域（B 屏）
+packages/mod-clippings 剪藏域（C 屏）：Gitee / GitHub 上的剪藏镜像（只读）
 apps/desktop         组合根：壳 + 窗口 chrome + hub 首页 + tauri 壳 crate
 crates/ck-kernel     后端内核：模块 trait、SQLite 迁移命名空间、配置、事件
-crates/ck-mod-*      各域后端（含 bookmark：本地桥 / 快照 / 操作队列 / 导出 / GitHub 备份）
+crates/ck-mod-*      各域后端（含 bookmark：本地桥 / 快照 / 操作队列 / 导出 / GitHub 备份；
+                     clippings：Contents API 拉取 + 本地镜像表）
 extensions/          MV3 扩展（bookmark-bridge：chrome.bookmarks 双向同步）
 ```
 
 **隔离规则**：模块之间禁止互相依赖（eslint/cargo 双侧强制）；跨域只走 kernel 的 EventBus；
-IPC 命令强制 `domain__action` 前缀；数据表前缀 `app_ / skill_ / cmd_ / bm_`；
+IPC 命令强制 `domain__action` 前缀；数据表前缀 `app_ / skill_ / cmd_ / bm_ / clip_`；
 拔掉任一模块（`cargo build --no-default-features` 或注释一行 register）壳照常启动。
+
+## 剪藏域
+
+把 **ClippingsAPP**（手机端）同步到 Gitee / GitHub 的剪藏镜像读进桌面端，只读展示。
+数据契约与手机端 `lib/store.dart::buildSyncPayload` 一致——远端是**一个 JSON 文件**（默认
+`clippings/backup.json`），经 Contents API 以 base64 存放：
+
+```json
+{ "app": "clippings", "formatVersion": 1, "exportedAt": "…",
+  "clips": [{ "id","type","title","summary","source","url","domain","tags":[],"createdAt","imageFileName","readCount" }],
+  "tags": [{ "name","color","sort" }], "settings": {…}, "images": ["x.jpg"] }
+```
+
+- **只读**：手机端是「采集 → 推整份备份」，回写会和它互相覆盖（Contents API 无合并语义）
+- 平台：Gitee（`gitee.com/api/v5`）/ GitHub（`api.github.com`）都支持；`apiBase` 可指向自建实例
+- 令牌：只存本机数据目录，**不进 git、不上传**
+- 首次使用：`<数据目录>/clippings.json` 存在时会自动灌入设置（装好即用）
+- 远端还没有文件时不会报错，而是提示「先在 ClippingsAPP 里同步一次」
+- 图片：云端只存文件名，二进制不在仓库里，所以详情里只标注、不渲染
+
+### 配置
+
+界面：「剪藏」→ 右上角「仓库设置」。或直接写 `<数据目录>/clippings.json`：
+
+```json
+{ "platform": "gitee", "owner": "milay", "repo": "clippings-storage",
+  "branch": "master", "path": "clippings/backup.json", "token": "<personal access token>" }
+```
+
+`<数据目录>`：Windows 是 `%APPDATA%/com.risomi.consolekit`，macOS 是
+`~/Library/Application Support/com.risomi.consolekit`。
 
 ## 下载与安装
 

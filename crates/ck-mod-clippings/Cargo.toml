@@ -1,0 +1,13 @@
+[package]
+name = "ck-mod-clippings"
+version = "0.3.8"
+edition = "2021"
+
+[dependencies]
+ck-kernel = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rusqlite = { workspace = true }
+# 读远端仓库（Gitee / GitHub 的 Contents API，都是普通 GET）
+ureq = { version = "3", features = ["json"] }
+base64 = "0.22"

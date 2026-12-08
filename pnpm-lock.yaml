@@ -133,6 +133,9 @@ importers:
       '@ck/mod-bookmark':
         specifier: workspace:*
         version: link:../../packages/mod-bookmark
+      '@ck/mod-clippings':
+        specifier: workspace:*
+        version: link:../../packages/mod-clippings
       '@ck/mod-command':
         specifier: workspace:*
         version: link:../../packages/mod-command
@@ -219,6 +222,31 @@ importers:
         version: 3.3.14(typescript@5.9.3)
 
   packages/mod-bookmark:
+    dependencies:
+      '@ck/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@ck/ui':
+        specifier: workspace:*
+        version: link:../ui
+    devDependencies:
+      pinia:
+        specifier: ^3.0.0
+        version: 3.0.4(typescript@5.9.3)(vue@3.5.46(typescript@5.9.3))
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+      vue:
+        specifier: ^3.5.0
+        version: 3.5.46(typescript@5.9.3)
+      vue-router:
+        specifier: ^4.5.0
+        version: 4.6.5(vue@3.5.46(typescript@5.9.3))
+      vue-tsc:
+        specifier: ^3.0.0
+        version: 3.3.14(typescript@5.9.3)
+
+  packages/mod-clippings:
     dependencies:
       '@ck/kernel':
         specifier: workspace:*

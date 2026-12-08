@@ -26,6 +26,7 @@ pub enum DomainId {
     Skill,
     Command,
     Bookmark,
+    Clippings,
 }
 
 impl DomainId {
@@ -35,6 +36,7 @@ impl DomainId {
             DomainId::Skill => "skill",
             DomainId::Command => "command",
             DomainId::Bookmark => "bookmark",
+            DomainId::Clippings => "clippings",
         }
     }
 }

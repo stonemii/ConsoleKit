@@ -12,6 +12,7 @@
   "dependencies": {
     "@ck/kernel": "workspace:*",
     "@ck/mod-app": "workspace:*",
+    "@ck/mod-clippings": "workspace:*",
     "@ck/mod-bookmark": "workspace:*",
     "@ck/mod-command": "workspace:*",
     "@ck/mod-skill": "workspace:*",

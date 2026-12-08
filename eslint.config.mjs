@@ -8,7 +8,7 @@ import pluginVue from 'eslint-plugin-vue'
 import vueParser from 'vue-eslint-parser'
 
 // 三个域的目录名（R2 逐个模块配「禁另外两个」）
-const DOMAINS = ['mod-app', 'mod-skill', 'mod-command']
+const DOMAINS = ['mod-app', 'mod-skill', 'mod-command', 'mod-bookmark', 'mod-clippings']
 
 export default tseslint.config(
   ...tseslint.configs.recommended,
