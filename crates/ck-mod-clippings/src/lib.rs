@@ -495,7 +495,7 @@ impl ClippingsHandle {
             }
         }
 
-        let stats = self.apply_payload(&body)?;
+        let stats = self.apply_payload(body)?;
         // apply_payload 会把 tags 按远端重写，刚刚那些被保留的再盖回来 + 继续标未回写
         for (id, tags) in &keep_local {
             let json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
