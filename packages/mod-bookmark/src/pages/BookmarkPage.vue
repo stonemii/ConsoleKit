@@ -34,7 +34,6 @@ const editing = ref<{
 const folderDlg = ref<{ name: string; parentId: string } | null>(null)
 const confirmDel = ref<ItemRow | null>(null)
 const ghOpen = ref(false)
-const ghForm = ref({ repo: '', path: '', branch: '', token: '' })
 const busy = ref(false)
 /** 刚导入了操作，提示条上显示「等待扩展执行」 */
 const awaiting = ref(false)
@@ -184,12 +183,7 @@ function closeFolder() {
 }
 
 function openGh() {
-  ghForm.value = {
-    repo: store.gh.repo,
-    path: store.gh.path,
-    branch: store.gh.branch,
-    token: '',
-  }
+  void store.load()
   ghOpen.value = true
   escStack.push('drawer', () => {
     ghOpen.value = false
@@ -287,22 +281,10 @@ async function doExport(kind: 'html' | 'json') {
   }
 }
 
-async function saveGh() {
-  busy.value = true
-  try {
-    await store.saveGh({
-      repo: ghForm.value.repo,
-      path: ghForm.value.path,
-      branch: ghForm.value.branch,
-      ...(ghForm.value.token ? { token: ghForm.value.token } : {}),
-    })
-    closeGh()
-    toasts.value?.pushToast({ tone: 'success', title: '备份配置已保存' })
-  } catch (e) {
-    toasts.value?.pushToast({ tone: 'error', title: '保存失败', subtitle: String(e) })
-  } finally {
-    busy.value = false
-  }
+/** 打开设置页的「云端仓库」分区（仓库配置统一在那里维护） */
+function gotoRemoteSettings() {
+  closeGh()
+  void router.push('/settings')
 }
 
 /**
@@ -362,12 +344,13 @@ async function doDownloadExtension() {
 async function doBackup() {
   busy.value = true
   try {
-    const r = await store.backupGithub()
+    const r = await store.backupRemote()
     toasts.value?.pushToast({
       tone: 'success',
-      title: '已备份到 GitHub',
-      subtitle: `${r.target} · ${r.branch}`,
+      title: `已备份到 ${r.platform === 'github' ? 'GitHub' : 'Gitee'}`,
+      subtitle: `${r.target} · ${(r.bytes / 1024).toFixed(0)} KB`,
     })
+    await store.load()
   } catch (e) {
     toasts.value?.pushToast({ tone: 'error', title: '备份失败', subtitle: String(e) })
   } finally {
@@ -448,7 +431,7 @@ function folderVisible(f: { depth: number; parentId: string | null }, path: { id
           </div>
         </div>
         <button class="btn ghost" type="button" @click="doImport">导入书签</button>
-        <button class="btn ghost" type="button" :disabled="busy" @click="openGh">GitHub 备份</button>
+        <button class="btn ghost" type="button" :disabled="busy" @click="openGh">云端备份</button>
         <button class="btn ghost" type="button" title="把内置扩展写到本地目录" @click="doDownloadExtension">
           下载扩展
         </button>
@@ -720,41 +703,53 @@ function folderVisible(f: { depth: number; parentId: string | null }, path: { id
       <div v-if="ghOpen" class="scrim" @click.self="closeGh">
         <div class="dlg">
           <div class="dlg-head">
-            <h2>GitHub 备份</h2>
+            <h2>云端备份</h2>
             <button class="x" type="button" @click="closeGh">
               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
             </button>
           </div>
-          <label class="field">
-            <span>仓库（owner/repo）</span>
-            <input v-model="ghForm.repo" placeholder="stonemii/bookmark-backup" />
-          </label>
-          <label class="field">
-            <span>文件路径</span>
-            <input v-model="ghForm.path" placeholder="consolekit/bookmarks.json" />
-          </label>
-          <label class="field">
-            <span>分支</span>
-            <input v-model="ghForm.branch" placeholder="main" />
-          </label>
-          <label class="field">
-            <span>Token（只需 repo 权限）</span>
-            <input v-model="ghForm.token" type="password" :placeholder="store.gh.hasToken ? '已保存，留空则不修改' : 'ghp_...'" />
-          </label>
-          <div class="dlg-foot">
-            <button class="btn ghost" type="button" @click="closeGh">取消</button>
-            <button
-              class="btn ghost"
-              type="button"
-              :disabled="busy || !store.gh.hasToken"
-              title="把当前快照推到上面配的仓库"
-              @click="doBackup"
-            >
-              立即备份
-            </button>
-            <button class="btn primary" type="button" :disabled="busy" @click="saveGh">保存</button>
-          </div>
-          <p class="dlg-hint">Token 只存在本机 SQLite（明文），不会上传；只用于 Contents API 写这个文件。</p>
+
+          <template v-if="store.remote.configured">
+            <div class="kv-row">
+              <span class="kv-k">仓库</span>
+              <span class="kv-v mono">{{ store.remote.repoLabel }}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-k">文件</span>
+              <span class="kv-v mono">{{ store.remote.path }}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-k">令牌</span>
+              <span class="kv-v">{{ store.remote.hasToken ? '已配置' : '未配置（备份会失败）' }}</span>
+            </div>
+            <p class="dlg-hint">
+              仓库与令牌在「设置 → 云端仓库」统一维护，书签与剪藏共用同一份配置。
+              把当前快照整份覆盖到上面的文件；浏览器里已有的书签不会被改动。
+            </p>
+            <div class="dlg-foot">
+              <button class="btn ghost" type="button" @click="gotoRemoteSettings">去设置修改</button>
+              <button
+                class="btn primary"
+                type="button"
+                :disabled="busy || !store.remote.hasToken"
+                title="把当前快照推到云端仓库"
+                @click="doBackup"
+              >
+                {{ busy ? '备份中…' : '立即备份' }}
+              </button>
+            </div>
+          </template>
+
+          <template v-else>
+            <p class="dlg-hint">
+              还没有配置云端仓库。去「设置 → 云端仓库」填 Gitee 或 GitHub 的
+              用户名 / 仓库 / 令牌，书签与剪藏都会用这一份配置。
+            </p>
+            <div class="dlg-foot">
+              <button class="btn ghost" type="button" @click="closeGh">取消</button>
+              <button class="btn primary" type="button" @click="gotoRemoteSettings">去设置</button>
+            </div>
+          </template>
         </div>
       </div>
     </Teleport>
@@ -1305,6 +1300,28 @@ code {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 2px;
+}
+/* 云端备份面板里的只读摘要行（原来直接用了不存在的类名，标签和值会粘在一起） */
+.kv-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.9;
+}
+.kv-row .kv-k {
+  flex: none;
+  width: 46px;
+  color: var(--ck-on-surface-3);
+  font-size: 11px;
+}
+.kv-row .kv-v {
+  flex: 1;
+  min-width: 0;
+  color: var(--ck-on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .dlg-hint {
   margin: 0;

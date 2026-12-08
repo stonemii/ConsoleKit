@@ -64,4 +64,4 @@ export const bookmarkModule: DomainModule = {
 }
 
 export { useBookmarkStore }
-export type { ItemRow, FolderRow, BridgeStatus, GhConfig, BookmarkNode } from './store'
+export type { ItemRow, FolderRow, BridgeStatus, RemoteInfo, BookmarkNode } from './store'

@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod events;
+pub mod remote;
 pub mod task;
 
 pub use task::TaskCenter;
@@ -17,6 +18,7 @@ pub use config::ConfigStore;
 pub use db::KernelDb;
 pub use error::KernelError;
 pub use events::EventBus;
+pub use remote::RemoteRepo;
 
 /// 统一域标识（brief §2：app | skill | command | bookmark）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

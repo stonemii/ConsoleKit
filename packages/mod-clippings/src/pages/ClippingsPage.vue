@@ -73,21 +73,11 @@ onMounted(async () => {
   if (store.items.length === 0 && store.config?.hasToken) void store.refresh()
 })
 
-// ---------------- 设置抽屉 ----------------
+// ---------------- 仓库信息（只读，配置在设置页） ----------------
 const cfgOpen = ref(false)
-const cfgForm = ref({ platform: 'gitee', owner: '', repo: '', branch: '', path: '', token: '' })
-const saving = ref(false)
 
 function openConfig() {
-  const c = store.config
-  cfgForm.value = {
-    platform: c?.platform ?? 'gitee',
-    owner: c?.owner ?? '',
-    repo: c?.repo ?? '',
-    branch: c?.branch ?? '',
-    path: c?.path ?? '',
-    token: '',
-  }
+  void store.load()
   cfgOpen.value = true
   escStack.push('drawer', () => (cfgOpen.value = false))
 }
@@ -97,25 +87,10 @@ function closeConfig() {
   escStack.pop('drawer')
 }
 
-async function saveConfig() {
-  saving.value = true
-  try {
-    await store.saveConfig({
-      platform: cfgForm.value.platform,
-      owner: cfgForm.value.owner.trim(),
-      repo: cfgForm.value.repo.trim(),
-      branch: cfgForm.value.branch.trim(),
-      path: cfgForm.value.path.trim(),
-      token: cfgForm.value.token.trim(),
-    })
-    closeConfig()
-    store.flash('info', '仓库配置已保存')
-    if (store.config?.hasToken) void store.refresh()
-  } catch (e) {
-    store.flash('error', String((e as { message?: string })?.message ?? e))
-  } finally {
-    saving.value = false
-  }
+/** 仓库配置统一在「设置 → 云端仓库」维护，这里只跳过去 */
+function gotoSettings() {
+  closeConfig()
+  void router.push('/settings')
 }
 
 async function refresh() {
@@ -159,7 +134,7 @@ const syncLabel = computed(() => {
       @back="router.push('/')"
     >
       <template #actions>
-        <button class="btn ghost" type="button" @click="openConfig">仓库设置</button>
+        <button class="btn ghost" type="button" @click="openConfig">仓库</button>
         <button class="btn primary" type="button" :disabled="store.refreshing" @click="refresh">
           {{ store.refreshing ? '拉取中…' : '刷新' }}
         </button>
@@ -312,7 +287,7 @@ const syncLabel = computed(() => {
       </div>
     </div>
 
-    <!-- 仓库设置 -->
+    <!-- 仓库信息（只读；配置在设置页） -->
     <Teleport to="body">
       <div v-if="cfgOpen" class="scrim" @click.self="closeConfig">
         <div class="cfg-dialog">
@@ -321,64 +296,38 @@ const syncLabel = computed(() => {
             <span class="spacer" />
             <button class="x" type="button" @click="closeConfig">✕</button>
           </div>
-          <div class="cfg-grid">
-            <label>
-              <span>平台</span>
-              <select v-model="cfgForm.platform">
-                <option value="gitee">Gitee</option>
-                <option value="github">GitHub</option>
-              </select>
-            </label>
-            <label>
-              <span>分支</span>
-              <input v-model="cfgForm.branch" type="text" placeholder="master" spellcheck="false" />
-            </label>
-            <label class="wide">
-              <span>用户名 / 组织</span>
-              <input v-model="cfgForm.owner" type="text" placeholder="milay" spellcheck="false" />
-            </label>
-            <label class="wide">
-              <span>仓库名</span>
-              <input
-                v-model="cfgForm.repo"
-                type="text"
-                placeholder="clippings-storage"
-                spellcheck="false"
-              />
-            </label>
-            <label class="wide">
-              <span>文件路径</span>
-              <input
-                v-model="cfgForm.path"
-                type="text"
-                placeholder="clippings/backup.json"
-                spellcheck="false"
-              />
-            </label>
-            <label class="wide">
-              <span>
-                访问令牌
-                <em v-if="store.config?.hasToken" class="hint-inline">
-                  已保存（尾号 {{ store.config.tokenTail }}），留空则不改
-                </em>
-              </span>
-              <input
-                v-model="cfgForm.token"
-                type="password"
-                :placeholder="store.config?.hasToken ? '••••••••（留空不改）' : '粘贴 Gitee / GitHub 令牌'"
-                spellcheck="false"
-              />
-            </label>
-          </div>
-          <p class="cfg-hint">
-            令牌只存在本机数据目录，不会提交到任何仓库。Gitee 令牌需要
-            <code>projects</code> 读权限；私有库需保证令牌对其可见。
-          </p>
+
+          <template v-if="store.config?.configured">
+            <div class="cfg-kv">
+              <span>仓库</span><b class="mono">{{ store.config.repoLabel }}</b>
+            </div>
+            <div class="cfg-kv">
+              <span>文件</span><b class="mono">{{ store.config.path }}</b>
+            </div>
+            <div class="cfg-kv">
+              <span>令牌</span>
+              <b>
+                {{ store.config.hasToken ? `已配置（尾号 ${store.config.tokenTail}）` : '未配置' }}
+              </b>
+            </div>
+            <p class="cfg-hint">
+              仓库与令牌在「设置 → 云端仓库」统一维护，书签备份用的是同一份配置。
+              <template v-if="store.config.source === 'legacy'">
+                当前这组配置还停在剪藏模块的旧设置里，建议去设置页重填一次，之后书签也能共用。
+              </template>
+            </p>
+          </template>
+
+          <template v-else>
+            <p class="cfg-hint">
+              还没有配置云端仓库。去「设置 → 云端仓库」填 Gitee 或 GitHub 的用户名 / 仓库 / 令牌，
+              剪藏会读那个仓库里的 <code>clippings/backup.json</code>（路径同样可在设置里改）。
+            </p>
+          </template>
+
           <div class="cfg-actions">
-            <button class="mini" type="button" @click="closeConfig">取消</button>
-            <button class="btn primary" type="button" :disabled="saving" @click="saveConfig">
-              {{ saving ? '保存中…' : '保存' }}
-            </button>
+            <button class="mini" type="button" @click="closeConfig">关闭</button>
+            <button class="btn primary" type="button" @click="gotoSettings">去设置</button>
           </div>
         </div>
       </div>
@@ -740,6 +689,29 @@ const syncLabel = computed(() => {
   color: var(--ck-on-surface-3);
   font-size: 10px;
   margin-left: 4px;
+}
+/* 只读摘要行：标签与值分开（原来没有对应样式，会粘在一起） */
+.cfg-kv {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.9;
+}
+.cfg-kv > span {
+  flex: none;
+  width: 46px;
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+}
+.cfg-kv > b {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  color: var(--ck-on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .cfg-hint {
   margin: 0;

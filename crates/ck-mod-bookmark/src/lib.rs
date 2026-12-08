@@ -17,8 +17,10 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use ck_kernel::{CommandEntry, DomainId, DomainModule, DomainStats, EventBus, KernelDb, KernelError};
+use ck_kernel::{
+    CommandEntry, ConfigStore, DomainId, DomainModule, DomainStats, EventBus, KernelDb, KernelError,
+    RemoteRepo,
+};
 use tiny_http::{Header, Response, Server, StatusCode};
 
 const MIGRATIONS: &[(i64, &str)] = &[(
@@ -85,6 +87,8 @@ fn str_arg(args: &serde_json::Value, key: &str) -> Result<String, KernelError> {
 struct BookmarkHandle {
     db: Arc<KernelDb>,
     bus: Arc<EventBus>,
+    /// 壳的共享配置：云端仓库（书签与剪藏同一份，见 `ck_kernel::RemoteRepo`）
+    config: Arc<ConfigStore>,
     #[allow(dead_code)]
     data_dir: Arc<Path>,
     port: Arc<AtomicU16>,
@@ -447,109 +451,64 @@ impl BookmarkHandle {
     }
 
     // ---------------- GitHub 备份 ----------------
-    fn github_config(&self) -> serde_json::Value {
+    /// 云端备份现状：仓库来自设置页的共享配置（书签只用其中的「书签备份路径」）
+    fn remote_info(&self) -> serde_json::Value {
+        let repo = RemoteRepo::from_shared(&self.config, "bookmarksPath", DEFAULT_BACKUP_PATH);
         serde_json::json!({
-            "repo": self.setting_get("ghRepo").unwrap_or_default(),
-            "path": self.setting_get("ghPath").unwrap_or_else(|| "consolekit/bookmarks.json".into()),
-            "branch": self.setting_get("ghBranch").unwrap_or_else(|| "main".into()),
-            "hasToken": self.setting_get("ghToken").map(|t| !t.is_empty()).unwrap_or(false),
+            "configured": repo.is_some(),
+            "platform": repo.as_ref().map(|r| r.platform.clone()).unwrap_or_default(),
+            "repoLabel": repo.as_ref().map(|r| r.label()).unwrap_or_default(),
+            "path": repo.as_ref().map(|r| r.path.clone()).unwrap_or_else(|| DEFAULT_BACKUP_PATH.into()),
+            "branch": repo.as_ref().map(|r| r.branch.clone()).unwrap_or_default(),
+            "hasToken": repo.as_ref().map(|r| !r.token.trim().is_empty()).unwrap_or(false),
+            "lastBackupAt": self.setting_get("lastBackupAt"),
         })
     }
 
-    fn backup_github(&self) -> Result<serde_json::Value, KernelError> {
-        let token = self
-            .setting_get("ghToken")
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| KernelError::Module("还没填 GitHub Token".into()))?;
-        let repo = self
-            .setting_get("ghRepo")
-            .filter(|r| r.contains('/'))
-            .ok_or_else(|| KernelError::Module("仓库要写成 owner/repo".into()))?;
-        let path = self
-            .setting_get("ghPath")
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or_else(|| "consolekit/bookmarks.json".into());
-        let branch = self
-            .setting_get("ghBranch")
-            .filter(|b| !b.trim().is_empty())
-            .unwrap_or_else(|| "main".into());
-
+    /// 把书签快照推到云端仓库（Gitee / GitHub 同一套，见 `ck_kernel::RemoteRepo`）
+    fn backup_remote(&self) -> Result<serde_json::Value, KernelError> {
+        let repo = RemoteRepo::from_shared(&self.config, "bookmarksPath", DEFAULT_BACKUP_PATH)
+            .ok_or_else(|| {
+                KernelError::Module("还没配置云端仓库：设置 → 云端仓库（Gitee / GitHub 通用）".into())
+            })?;
+        if repo.token.trim().is_empty() {
+            return Err(KernelError::Module("还没填访问令牌：设置 → 云端仓库".into()));
+        }
         let snap = self.snapshot_get()?;
         if snap["tree"].is_null() {
-            return Err(KernelError::Module("还没有书签快照".into()));
+            return Err(KernelError::Module(
+                "还没有书签快照：先让浏览器扩展推一次".into(),
+            ));
         }
         let content = serde_json::to_string_pretty(&serde_json::json!({
             "at": snap["at"],
             "tree": snap["tree"],
         }))
         .map_err(|e| KernelError::Module(e.to_string()))?;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
 
-        let url = format!("https://api.github.com/repos/{repo}/contents/{path}");
-        let ua = "ConsoleKit-Bookmark";
-        // 更新已有文件必须带 sha
-        let mut sha: Option<String> = None;
-        match ureq::get(&url)
-            .header("Authorization", &format!("Bearer {token}"))
-            .header("User-Agent", ua)
-            .header("Accept", "application/vnd.github+json")
-            .call()
-        {
-            Ok(mut r) => {
-                let v: serde_json::Value = r
-                    .body_mut()
-                    .read_json()
-                    .unwrap_or(serde_json::Value::Null);
-                sha = v.get("sha").and_then(|x| x.as_str()).map(|s| s.to_string());
-            }
-            Err(ureq::Error::StatusCode(404)) => {}
-            Err(e) => {
-                return Err(KernelError::Module(format!("读取仓库文件失败：{e}")));
-            }
-        }
-
-        let mut body = serde_json::json!({
-            "message": format!("bookmarks backup {}", now_millis()),
-            "content": b64,
-            "branch": branch,
-        });
-        if let Some(s) = sha {
-            body["sha"] = serde_json::Value::String(s);
-        }
-        let mut resp = ureq::put(&url)
-            .header("Authorization", &format!("Bearer {token}"))
-            .header("User-Agent", ua)
-            .header("Accept", "application/vnd.github+json")
-            .send_json(&body)
-            .map_err(|e| KernelError::Module(format!("上传失败：{e}")))?;
-        let out: serde_json::Value = resp
-            .body_mut()
-            .read_json()
-            .unwrap_or(serde_json::Value::Null);
-
+        let out = repo.upload(&content, &format!("bookmarks backup {}", now_millis()))?;
+        let target = format!("{}/{}", repo.label(), repo.path);
         let _ = self.db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO bm_backup_log (at, target, status, detail) VALUES (?1, ?2, 'ok', ?3)",
-                rusqlite::params![
-                    now_millis(),
-                    format!("{repo}/{path}"),
-                    out.get("commit").and_then(|c| c.get("sha")).and_then(|s| s.as_str())
-                ],
+                rusqlite::params![now_millis(), target, out["sha"].as_str()],
             )
             .map_err(|e| KernelError::Db(e.to_string()))
         });
         self.setting_set("lastBackupAt", &now_millis().to_string())?;
 
         Ok(serde_json::json!({
-            "target": format!("{repo}/{path}"),
-            "branch": branch,
-            "url": out.get("content").and_then(|c| c.get("html_url")).cloned()
-                .unwrap_or(serde_json::Value::Null),
-            "sha": out.get("commit").and_then(|c| c.get("sha")).cloned()
-                .unwrap_or(serde_json::Value::Null),
+            "target": target,
+            "branch": repo.branch,
+            "platform": repo.platform,
+            "sha": out["sha"].clone(),
+            "bytes": content.len(),
         }))
     }
 }
+
+/// 书签备份在仓库里的默认路径（可在设置的「云端仓库」里改）
+const DEFAULT_BACKUP_PATH: &str = "consolekit/bookmarks.json";
 
 fn today_stamp() -> String {
     // 只用于默认文件名：days since epoch → YYYYMMDD
@@ -1136,17 +1095,24 @@ pub struct BookmarkModule {
 }
 
 impl BookmarkModule {
-    pub fn new(db: Arc<KernelDb>, bus: Arc<EventBus>, data_dir: PathBuf) -> Self {
+    pub fn new(
+        db: Arc<KernelDb>,
+        bus: Arc<EventBus>,
+        config: Arc<ConfigStore>,
+        data_dir: PathBuf,
+    ) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         let handle = Arc::new(BookmarkHandle {
             db,
             bus,
+            config,
             data_dir: Arc::from(data_dir.as_path()),
             port: Arc::new(AtomicU16::new(0)),
         });
         let port = start_bridge(BookmarkHandle {
             db: handle.db.clone(),
             bus: handle.bus.clone(),
+            config: handle.config.clone(),
             data_dir: handle.data_dir.clone(),
             port: handle.port.clone(),
         });
@@ -1224,25 +1190,9 @@ impl DomainModule for BookmarkModule {
                 let h = self.handle.clone();
                 move |_| h.op_clear()
             }),
-            wrap("settings", {
+            wrap("remote_info", {
                 let h = self.handle.clone();
-                move |_| Ok(h.github_config())
-            }),
-            wrap("settings_set", {
-                let h = self.handle.clone();
-                move |args| {
-                    for (key, field) in [
-                        ("ghRepo", "repo"),
-                        ("ghPath", "path"),
-                        ("ghBranch", "branch"),
-                        ("ghToken", "token"),
-                    ] {
-                        if let Some(v) = args.get(field).and_then(|x| x.as_str()) {
-                            h.setting_set(key, v.trim())?;
-                        }
-                    }
-                    Ok(h.github_config())
-                }
+                move |_| Ok(h.remote_info())
             }),
             wrap("unbind_client", {
                 let h = self.handle.clone();
@@ -1270,7 +1220,7 @@ impl DomainModule for BookmarkModule {
             }),
             wrap("backup_github", {
                 let h = self.handle.clone();
-                move |_| h.backup_github()
+                move |_| h.backup_remote()
             }),
         ]
     }
@@ -1281,7 +1231,13 @@ mod tests {
     use super::*;
     use ck_kernel::ModuleRegistry;
 
-    fn setup() -> (Arc<KernelDb>, Arc<EventBus>, ModuleRegistry, PathBuf) {
+    fn setup() -> (
+        Arc<KernelDb>,
+        Arc<EventBus>,
+        ModuleRegistry,
+        PathBuf,
+        Arc<ConfigStore>,
+    ) {
         // 并行测试可能同毫秒：加个原子序号，避免落到同一个目录/库
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1294,13 +1250,15 @@ mod tests {
         let db = Arc::new(KernelDb::open(&dir.join("test.db")).unwrap());
         let bus = Arc::new(EventBus::new());
         let mut registry = ModuleRegistry::new();
+        let config = Arc::new(ConfigStore::open(&dir.join("config.json")).unwrap());
         registry.register(Arc::new(BookmarkModule::new(
             db.clone(),
             bus.clone(),
+            config.clone(),
             dir.join("bookmark"),
         )));
         registry.migrate_all(&db).unwrap();
-        (db, bus, registry, dir)
+        (db, bus, registry, dir, config)
     }
 
     fn sample_tree() -> serde_json::Value {
@@ -1326,7 +1284,7 @@ mod tests {
 
     #[test]
     fn snapshot_roundtrip_and_status() {
-        let (db, _bus, registry, dir) = setup();
+        let (db, _bus, registry, dir, _cfg) = setup();
         let empty = registry.call(&db, DomainId::Bookmark, "snapshot", serde_json::json!({})).unwrap();
         assert!(empty["tree"].is_null(), "初始没有快照");
 
@@ -1349,6 +1307,7 @@ mod tests {
         let handle = BookmarkHandle {
             db: db.clone(),
             bus: Arc::new(EventBus::new()),
+            config: Arc::new(ConfigStore::open(&dir.join("config.json")).unwrap()),
             data_dir: Arc::from(dir.as_path()),
             port: Arc::new(AtomicU16::new(0)),
         };
@@ -1362,7 +1321,7 @@ mod tests {
 
     #[test]
     fn ops_lifecycle_and_kind_guard() {
-        let (db, _bus, registry, dir) = setup();
+        let (db, _bus, registry, dir, _cfg) = setup();
         let a = registry
             .call(
                 &db,
@@ -1388,6 +1347,7 @@ mod tests {
         let handle = BookmarkHandle {
             db: db.clone(),
             bus: Arc::new(EventBus::new()),
+            config: Arc::new(ConfigStore::open(&dir.join("config.json")).unwrap()),
             data_dir: Arc::from(dir.as_path()),
             port: Arc::new(AtomicU16::new(0)),
         };
@@ -1458,7 +1418,7 @@ mod tests {
     /// 没有快照也能导入：排一条 create_tree，父级用根别名
     #[test]
     fn import_html_without_snapshot_queues_tree() {
-        let (db, _bus, registry, data) = setup();
+        let (db, _bus, registry, data, _cfg) = setup();
         let dir = std::env::temp_dir().join(format!("ck-bm-import-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("bookmarks.html");
@@ -1505,7 +1465,7 @@ mod tests {
     /// 有快照时：已经存在的 URL 不重复导入，剪空的文件夹不建
     #[test]
     fn import_html_skips_existing_urls() {
-        let (db, _bus, registry, data) = setup();
+        let (db, _bus, registry, data, _cfg) = setup();
         // 造一份快照：书签栏里已有 https://dup.example
         let tree = serde_json::json!({
             "roots": {
@@ -1565,10 +1525,11 @@ mod tests {
 
     #[test]
     fn export_html_netscape_format() {
-        let (db, _bus, registry, dir) = setup();
+        let (db, _bus, registry, dir, _cfg) = setup();
         let handle = BookmarkHandle {
             db: db.clone(),
             bus: Arc::new(EventBus::new()),
+            config: Arc::new(ConfigStore::open(&dir.join("config.json")).unwrap()),
             data_dir: Arc::from(dir.as_path()),
             port: Arc::new(AtomicU16::new(0)),
         };
@@ -1591,35 +1552,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 仓库配置来自壳的共享配置（settings → 云端仓库），模块只读
     #[test]
-    fn settings_roundtrip_masks_token() {
-        let (db, _bus, registry, dir) = setup();
-        let cfg = registry.call(&db, DomainId::Bookmark, "settings", serde_json::json!({})).unwrap();
-        assert_eq!(cfg["hasToken"], false);
-        assert_eq!(cfg["path"], "consolekit/bookmarks.json");
+    fn remote_info_comes_from_shared_config() {
+        let (db, _bus, registry, dir, config) = setup();
 
-        registry
-            .call(
-                &db,
-                DomainId::Bookmark,
-                "settings_set",
-                serde_json::json!({ "repo": "me/backup", "token": "ghp_x", "branch": "main" }),
+        // 未配置时
+        let none = registry
+            .call(&db, DomainId::Bookmark, "remote_info", serde_json::json!({}))
+            .unwrap();
+        assert_eq!(none["configured"], false, "共享配置为空时应报未配置");
+
+        // 设置页写 shell.remote 之后（用同一个实例：模块持有的是它）
+        config
+            .set_for_shell(
+                "remote",
+                serde_json::json!({
+                    "platform": "gitee", "owner": "milay", "repo": "clippings-storage",
+                    "branch": "master", "token": "tk", "bookmarksPath": "consolekit/bm.json"
+                }),
             )
             .unwrap();
-        let cfg2 = registry.call(&db, DomainId::Bookmark, "settings", serde_json::json!({})).unwrap();
-        assert_eq!(cfg2["repo"], "me/backup");
-        assert_eq!(cfg2["hasToken"], true);
-        assert!(cfg2.get("token").is_none(), "接口不回传 token 本体");
+        config.save().unwrap();
+
+        let got = registry
+            .call(&db, DomainId::Bookmark, "remote_info", serde_json::json!({}))
+            .unwrap();
+        assert_eq!(got["configured"], true);
+        assert_eq!(got["platform"], "gitee");
+        assert_eq!(got["repoLabel"], "Gitee · milay/clippings-storage@master");
+        assert_eq!(got["path"], "consolekit/bm.json", "路径用共享配置里的 bookmarksPath");
+        assert_eq!(got["hasToken"], true);
+        assert!(got.get("token").is_none(), "接口不回传 token 本体");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn client_binding_rejects_second_browser() {
-        let (db, _bus, _registry, dir) = setup();
+        let (db, _bus, _registry, dir, _cfg) = setup();
         let h = BookmarkHandle {
             db: db.clone(),
             bus: Arc::new(EventBus::new()),
+            config: Arc::new(ConfigStore::open(&dir.join("config.json")).unwrap()),
             data_dir: Arc::from(dir.as_path()),
             port: Arc::new(AtomicU16::new(0)),
         };
@@ -1641,7 +1616,7 @@ mod tests {
 
     #[test]
     fn pair_token_reset_changes_value() {
-        let (db, _bus, registry, dir) = setup();
+        let (db, _bus, registry, dir, _cfg) = setup();
         let s1 = registry.call(&db, DomainId::Bookmark, "status", serde_json::json!({})).unwrap();
         let t1 = s1["pairToken"].as_str().unwrap().to_string();
         let r = registry.call(&db, DomainId::Bookmark, "reset_pair", serde_json::json!({})).unwrap();

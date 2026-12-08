@@ -8,6 +8,7 @@ ck-kernel = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
-# 读远端仓库（Gitee / GitHub 的 Contents API，都是普通 GET）
-ureq = { version = "3", features = ["json"] }
+
+[dev-dependencies]
+# 单测里要自己造一条 Contents API 的 base64 响应
 base64 = "0.22"

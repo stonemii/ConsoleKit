@@ -31,6 +31,7 @@ export interface TagRow {
 }
 
 export interface RepoConfig {
+  configured: boolean
   platform: 'gitee' | 'github' | string
   owner: string
   repo: string
@@ -39,6 +40,10 @@ export interface RepoConfig {
   hasToken: boolean
   /** 只回尾号，完整 token 永不出现在前端 */
   tokenTail: string
+  /** `Gitee · owner/repo@branch` */
+  repoLabel: string
+  /** shared = 设置页的共享配置；legacy = 还停在模块旧设置；none = 未配置 */
+  source: 'shared' | 'legacy' | 'none'
 }
 
 export interface SyncLog {
@@ -140,14 +145,6 @@ export const useClippingsStore = defineStore('clippings', {
       } finally {
         this.refreshing = false
       }
-    },
-
-    async saveConfig(patch: Partial<RepoConfig> & { token?: string; clearToken?: boolean }) {
-      const cfg = await ipc<RepoConfig>('clippings', 'settings_set', patch)
-      this.config = cfg
-      this.repoLabel = `${cfg.platform === 'github' ? 'GitHub' : 'Gitee'} · ${cfg.owner}/${cfg.repo}@${cfg.branch}`
-      await this.load()
-      return cfg
     },
 
     flash(tone: 'info' | 'error', msg: string) {

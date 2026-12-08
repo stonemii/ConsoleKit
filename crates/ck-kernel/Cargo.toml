@@ -9,3 +9,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
+# 云端仓库（书签备份 / 剪藏镜像共用）：Gitee 与 GitHub 的 Contents API
+ureq = { version = "3", features = ["json"] }
+base64 = "0.22"

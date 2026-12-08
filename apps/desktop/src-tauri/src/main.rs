@@ -25,7 +25,12 @@ pub struct AppState {
 }
 
 /// 组合根：模块在 db/bus 就绪后构造（命令域需要句柄做真实 IO）。
-fn build_registry(db: Arc<KernelDb>, bus: Arc<EventBus>, data_dir: &Path) -> ModuleRegistry {
+fn build_registry(
+    db: Arc<KernelDb>,
+    bus: Arc<EventBus>,
+    config: Arc<ConfigStore>,
+    data_dir: &Path,
+) -> ModuleRegistry {
     let mut registry = ModuleRegistry::new();
 
     // ---- 拔掉任一 register，其余域完整可用（测试见 ck-kernel/tests）----
@@ -57,6 +62,7 @@ fn build_registry(db: Arc<KernelDb>, bus: Arc<EventBus>, data_dir: &Path) -> Mod
         registry.register(Arc::new(ck_mod_clippings::ClippingsModule::new(
             db.clone(),
             bus.clone(),
+            config.clone(),
             data_dir.to_path_buf(),
         )) as Arc<dyn DomainModule>);
     }
@@ -66,6 +72,7 @@ fn build_registry(db: Arc<KernelDb>, bus: Arc<EventBus>, data_dir: &Path) -> Mod
         registry.register(Arc::new(ck_mod_bookmark::BookmarkModule::new(
             db.clone(),
             bus.clone(),
+            config.clone(),
             bm_data,
         )) as Arc<dyn DomainModule>);
     }
@@ -339,6 +346,7 @@ fn main() {
             let registry = Arc::new(RwLock::new(build_registry(
                 db.clone(),
                 bus.clone(),
+                config.clone(),
                 &data_dir,
             )));
 

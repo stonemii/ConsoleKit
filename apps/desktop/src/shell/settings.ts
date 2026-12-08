@@ -14,6 +14,21 @@ const DEFAULT_ACCENT = '#4A5BD4'
 
 export type ThemeMode = 'light' | 'dark' | 'auto'
 
+/** 云端仓库配置：两个模块共用，存在 config.json 的 shell.remote */
+export interface RemoteConfig {
+  platform: 'gitee' | 'github' | string
+  owner: string
+  repo: string
+  branch: string
+  token: string
+  /** 书签快照备份的路径 */
+  bookmarksPath: string
+  /** 剪藏 JSON 的路径 */
+  clippingsPath: string
+  /** 自建实例的 API 根（留空用官方） */
+  apiBase: string
+}
+
 export const useSettingsStore = defineStore('settings', {
   state: () => ({
     accent: DEFAULT_ACCENT as string,
@@ -23,6 +38,17 @@ export const useSettingsStore = defineStore('settings', {
     /** 上次停留页面（W-01 问候头「上次停在」） */
     lastPath: '' as string,
     lastPathAt: 0,
+    /** 云端仓库：书签备份与剪藏镜像共用这一份（Gitee / GitHub 通用） */
+    remote: {
+      platform: 'gitee',
+      owner: '',
+      repo: '',
+      branch: 'master',
+      token: '',
+      bookmarksPath: 'consolekit/bookmarks.json',
+      clippingsPath: 'clippings/backup.json',
+      apiBase: '',
+    } as RemoteConfig,
     info: null as ShellInfo | null,
     ready: false,
   }),
@@ -44,6 +70,21 @@ export const useSettingsStore = defineStore('settings', {
       this.theme = theme
       this.applyTheme()
       await this.persist()
+    },
+
+    /** 云端仓库：独立键 shell.remote（模块只读它） */
+    async loadRemote() {
+      try {
+        const saved = await configGet<Partial<RemoteConfig>>('remote')
+        if (saved) this.remote = { ...this.remote, ...saved }
+      } catch {
+        /* 首次运行没有这个键 */
+      }
+    },
+
+    async saveRemote(patch?: Partial<RemoteConfig>) {
+      if (patch) this.remote = { ...this.remote, ...patch }
+      await configSet('remote', { ...this.remote })
     },
 
     async persist() {

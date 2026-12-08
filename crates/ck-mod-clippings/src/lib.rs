@@ -21,13 +21,13 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use ck_kernel::{CommandEntry, DomainId, DomainModule, DomainStats, EventBus, KernelDb, KernelError};
+use ck_kernel::{
+    CommandEntry, ConfigStore, DomainId, DomainModule, DomainStats, EventBus, KernelDb, KernelError,
+    RemoteRepo,
+};
 
-/// 公开的默认仓库（token 绝不写进代码）。
+/// 默认值（仓库本身在设置页的「云端仓库」里配，token 绝不写进代码）
 const DEFAULT_PLATFORM: &str = "gitee";
-const DEFAULT_OWNER: &str = "milay";
-const DEFAULT_REPO: &str = "clippings-storage";
 const DEFAULT_BRANCH: &str = "master";
 const DEFAULT_PATH: &str = "clippings/backup.json";
 
@@ -88,6 +88,8 @@ fn str_arg(args: &serde_json::Value, key: &str) -> Result<String, KernelError> {
 pub struct ClippingsHandle {
     db: Arc<KernelDb>,
     bus: Arc<EventBus>,
+    /// 壳的共享配置：云端仓库（与书签备份同一份，见 `ck_kernel::RemoteRepo`）
+    config: Arc<ConfigStore>,
     data_dir: std::path::PathBuf,
     /// 本地配置只灌一次（构造函数里表还不存在，必须等迁移跑完再读文件）
     bootstrapped: std::sync::atomic::AtomicBool,
@@ -125,144 +127,87 @@ impl ClippingsHandle {
     }
 
     /// 仓库配置：token 单独存，界面上只回「有没有 / 尾号 4 位」
-    fn config_json(&self) -> serde_json::Value {
+    /// 当前生效的仓库：优先设置页的共享配置，回退到旧版存在 clip_settings 里的那份。
+    /// 回退是为了已配过的用户不丢配置（升级后仍然能用，改一次设置就迁到共享配置）。
+    fn resolve_repo(&self) -> Option<RemoteRepo> {
         self.ensure_bootstrap();
-        let token = self.setting("token").unwrap_or_default();
-        serde_json::json!({
-            "platform": self.setting_or("platform", DEFAULT_PLATFORM),
-            "owner": self.setting_or("owner", DEFAULT_OWNER),
-            "repo": self.setting_or("repo", DEFAULT_REPO),
-            "branch": self.setting_or("branch", DEFAULT_BRANCH),
-            "path": self.setting_or("path", DEFAULT_PATH),
-            "apiBase": self.setting("apiBase").unwrap_or_default(),
-            "hasToken": !token.trim().is_empty(),
-            "tokenTail": if token.len() >= 4 { token[token.len() - 4..].to_string() } else { String::new() },
+        if let Some(r) = RemoteRepo::from_shared(&self.config, "clippingsPath", DEFAULT_PATH) {
+            return Some(r);
+        }
+        let owner = self.setting("owner")?;
+        let repo = self.setting("repo")?;
+        Some(RemoteRepo {
+            platform: self.setting_or("platform", DEFAULT_PLATFORM),
+            owner,
+            repo,
+            branch: self.setting_or("branch", DEFAULT_BRANCH),
+            path: self.setting_or("path", DEFAULT_PATH),
+            token: self.setting("token").unwrap_or_default(),
+            api_base: self.setting("apiBase").unwrap_or_default(),
         })
     }
 
-    fn repo_label(&self) -> String {
-        let c = self.config_json();
-        let owner = c["owner"].as_str().unwrap_or("");
-        let repo = c["repo"].as_str().unwrap_or("");
-        let branch = c["branch"].as_str().unwrap_or("");
-        let platform = if c["platform"].as_str() == Some("github") { "GitHub" } else { "Gitee" };
-        format!("{platform} · {owner}/{repo}@{branch}")
-    }
-
-    /// 构造 Contents API 的 URL（Gitee v5 / GitHub v3 的路径形状一致，鉴权方式不同）
-    fn content_url(&self, cfg: &serde_json::Value, with_token: bool) -> String {
-        let platform = cfg["platform"].as_str().unwrap_or(DEFAULT_PLATFORM);
-        let owner = cfg["owner"].as_str().unwrap_or("");
-        let repo = cfg["repo"].as_str().unwrap_or("");
-        let branch = cfg["branch"].as_str().unwrap_or("main");
-        let path = cfg["path"]
-            .as_str()
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or(DEFAULT_PATH);
-        let encoded: Vec<String> = path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(urlencode)
-            .collect();
-        let path = encoded.join("/");
-        // 自建 Gitee / GitHub Enterprise / 本地联调：apiBase 覆盖官方根地址
-        let custom = self.setting("apiBase").unwrap_or_default();
-        let custom = custom.trim().trim_end_matches('/').to_string();
-        if platform == "github" {
-            let root = if custom.is_empty() {
-                "https://api.github.com".to_string()
-            } else {
-                custom
-            };
-            format!(
-                "{root}/repos/{owner}/{repo}/contents/{path}?ref={}",
-                urlencode(branch)
-            )
-        } else {
-            let root = if custom.is_empty() {
-                "https://gitee.com/api/v5".to_string()
-            } else {
-                custom
-            };
-            let base = format!("{root}/repos/{owner}/{repo}/contents/{path}");
-            if with_token {
-                let token = self.setting("token").unwrap_or_default();
-                if token.trim().is_empty() {
-                    format!("{base}?ref={}", urlencode(branch))
+    /// 给界面看的配置摘要：token 只回尾号
+    fn config_json(&self) -> serde_json::Value {
+        self.ensure_bootstrap();
+        match self.resolve_repo() {
+            Some(r) => {
+                let token = r.token.trim();
+                let tail = if token.len() >= 4 {
+                    token[token.len() - 4..].to_string()
                 } else {
-                    format!(
-                        "{base}?access_token={}&ref={}",
-                        urlencode(token.trim()),
-                        urlencode(branch)
-                    )
-                }
-            } else {
-                format!("{base}?ref={}", urlencode(branch))
+                    String::new()
+                };
+                let shared = RemoteRepo::from_shared(&self.config, "clippingsPath", DEFAULT_PATH)
+                    .is_some();
+                serde_json::json!({
+                    "configured": true,
+                    "platform": r.platform,
+                    "owner": r.owner,
+                    "repo": r.repo,
+                    "branch": r.branch,
+                    "path": r.path,
+                    "apiBase": r.api_base,
+                    "hasToken": !token.is_empty(),
+                    "tokenTail": tail,
+                    "repoLabel": r.label(),
+                    // shared = 来自设置页；legacy = 还停在旧版设置里
+                    "source": if shared { "shared" } else { "legacy" },
+                })
             }
+            None => serde_json::json!({
+                "configured": false,
+                "platform": DEFAULT_PLATFORM,
+                "owner": "", "repo": "", "branch": DEFAULT_BRANCH,
+                "path": DEFAULT_PATH, "apiBase": "",
+                "hasToken": false, "tokenTail": "", "repoLabel": "",
+                "source": "none",
+            }),
         }
     }
 
     /// 拉远端 → 解析 → 落库。返回 {added, updated, removed, total, exportedAt}
     fn refresh(&self) -> Result<serde_json::Value, KernelError> {
-        let cfg = self.config_json();
-        if cfg["owner"].as_str().unwrap_or("").trim().is_empty()
-            || cfg["repo"].as_str().unwrap_or("").trim().is_empty()
-        {
-            return Err(KernelError::Module("还没配置剪藏仓库".into()));
-        }
-        let url = self.content_url(&cfg, true);
-        let platform = cfg["platform"].as_str().unwrap_or(DEFAULT_PLATFORM);
-        let token = self.setting("token").unwrap_or_default();
-
-        let mut req = ureq::get(&url).header("Accept", "application/json");
-        req = if platform == "github" {
-            req.header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "ConsoleKit-clippings")
-        } else {
-            req.header("User-Agent", "ConsoleKit-clippings")
-        };
-        if platform == "github" && !token.trim().is_empty() {
-            req = req.header("Authorization", &format!("Bearer {}", token.trim()));
+        let repo = self.resolve_repo().ok_or_else(|| {
+            KernelError::Module("还没配置云端仓库：设置 → 云端仓库（Gitee / GitHub 通用）".into())
+        })?;
+        if repo.token.trim().is_empty() {
+            return Err(KernelError::Module("还没填访问令牌：设置 → 云端仓库".into()));
         }
 
-        let payload = match req.call() {
-            Ok(mut r) => {
-                let v: serde_json::Value = r
-                    .body_mut()
-                    .read_json()
-                    .map_err(|e| KernelError::Module(format!("返回不是 JSON：{e}")))?;
-                // Contents API：{ content: base64, encoding: "base64", sha }
-                // ⚠ Gitee 对「路径不存在」返回的是 200 + `[]`（不是 404），
-                // 所以这里必须自己识别空响应，否则会报"没有 content 字段"这种内部黑话。
-                let Some(raw) = v.get("content").and_then(|c| c.as_str()) else {
-                    let path = cfg["path"].as_str().unwrap_or(DEFAULT_PATH);
-                    return Err(KernelError::Module(format!(
-                        "远端还没有 {path} —— 先在 ClippingsAPP 里点「同步到云端」再回来刷新"
-                    )));
-                };
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(raw.split_whitespace().collect::<String>())
-                    .map_err(|e| KernelError::Module(format!("base64 解码失败：{e}")))?;
-                String::from_utf8_lossy(&bytes).to_string()
-            }
-            Err(ureq::Error::StatusCode(code)) => {
-                let path = cfg["path"].as_str().unwrap_or(DEFAULT_PATH);
-                let hint = match code {
-                    401 => "Token 无效或已过期",
-                    403 => "Token 没有读权限（私有库要确认令牌对它有 repo 权限）",
-                    // 404 多半不是错误，而是"手机端还没推过"，给一句能照着做的提示
-                    404 => {
-                        return Err(KernelError::Module(format!(
-                            "远端还没有 {path} —— 先在 ClippingsAPP 里点「同步到云端」再回来刷新"
-                        )))
-                    }
-                    _ => "读取远端失败",
-                };
-                self.log_sync("error", hint, 0, 0, 0);
-                return Err(KernelError::Module(format!("HTTP {code}：{hint}")));
+        // 远端还没有文件是「首次使用」的正常状态，不是错误
+        let payload = match repo.fetch() {
+            Ok(Some((content, _sha))) => content,
+            Ok(None) => {
+                let msg = format!(
+                    "远端还没有 {} —— 先在 ClippingsAPP 里点「同步到云端」再回来刷新",
+                    repo.path
+                );
+                self.log_sync("error", &msg, 0, 0, 0);
+                return Err(KernelError::Module(msg));
             }
             Err(e) => {
-                let msg = format!("连不上仓库：{e}");
+                let msg = e.to_string();
                 self.log_sync("error", &msg, 0, 0, 0);
                 return Err(KernelError::Module(msg));
             }
@@ -284,7 +229,7 @@ impl ClippingsHandle {
             "added": added, "updated": updated,
             "removed": stats["removed"].as_u64().unwrap_or(0),
             "total": total, "exportedAt": exported_at,
-            "repo": self.repo_label(),
+            "repo": self.config_json()["repoLabel"].clone(),
         }))
     }
 
@@ -576,7 +521,7 @@ impl ClippingsHandle {
             "total": all_count,
             "shown": items.len(),
             "config": self.config_json(),
-            "repoLabel": self.repo_label(),
+            "repoLabel": self.config_json()["repoLabel"].clone(),
             "lastSync": self.last_sync(),
         }))
     }
@@ -641,19 +586,6 @@ impl ClippingsHandle {
     }
 }
 
-fn urlencode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 fn wrap(
     name: &str,
     f: impl Fn(serde_json::Value) -> Result<serde_json::Value, KernelError> + Send + Sync + 'static,
@@ -669,11 +601,17 @@ pub struct ClippingsModule {
 }
 
 impl ClippingsModule {
-    pub fn new(db: Arc<KernelDb>, bus: Arc<EventBus>, data_dir: std::path::PathBuf) -> Self {
+    pub fn new(
+        db: Arc<KernelDb>,
+        bus: Arc<EventBus>,
+        config: Arc<ConfigStore>,
+        data_dir: std::path::PathBuf,
+    ) -> Self {
         Self {
             handle: Arc::new(ClippingsHandle {
                 db,
                 bus,
+                config,
                 data_dir,
                 bootstrapped: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -729,26 +667,6 @@ impl DomainModule for ClippingsModule {
                 let h = self.handle.clone();
                 move |_| Ok(h.config_json())
             }),
-            wrap("settings_set", {
-                let h = self.handle.clone();
-                move |args| {
-                    for key in ["platform", "owner", "repo", "branch", "path", "apiBase"] {
-                        if let Some(v) = args.get(key).and_then(|x| x.as_str()) {
-                            h.set_setting(key, v.trim())?;
-                        }
-                    }
-                    // token 为空 = 不改（避免用户只是改了分支却把令牌清掉）
-                    if let Some(t) = args.get("token").and_then(|x| x.as_str()) {
-                        if !t.trim().is_empty() {
-                            h.set_setting("token", t.trim())?;
-                        }
-                    }
-                    if args.get("clearToken").and_then(|x| x.as_bool()) == Some(true) {
-                        h.set_setting("token", "")?;
-                    }
-                    Ok(h.config_json())
-                }
-            }),
         ]
     }
 }
@@ -757,16 +675,22 @@ impl DomainModule for ClippingsModule {
 mod tests {
     use super::*;
 
-    fn setup() -> (Arc<KernelDb>, ClippingsModule, std::path::PathBuf) {
+    fn setup() -> (Arc<KernelDb>, ClippingsModule, std::path::PathBuf, Arc<ConfigStore>) {
         let db = Arc::new(KernelDb::open_in_memory().unwrap());
         let bus = Arc::new(EventBus::new());
         let data = std::env::temp_dir().join(format!("ck-clip-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data);
-        let module = ClippingsModule::new(db.clone(), bus, data.clone());
+        let config = Arc::new(ConfigStore::open(&data.join("config.json")).unwrap());
+        let module = ClippingsModule::new(db.clone(), bus, config.clone(), data.clone());
         let mut registry = ck_kernel::ModuleRegistry::new();
-        registry.register(Arc::new(ClippingsModule::new(db.clone(), Arc::new(EventBus::new()), data.clone())) as Arc<dyn DomainModule>);
+        registry.register(Arc::new(ClippingsModule::new(
+            db.clone(),
+            Arc::new(EventBus::new()),
+            config.clone(),
+            data.clone(),
+        )) as Arc<dyn DomainModule>);
         registry.migrate_all(&db).unwrap();
-        (db, module, data)
+        (db, module, data, config)
     }
 
     fn payload(clips: &[(&str, &str, &str, &[&str])]) -> serde_json::Value {
@@ -788,7 +712,7 @@ mod tests {
 
     #[test]
     fn apply_payload_upserts_and_prunes() {
-        let (_db, module, data) = setup();
+        let (_db, module, data, _cfg) = setup();
         let h = &module.handle;
 
         let first = h
@@ -830,7 +754,7 @@ mod tests {
 
     #[test]
     fn rejects_foreign_payload() {
-        let (_db, module, data) = setup();
+        let (_db, module, data, _cfg) = setup();
         let bad = serde_json::json!({ "app": "bookmarks", "clips": [] });
         assert!(module.handle.apply_payload(&bad).is_err());
         let _ = std::fs::remove_dir_all(&data);
@@ -845,7 +769,7 @@ mod tests {
         let Ok(token) = std::env::var("CK_GITEE_TOKEN") else {
             return;
         };
-        let (db, module, data) = setup();
+        let (db, module, data, _cfg) = setup();
         let _registry = ck_kernel::ModuleRegistry::new();
         let _ = db;
         let h = &module.handle;
@@ -873,7 +797,7 @@ mod tests {
     /// 端到端：HTTP 拉取 → base64 → 解析 → 落库（指向本地假仓库，不依赖外网）
     #[test]
     fn refresh_against_local_mock_repo() {
-        let (db, module, data) = setup();
+        let (db, module, data, cfg) = setup();
         let h = &module.handle;
         // 起一个只服务这份 JSON 的极简 HTTP 服务
         let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
@@ -889,7 +813,10 @@ mod tests {
                 "tags": [{ "name": "GIS", "color": 0, "sort": 0 }], "settings": {}, "images": []
             }
         });
-        let payload = base64::engine::general_purpose::STANDARD.encode(body["content"].to_string());
+        let payload = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(body["content"].to_string())
+        };
         let response = serde_json::json!({
             "name": "backup.json", "path": "clippings/backup.json", "sha": "abc",
             "content": payload, "encoding": "base64"
@@ -910,12 +837,17 @@ mod tests {
             }
         });
 
-        h.set_setting("platform", "gitee").unwrap();
-        h.set_setting("owner", "milay").unwrap();
-        h.set_setting("repo", "clippings-storage").unwrap();
-        h.set_setting("branch", "master").unwrap();
-        h.set_setting("path", "clippings/backup.json").unwrap();
-        h.set_setting("apiBase", &format!("http://{addr}")).unwrap();
+        // 走「设置页共享配置」这条正路（书签备份与剪藏用同一份）
+        cfg.set_for_shell(
+            "remote",
+            serde_json::json!({
+                "platform": "gitee", "owner": "milay", "repo": "clippings-storage",
+                "branch": "master", "token": "tk",
+                "clippingsPath": "clippings/backup.json",
+                "apiBase": format!("http://{addr}")
+            }),
+        )
+        .unwrap();
 
         let out = h.refresh().unwrap();
         assert_eq!(out["added"].as_u64(), Some(1));
@@ -950,11 +882,18 @@ mod tests {
         )
         .unwrap();
 
-        let module = ClippingsModule::new(db.clone(), bus, data.clone());
+        let config = Arc::new(ConfigStore::open(&data.join("config.json")).unwrap());
+        let module = ClippingsModule::new(db.clone(), bus, config.clone(), data.clone());
         let mut registry = ck_kernel::ModuleRegistry::new();
-        registry.register(Arc::new(ClippingsModule::new(db.clone(), Arc::new(EventBus::new()), data.clone())) as Arc<dyn DomainModule>);
+        registry.register(Arc::new(ClippingsModule::new(
+            db.clone(),
+            Arc::new(EventBus::new()),
+            config,
+            data.clone(),
+        )) as Arc<dyn DomainModule>);
         registry.migrate_all(&db).unwrap();
 
+        // 这个用例验证「旧版 clip_settings / 本地文件」的回退路径仍有效
         let cfg = module.handle.config_json();
         assert_eq!(cfg["owner"].as_str(), Some("milay"));
         assert_eq!(cfg["repo"].as_str(), Some("clippings-storage"));

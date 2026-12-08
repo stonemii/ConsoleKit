@@ -29,11 +29,15 @@ export interface BridgeStatus {
   boundClientId: string
 }
 
-export interface GhConfig {
-  repo: string
+/** 云端备份现状：仓库配置在「设置 → 云端仓库」，这里只是只读摘要 */
+export interface RemoteInfo {
+  configured: boolean
+  platform: string
+  repoLabel: string
   path: string
   branch: string
   hasToken: boolean
+  lastBackupAt?: string | null
 }
 
 /** 树里扁平化出来的文件夹行 */
@@ -103,7 +107,15 @@ export const useBookmarkStore = defineStore('bookmark', {
     roots: null as Record<string, BookmarkNode> | null,
     snapshotAt: 0,
     status: null as BridgeStatus | null,
-    gh: { repo: '', path: 'consolekit/bookmarks.json', branch: 'main', hasToken: false } as GhConfig,
+    remote: {
+      configured: false,
+      platform: 'gitee',
+      repoLabel: '',
+      path: 'consolekit/bookmarks.json',
+      branch: '',
+      hasToken: false,
+      lastBackupAt: null,
+    } as RemoteInfo,
     ops: [] as PendingOp[],
     loading: false,
     error: '',
@@ -169,16 +181,16 @@ export const useBookmarkStore = defineStore('bookmark', {
       this.loading = true
       this.error = ''
       try {
-        const [status, snap, gh, ops] = await Promise.all([
+        const [status, snap, remote, ops] = await Promise.all([
           ipc<BridgeStatus>('bookmark', 'status'),
           ipc<{ at: number; tree: { roots?: Record<string, BookmarkNode> } | null }>('bookmark', 'snapshot'),
-          ipc<GhConfig>('bookmark', 'settings'),
+          ipc<RemoteInfo>('bookmark', 'remote_info'),
           ipc<{ ops: PendingOp[] }>('bookmark', 'op_list'),
         ])
         this.status = status
         this.snapshotAt = snap.at
         this.roots = snap.tree?.roots ?? null
-        this.gh = gh
+        this.remote = remote
         this.ops = ops.ops ?? []
       } catch (e) {
         this.error = String(e)
@@ -220,15 +232,15 @@ export const useBookmarkStore = defineStore('bookmark', {
       return await ipc<{ dir: string; files: number }>('bookmark', 'export_extension', { dir })
     },
 
-    async backupGithub() {
-      return await ipc<{ target: string; branch: string; url?: string; sha?: string }>(
-        'bookmark',
-        'backup_github'
-      )
-    },
-
-    async saveGh(patch: Partial<GhConfig> & { token?: string }) {
-      this.gh = await ipc<GhConfig>('bookmark', 'settings_set', patch)
+    /** 推一份快照到云端仓库（Gitee / GitHub 同一套，配置在设置页） */
+    async backupRemote() {
+      return await ipc<{
+        target: string
+        branch: string
+        platform: string
+        sha?: string | null
+        bytes: number
+      }>('bookmark', 'backup_remote')
     },
 
     /** 断开当前浏览器绑定，换另一个浏览器用 */

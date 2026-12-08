@@ -26,13 +26,31 @@ const sections = [
   { id: 'general', label: '常规' },
   { id: 'appearance', label: '外观' },
   { id: 'data', label: '数据与备份' },
+  { id: 'remote', label: '云端仓库' },
   { id: 'about', label: '关于' },
 ] as const
 const active = ref<string>('appearance')
 
 onMounted(() => {
   void settings.init()
+  void settings.loadRemote()
 })
+
+/** 云端仓库：书签备份与剪藏镜像共用，模块只读这里写入的配置 */
+const remoteSaving = ref(false)
+const remoteMsg = ref('')
+async function saveRemote() {
+  remoteSaving.value = true
+  try {
+    await settings.saveRemote()
+    remoteMsg.value = '已保存'
+    setTimeout(() => (remoteMsg.value = ''), 2400)
+  } catch (e) {
+    remoteMsg.value = `保存失败：${String((e as { message?: string })?.message ?? e)}`
+  } finally {
+    remoteSaving.value = false
+  }
+}
 
 const SHORTCUTS = [
   [`${mod} + K`, '命令面板'],
@@ -126,6 +144,84 @@ async function openDataDir() {
           </p>
         </section>
 
+        <!-- 云端仓库：书签备份 + 剪藏镜像共用 -->
+        <section v-else-if="active === 'remote'">
+          <h2>云端仓库</h2>
+          <p class="note remote-intro">
+            书签备份与剪藏镜像共用这一份仓库配置：Gitee 与 GitHub 都支持，
+            令牌只存本机 <code>config.json</code>，不会随仓库外传。
+          </p>
+
+          <div class="remote-grid">
+            <label class="field">
+              <span>平台</span>
+              <select v-model="settings.remote.platform">
+                <option value="gitee">Gitee</option>
+                <option value="github">GitHub</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>分支</span>
+              <input v-model="settings.remote.branch" type="text" placeholder="master" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span>用户名 / 组织</span>
+              <input v-model="settings.remote.owner" type="text" placeholder="milay" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span>仓库名</span>
+              <input v-model="settings.remote.repo" type="text" placeholder="clippings-storage" spellcheck="false" />
+            </label>
+            <label class="field wide">
+              <span>访问令牌</span>
+              <input
+                v-model="settings.remote.token"
+                type="password"
+                placeholder="GitHub 用 personal access token；Gitee 用私人令牌"
+                spellcheck="false"
+              />
+            </label>
+            <label class="field wide">
+              <span>书签备份路径</span>
+              <input
+                v-model="settings.remote.bookmarksPath"
+                type="text"
+                placeholder="consolekit/bookmarks.json"
+                spellcheck="false"
+              />
+            </label>
+            <label class="field wide">
+              <span>剪藏文件路径</span>
+              <input
+                v-model="settings.remote.clippingsPath"
+                type="text"
+                placeholder="clippings/backup.json"
+                spellcheck="false"
+              />
+            </label>
+            <label class="field wide">
+              <span>API 地址（可选）</span>
+              <input
+                v-model="settings.remote.apiBase"
+                type="text"
+                placeholder="留空用官方；自建 Gitee / GitHub Enterprise 才填"
+                spellcheck="false"
+              />
+            </label>
+          </div>
+
+          <div class="remote-actions">
+            <button class="btn primary" type="button" :disabled="remoteSaving" @click="saveRemote">
+              {{ remoteSaving ? '保存中…' : '保存' }}
+            </button>
+            <span v-if="remoteMsg" class="remote-msg">{{ remoteMsg }}</span>
+          </div>
+          <p class="note">
+            权限：Gitee 令牌需要 <code>projects</code> 读写；GitHub 令牌需要 <code>repo</code>（公开库 <code>public_repo</code> 亦可）。
+            保存后到「书签 → 云端备份」或「剪藏 → 刷新」即可验证。
+          </p>
+        </section>
+
         <!-- 关于 -->
         <section v-else>
           <h2>关于 ConsoleKit</h2>
@@ -144,6 +240,50 @@ async function openDataDir() {
 </template>
 
 <style scoped>
+.remote-intro {
+  margin-bottom: 14px;
+}
+.remote-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  max-width: 720px;
+}
+.remote-grid .field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+}
+.remote-grid .field.wide {
+  grid-column: 1 / -1;
+}
+.remote-grid input,
+.remote-grid select {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  font-size: 12px;
+  outline: none;
+}
+.remote-grid input:focus,
+.remote-grid select:focus {
+  border-color: var(--ck-accent);
+}
+.remote-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 0 8px;
+}
+.remote-msg {
+  font-size: 11px;
+  color: var(--ck-accent);
+}
 .settings-page {
   display: flex;
   flex-direction: column;

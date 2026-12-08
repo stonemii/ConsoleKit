@@ -31,6 +31,7 @@ packages/mod-skill   技能域（S 屏）
 packages/mod-command 命令域（C/R 屏）
 packages/mod-bookmark 书签域（B 屏）
 packages/mod-clippings 剪藏域（C 屏）：Gitee / GitHub 上的剪藏镜像（只读）
+                     （与书签备份共用「设置 → 云端仓库」这份配置）
 apps/desktop         组合根：壳 + 窗口 chrome + hub 首页 + tauri 壳 crate
 crates/ck-kernel     后端内核：模块 trait、SQLite 迁移命名空间、配置、事件
 crates/ck-mod-*      各域后端（含 bookmark：本地桥 / 快照 / 操作队列 / 导出 / GitHub 备份；
@@ -61,13 +62,18 @@ IPC 命令强制 `domain__action` 前缀；数据表前缀 `app_ / skill_ / cmd_
 - 远端还没有文件时不会报错，而是提示「先在 ClippingsAPP 里同步一次」
 - 图片：云端只存文件名，二进制不在仓库里，所以详情里只标注、不渲染
 
-### 配置
+### 配置（与书签备份共用）
 
-界面：「剪藏」→ 右上角「仓库设置」。或直接写 `<数据目录>/clippings.json`：
+**设置 → 云端仓库**，一份配置两个模块共用（平台 / 用户名 / 仓库 / 分支 / 令牌 +
+书签备份路径 + 剪藏文件路径）。也可直接写 `<数据目录>/config.json`：
 
 ```json
-{ "platform": "gitee", "owner": "milay", "repo": "clippings-storage",
-  "branch": "master", "path": "clippings/backup.json", "token": "<personal access token>" }
+{ "shell": { "remote": {
+  "platform": "gitee", "owner": "milay", "repo": "clippings-storage",
+  "branch": "master", "token": "<personal access token>",
+  "bookmarksPath": "consolekit/bookmarks.json",
+  "clippingsPath": "clippings/backup.json", "apiBase": ""
+} } }
 ```
 
 `<数据目录>`：Windows 是 `%APPDATA%/com.risomi.consolekit`，macOS 是
