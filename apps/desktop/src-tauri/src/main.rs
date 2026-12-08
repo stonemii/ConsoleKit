@@ -353,6 +353,22 @@ fn main() {
             // 启动期迁移：fail-fast（方案 §3.3）
             registry.read().migrate_all(&db)?;
 
+            // 兜底显示：窗口默认 visible:false，正常路径由前端首帧后调用 show()。
+            // 万一前端脚本挂了 / 资源加载失败，这里 4s 后强制显示，
+            // 否则窗口永远隐藏，用户会以为应用根本没启动。
+            {
+                let h = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                    if let Some(w) = h.get_webview_window("main") {
+                        if !w.is_visible().unwrap_or(true) {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                });
+            }
+
             app.manage(AppState {
                 db,
                 bus,
