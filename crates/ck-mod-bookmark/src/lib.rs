@@ -55,7 +55,9 @@ const MIGRATIONS: &[(i64, &str)] = &[(
 
 const DEFAULT_PORT: u16 = 47821;
 /// 桥只接受这几种操作，扩展侧按 kind 分派
-const OP_KINDS: [&str; 4] = ["create", "update", "remove", "move"];
+/// create_tree：一次建整棵子树。导入浏览器导出的 HTML 时用它——
+/// 逐条 create 不仅要排上千个 op，还拿不到「刚建好的文件夹 id」去挂子节点。
+const OP_KINDS: [&str; 5] = ["create", "update", "remove", "move", "create_tree"];
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -340,49 +342,68 @@ impl BookmarkHandle {
     // ---------------- 导入浏览器导出文件 ----------------
     /// 解析 Netscape HTML / JSON 书签文件，按 URL 去重后逐个塞进操作队列。
     /// 不做目录重建：全部导到 `parentId` 指定的文件夹（前端默认当前选中目录）。
+    /// 导入书签文件（浏览器导出的 HTML 或 JSON）。
+    ///
+    /// 保留文件夹层级：整棵树作为**一条** `create_tree` 操作排队，扩展递归建。
+    /// 没有快照（没连过扩展）也能导入——此时 parentId 用根别名 `__root_bar__`，
+    /// 扩展连上后自动解析成真实根文件夹，操作会一直躺在队列里等它。
     fn import_file(&self, args: &serde_json::Value) -> Result<serde_json::Value, KernelError> {
         let path = str_arg(args, "path")?;
-        let parent_id = str_arg(args, "parentId")?;
+        let parent_id = args
+            .get("parentId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("__root_bar__")
+            .to_string();
         let raw = std::fs::read_to_string(&path)
             .map_err(|e| KernelError::Module(format!("读取文件失败：{e}")))?;
 
-        let found = if raw.trim_start().starts_with('{') {
-            parse_json_bookmarks(&raw)
+        let nodes = if raw.trim_start().starts_with('{') {
+            parse_json_tree(&raw)
         } else {
-            parse_netscape_bookmarks(&raw)
+            parse_netscape_tree(&raw)
         };
-        if found.is_empty() {
-            return Err(KernelError::Module("文件里没解析到书签".into()));
+        if nodes.is_empty() {
+            return Err(KernelError::Module(
+                "文件里没解析到书签（支持 Chrome / Edge / Firefox 导出的 HTML 或 JSON）".into(),
+            ));
         }
+        let (folders, links) = count_nodes(&nodes);
 
-        // 现有快照里的 URL 全部归一化，用于跳过重复
+        // 只有在有快照时才谈得上「重复」：没有浏览器真相就没有可比对的集合
         let mut seen = std::collections::HashSet::new();
         let snap = self.snapshot_get()?;
-        if let Some(roots) = snap["tree"].get("roots") {
-            collect_snapshot_urls(roots, &mut seen);
+        let has_snapshot = !snap["tree"].is_null();
+        // ⚠ collect_snapshot_urls 吃的是「单个节点」，必须遍历 roots 的**每个值**。
+        // 直接把 roots 映射传进去时它既没有 url 也没有 children，一条都收不到——
+        // 旧版导入的"跳过重复"因此从来没真正生效过。
+        if let Some(roots) = snap["tree"].get("roots").and_then(|r| r.as_object()) {
+            for node in roots.values() {
+                collect_snapshot_urls(node, &mut seen);
+            }
         }
 
-        let total = found.len();
-        let mut added = 0usize;
-        let mut skipped = 0usize;
-        for (url, title) in found {
-            let key = normalize_url(&url);
-            if key.is_empty() || !seen.insert(key) {
-                skipped += 1;
-                continue;
-            }
-            self.op_enqueue(
-                "create",
-                &serde_json::json!({
-                    "parentId": parent_id,
-                    "title": if title.trim().is_empty() { url.clone() } else { title },
-                    "url": url,
-                }),
-            )?;
-            added += 1;
+        let (kept, skipped) = prune_duplicates(nodes, &mut seen, has_snapshot);
+        let (kept_folders, kept_links) = count_nodes(&kept);
+        if kept.is_empty() {
+            return Ok(serde_json::json!({
+                "found": links, "added": 0, "skipped": skipped,
+                "folders": folders, "queued": false, "hasSnapshot": has_snapshot,
+            }));
         }
+
+        self.op_enqueue(
+            "create_tree",
+            &serde_json::json!({ "parentId": parent_id, "nodes": kept }),
+        )?;
         Ok(serde_json::json!({
-            "found": total, "added": added, "skipped": skipped,
+            "found": links,
+            "added": kept_links,
+            "skipped": skipped,
+            "folders": kept_folders,
+            "foldersTotal": folders,
+            "queued": true,
+            "hasSnapshot": has_snapshot,
         }))
     }
 
@@ -595,36 +616,31 @@ fn collect_snapshot_urls(node: &serde_json::Value, out: &mut std::collections::H
 }
 
 /// Netscape 书签文件：`<DT><A HREF="..." ADD_DATE="...">标题</A>`
-fn parse_netscape_bookmarks(html: &str) -> Vec<(String, String)> {
-    let lower = html.to_lowercase();
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(rel) = lower[cursor..].find("<a ") {
-        let start = cursor + rel;
-        let Some(rel_end) = lower[start..].find("</a>") else { break };
-        let end = start + rel_end;
-        let segment = &html[start..end];
-        let lower_seg = &lower[start..end];
-        if let Some(href_pos) = lower_seg.find("href=\"") {
-            let after = &segment[href_pos + 6..];
-            if let Some(quote) = after.find('"') {
-                let url = after[..quote].to_string();
-                let title = segment
-                    .split_once('>')
-                    .map(|(_, t)| strip_tags(t))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    out.push((url, title));
-                }
-            }
-        }
-        cursor = end + 4;
-    }
-    out
+/// 导入用的节点：有 url 是书签，没有 url 是文件夹（children 非空）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ImportNode {
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ImportNode>,
 }
 
+impl ImportNode {
+    fn link(url: &str, title: &str) -> Self {
+        Self {
+            title: if title.trim().is_empty() {
+                url.to_string()
+            } else {
+                title.trim().to_string()
+            },
+            url: Some(url.to_string()),
+            children: Vec::new(),
+        }
+    }
+}
+
+/// 去掉标签只留文本（`<A ...>标题</A>` 里的标题）
 fn strip_tags(s: &str) -> String {
     let mut out = String::new();
     let mut inside = false;
@@ -639,39 +655,317 @@ fn strip_tags(s: &str) -> String {
     out
 }
 
-/// 浏览器导出的 JSON：`{ roots: { bookmark_bar|other|... , children: [...] } }`
-fn parse_json_bookmarks(raw: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return out;
-    };
-    fn walk(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
-        if let Some(u) = node.get("url").and_then(|x| x.as_str()) {
-            let title = node
-                .get("name")
-                .or_else(|| node.get("title"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            out.push((u.to_string(), title));
-        }
-        if let Some(children) = node.get("children").and_then(|x| x.as_array()) {
-            for c in children {
-                walk(c, out);
+/// 解析浏览器导出的 HTML（Netscape Bookmark File），**保留文件夹层级**。
+///
+/// 结构形如：
+/// ```html
+/// <DL><p>
+///   <DT><H3>书签栏</H3>
+///   <DL><p>
+///     <DT><A HREF="https://a">A</A>
+///     <DT><H3>子文件夹</H3>
+///     <DL><p><DT><A HREF="https://b">B</A></DL><p>
+///   </DL><p>
+/// </DL>
+/// ```
+/// 关键点：`<H3>` 是下一层 `<DL>` 的「所有者」——解析时把它挂到 `pending`，
+/// 碰到 `<DL>` 才真正成为一层，`</DL>` 时结算。旧实现只 grep `<a href>`，
+/// 所有书签都被拍平到同一个文件夹里。
+fn parse_netscape_tree(html: &str) -> Vec<ImportNode> {
+    // 只折 ASCII 大小写：中文不会改变字节长度，索引可安全复用
+    let lower = html.to_ascii_lowercase();
+    let mut frames: Vec<(Option<ImportNode>, Vec<ImportNode>)> = vec![(None, Vec::new())];
+    let mut pending: Option<ImportNode> = None;
+    let mut i = 0usize;
+
+    const TAGS: [&str; 5] = ["<dl", "</dl", "<h3", "<a ", "<dt"];
+    while i < lower.len() {
+        let rest = &lower[i..];
+        let next = TAGS
+            .iter()
+            .filter_map(|t| rest.find(t).map(|p| (p, *t)))
+            .min_by_key(|(p, _)| *p);
+        let Some((rel, tag)) = next else { break };
+        let at = i + rel;
+        match tag {
+            "<dl" => {
+                frames.push((pending.take(), Vec::new()));
+                i = at + 3;
             }
+            "</dl" => {
+                if frames.len() > 1 {
+                    let (owner, items) = frames.pop().expect("len > 1");
+                    match owner {
+                        Some(mut f) => {
+                            f.children = items;
+                            if let Some(parent) = frames.last_mut() {
+                                parent.1.push(f);
+                            }
+                        }
+                        None => {
+                            // 顶层 DL（<H1>Bookmarks</H1> 后面那个）：内容直接并进根层
+                            if let Some(parent) = frames.last_mut() {
+                                parent.1.extend(items);
+                            }
+                        }
+                    }
+                }
+                i = at + 4;
+            }
+            "<h3" => {
+                let end = lower[at..].find("</h3").map(|p| at + p).unwrap_or(lower.len());
+                let seg = &html[at..end];
+                let raw_title = seg.split_once('>').map(|(_, t)| t).unwrap_or("");
+                pending = Some(ImportNode {
+                    title: decode_entities(&strip_tags(raw_title)).trim().to_string(),
+                    url: None,
+                    children: Vec::new(),
+                });
+                i = end + 5;
+            }
+            "<a " => {
+                let end = lower[at..].find("</a").map(|p| at + p).unwrap_or(lower.len());
+                let seg = &html[at..end];
+                if let Some(href) = extract_href(seg) {
+                    let url = decode_entities(href.trim());
+                    if is_importable_url(&url) {
+                        let raw_title = seg.split_once('>').map(|(_, t)| t).unwrap_or("");
+                        let title = decode_entities(&strip_tags(raw_title));
+                        let node = ImportNode::link(&url, &title);
+                        if let Some(frame) = frames.last_mut() {
+                            frame.1.push(node);
+                        }
+                    }
+                }
+                i = end + 3;
+            }
+            _ => i = at + 3, // <dt>：只是分隔符，真正的内容在后面的 H3 / A 里
         }
     }
-    match v.get("roots") {
-        Some(roots) => {
-            if let Some(obj) = roots.as_object() {
-                for node in obj.values() {
-                    walk(node, &mut out);
+
+    // 收尾：没闭合的层按「有主则归主，无主则并进上一层」处理
+    while frames.len() > 1 {
+        let (owner, items) = frames.pop().expect("len > 1");
+        match owner {
+            Some(mut f) => {
+                f.children = items;
+                if let Some(parent) = frames.last_mut() {
+                    parent.1.push(f);
+                }
+            }
+            None => {
+                if let Some(parent) = frames.last_mut() {
+                    parent.1.extend(items);
                 }
             }
         }
-        None => walk(&v, &mut out),
+    }
+    // 末尾孤立的 <H3>（后面没有 DL）
+    if let Some(f) = pending.take() {
+        if let Some(root) = frames.last_mut() {
+            root.1.push(f);
+        }
+    }
+    frames.pop().map(|(_, v)| v).unwrap_or_default()
+}
+
+/// 取第一个 href：兼容 `href=".."` / `href='..'` / `href=..`，属性名大小写不限
+fn extract_href(seg: &str) -> Option<String> {
+    let lower = seg.to_ascii_lowercase();
+    let at = lower.find("href")?;
+    let after = seg[at + 4..].trim_start();
+    let rest = after.strip_prefix('=')?.trim_start();
+    let url = if let Some(r) = rest.strip_prefix('"') {
+        r.split('"').next()
+    } else if let Some(r) = rest.strip_prefix('\'') {
+        r.split('\'').next()
+    } else {
+        rest.split([' ', '>', '\t', '\r', '\n']).next()
+    };
+    url.filter(|u| !u.is_empty()).map(|u| u.to_string())
+}
+
+/// 浏览器能接受的书签 URL：空的和 Firefox 的 `place:`（智能书签）跳过
+fn is_importable_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.is_empty() {
+        return false;
+    }
+    let lower = u.to_ascii_lowercase();
+    !lower.starts_with("place:")
+}
+
+/// HTML 实体还原：导出文件里 `&amp;` / `&#39;` 常见（标题里带 & 和引号）
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == '&' {
+            if let Some(semi) = bytes[i..].iter().position(|&c| c == ';') {
+                let ent: String = bytes[i + 1..i + semi].iter().collect();
+                let lower = ent.to_ascii_lowercase();
+                let replacement = match lower.as_str() {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" | "#39" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ => {
+                        if let Some(hex) = lower.strip_prefix("#x") {
+                            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                        } else if let Some(dec) = lower.strip_prefix('#') {
+                            dec.parse::<u32>().ok().and_then(char::from_u32)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(ch) = replacement {
+                    out.push(ch);
+                    i += semi + 1;
+                    continue;
+                }
+                if semi > 12 {
+                    // 不像实体，原样输出 &
+                    out.push('&');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
     out
+}
+
+/// 浏览器导出的 JSON：`{ roots: { bookmark_bar|other|... , children: [...] } }`
+/// 同样保留层级；根节点的 children 直接作为导入内容（不在目标文件夹里再套一层「书签栏」）
+fn parse_json_tree(raw: &str) -> Vec<ImportNode> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    fn conv(node: &serde_json::Value) -> Option<ImportNode> {
+        let title = node
+            .get("name")
+            .or_else(|| node.get("title"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(u) = node
+            .get("url")
+            .and_then(|x| x.as_str())
+            .filter(|u| !u.trim().is_empty())
+        {
+            if !is_importable_url(u) {
+                return None;
+            }
+            return Some(ImportNode::link(u, &title));
+        }
+        let children: Vec<ImportNode> = node
+            .get("children")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(conv).collect())
+            .unwrap_or_default();
+        if title.trim().is_empty() && children.is_empty() {
+            return None;
+        }
+        Some(ImportNode {
+            title: title.trim().to_string(),
+            url: None,
+            children,
+        })
+    }
+
+    let mut out = Vec::new();
+    match v.get("roots").and_then(|r| r.as_object()) {
+        Some(roots) => {
+            for node in roots.values() {
+                if let Some(n) = conv(node) {
+                    // 根文件夹本身不导入，导入它下面的内容
+                    out.extend(n.children);
+                }
+            }
+        }
+        None => {
+            if let Some(arr) = v.as_array() {
+                for node in arr {
+                    if let Some(n) = conv(node) {
+                        out.push(n);
+                    }
+                }
+            } else if let Some(n) = conv(&v) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+fn count_nodes(nodes: &[ImportNode]) -> (usize, usize) {
+    let mut folders = 0usize;
+    let mut links = 0usize;
+    for n in nodes {
+        if n.url.is_some() {
+            links += 1;
+        } else {
+            folders += 1;
+        }
+        let (f, l) = count_nodes(&n.children);
+        folders += f;
+        links += l;
+    }
+    (folders, links)
+}
+
+/// 去掉已经在快照里的 URL；剪空的文件夹一并丢掉。
+/// `seen` 里已有快照 URL，返回 (保留的树, 跳过条数)
+fn prune_duplicates(
+    nodes: Vec<ImportNode>,
+    seen: &mut std::collections::HashSet<String>,
+    dedupe: bool,
+) -> (Vec<ImportNode>, usize) {
+    let mut skipped = 0usize;
+    fn walk(
+        node: ImportNode,
+        seen: &mut std::collections::HashSet<String>,
+        dedupe: bool,
+        skipped: &mut usize,
+    ) -> Option<ImportNode> {
+        if let Some(url) = node.url.clone() {
+            if dedupe {
+                let key = normalize_url(&url);
+                if key.is_empty() || !seen.insert(key) {
+                    *skipped += 1;
+                    return None;
+                }
+            }
+            return Some(node);
+        }
+        let children: Vec<ImportNode> = node
+            .children
+            .into_iter()
+            .filter_map(|c| walk(c, seen, dedupe, skipped))
+            .collect();
+        if children.is_empty() {
+            *skipped += 1; // 空文件夹也算跳过（没内容可建）
+            return None;
+        }
+        Some(ImportNode {
+            children,
+            ..node
+        })
+    }
+    let kept = nodes
+        .into_iter()
+        .filter_map(|n| walk(n, seen, dedupe, &mut skipped))
+        .collect();
+    (kept, skipped)
 }
 
 // ---------------- 本地桥 ----------------
@@ -1105,6 +1399,168 @@ mod tests {
         assert_eq!(cleared["removed"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 浏览器导出的 HTML：必须保留文件夹层级（旧实现会全拍平）
+    #[test]
+    fn netscape_html_keeps_folder_tree() {
+        let html = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
+<TITLE>Bookmarks</TITLE>
+<H1>Bookmarks</H1>
+<DL><p>
+    <DT><H3>书签栏</H3>
+    <DL><p>
+        <DT><A HREF="https://a.example" ADD_DATE="1">A 站点</A>
+        <DT><H3>渔业 &amp; GIS</H3>
+        <DL><p>
+            <DT><A HREF='https://b.example'>带 &amp; 与单引号的 B</A>
+            <DT><A HREF=https://c.example>无引号 C</A>
+        </DL><p>
+        <DT><A HREF="javascript:alert(1)">小书签</A>
+    </DL><p>
+    <DT><H3>其他书签</H3>
+    <DL><p>
+        <DT><A HREF="https://d.example">D</A>
+    </DL><p>
+</DL><p>"#;
+        let tree = parse_netscape_tree(html);
+        assert_eq!(tree.len(), 2, "顶层应有两个文件夹");
+
+        let bar = &tree[0];
+        assert_eq!(bar.title, "书签栏");
+        assert!(bar.url.is_none());
+        // A 站点 + 小书签 + 子文件夹
+        assert_eq!(bar.children.len(), 3);
+        assert_eq!(bar.children[0].title, "A 站点");
+        assert_eq!(bar.children[0].url.as_deref(), Some("https://a.example"));
+
+        let sub = &bar.children[1];
+        assert_eq!(sub.title, "渔业 & GIS", "H3 里的 &amp; 要还原");
+        assert_eq!(sub.children.len(), 2);
+        // 单引号属性
+        assert_eq!(sub.children[0].url.as_deref(), Some("https://b.example"));
+        assert_eq!(sub.children[0].title, "带 & 与单引号的 B");
+        // 无引号属性
+        assert_eq!(sub.children[1].url.as_deref(), Some("https://c.example"));
+
+        // 书签小工具（javascript:）要保留，用户导出里确实有
+        assert_eq!(
+            bar.children[2].url.as_deref(),
+            Some("javascript:alert(1)")
+        );
+
+        let (folders, links) = count_nodes(&tree);
+        // A / B / C / 小书签 / D = 5 条；书签栏 + 渔业&GIS + 其他书签 = 3 个文件夹
+        assert_eq!((folders, links), (3, 5), "3 个文件夹 + 5 条书签");
+    }
+
+    /// 没有快照也能导入：排一条 create_tree，父级用根别名
+    #[test]
+    fn import_html_without_snapshot_queues_tree() {
+        let (db, _bus, registry, data) = setup();
+        let dir = std::env::temp_dir().join(format!("ck-bm-import-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("bookmarks.html");
+        std::fs::write(
+            &file,
+            r#"<DL><p>
+                 <DT><H3>工作</H3>
+                 <DL><p>
+                   <DT><A HREF="https://w1.example">W1</A>
+                   <DT><A HREF="https://w2.example">W2</A>
+                 </DL><p>
+               </DL><p>"#,
+        )
+        .unwrap();
+
+        let out = registry
+            .call(
+                &db,
+                DomainId::Bookmark,
+                "import_file",
+                serde_json::json!({ "path": file.to_string_lossy(), "parentId": "" }),
+            )
+            .unwrap();
+        assert_eq!(out["queued"].as_bool(), Some(true), "应排队");
+        assert_eq!(out["hasSnapshot"].as_bool(), Some(false), "本用例没有快照");
+        assert_eq!(out["added"].as_u64(), Some(2));
+        assert_eq!(out["folders"].as_u64(), Some(1));
+
+        // 队列里是一条 create_tree，而不是两条 create
+        let ops = registry
+            .call(&db, DomainId::Bookmark, "op_list", serde_json::json!({}))
+            .unwrap();
+        let list = ops["ops"].as_array().cloned().unwrap_or_default();
+        assert_eq!(list.len(), 1, "整棵树应排成一条操作");
+        assert_eq!(list[0]["kind"].as_str(), Some("create_tree"));
+        let payload = &list[0]["payload"];
+        assert_eq!(payload["parentId"].as_str(), Some("__root_bar__"));
+        assert_eq!(payload["nodes"][0]["children"].as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 有快照时：已经存在的 URL 不重复导入，剪空的文件夹不建
+    #[test]
+    fn import_html_skips_existing_urls() {
+        let (db, _bus, registry, data) = setup();
+        // 造一份快照：书签栏里已有 https://dup.example
+        let tree = serde_json::json!({
+            "roots": {
+                "bookmark_bar": {
+                    "id": "1", "name": "书签栏", "type": "folder",
+                    "children": [
+                        { "id": "10", "name": "已有", "type": "url", "url": "https://dup.example/" }
+                    ]
+                }
+            }
+        });
+        registry
+            .call(
+                &db,
+                DomainId::Bookmark,
+                "snapshot",
+                serde_json::json!({ "tree": tree }),
+            )
+            .ok();
+        // 直接落库更稳（snapshot 命令是扩展推送用的）
+        let _ = db.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO bm_snapshot (id, tree, at) VALUES (1, ?1, 0)",
+                rusqlite::params![tree.to_string()],
+            )
+            .map_err(|e| ck_kernel::KernelError::Db(e.to_string()))?;
+            Ok(())
+        });
+
+        let dir = std::env::temp_dir().join(format!("ck-bm-import2-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("b.html");
+        std::fs::write(
+            &file,
+            r#"<DL><p>
+                 <DT><H3>只有重复项</H3>
+                 <DL><p>
+                   <DT><A HREF="https://dup.example">重复</A>
+                 </DL><p>
+               </DL><p>"#,
+        )
+        .unwrap();
+        let out = registry
+            .call(
+                &db,
+                DomainId::Bookmark,
+                "import_file",
+                serde_json::json!({ "path": file.to_string_lossy(), "parentId": "1" }),
+            )
+            .unwrap();
+        assert_eq!(out["added"].as_u64(), Some(0), "全是重复，不该新增");
+        assert_eq!(out["queued"].as_bool(), Some(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

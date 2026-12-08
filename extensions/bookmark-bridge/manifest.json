@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ConsoleKit 书签桥",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "让 ConsoleKit 通过浏览器书签 API 读写收藏夹（Chrome / Edge / Brave / Firefox 通用）",
   "minimum_chrome_version": "121",
   "browser_specific_settings": {

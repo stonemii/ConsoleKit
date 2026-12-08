@@ -25,6 +25,17 @@ let tree = {
   ],
 }
 
+let createSeq = 0
+function findNode(node, id) {
+  if (!node) return null
+  if (String(node.id) === id) return node
+  for (const c of node.children || []) {
+    const hit = findNode(c, id)
+    if (hit) return hit
+  }
+  return null
+}
+
 const chrome = {
   storage: {
     local: {
@@ -42,7 +53,16 @@ const chrome = {
     getTree: async () => [tree],
     create: async (o) => {
       calls.push(['create', o])
-      return { id: '99', ...o }
+      // 递增 id + 挂进内存树：create_tree 会拿 create 返回的 id 继续挂子节点，
+      // 固定返回同一个 id 会让整棵子树叠在一个节点上（测不出层级）
+      // 模拟浏览器拒掉 Firefox 的 place: 智能书签（create 会 throw）
+      if (o.url && String(o.url).startsWith('place:')) throw new Error('invalid url')
+      const id = `new-${(createSeq += 1)}`
+      const parent = findNode(tree, String(o.parentId))
+      const node = { id, title: o.title, children: o.url ? undefined : [] }
+      if (o.url) node.url = o.url
+      if (parent) (parent.children || (parent.children = [])).push(node)
+      return { id, ...o }
     },
     update: async (id, p) => {
       calls.push(['update', id, p])
@@ -158,6 +178,66 @@ const assertions = [
   ],
   ['文件夹节点 type=folder 且带 children', treeOut && treeOut.roots.bookmark_bar.type === 'folder' && Array.isArray(treeOut.roots.bookmark_bar.children)],
 ]
+
+// ---------------- create_tree：导入浏览器导出的书签 ----------------
+const treeRun = await vm.runInContext(
+  `runOp(${JSON.stringify({
+    kind: 'create_tree',
+    payload: {
+      parentId: '__root_bar__', // 没连过快照时前端用的根别名
+      nodes: [
+        {
+          title: '工作',
+          children: [
+            { title: 'W1', url: 'https://w1.example' },
+            { title: 'W2', url: 'https://w2.example' },
+            { title: '子目录', children: [{ title: 'W3', url: 'https://w3.example' }] },
+          ],
+        },
+        { title: '裸露的书签', url: 'https://loose.example' },
+      ],
+    },
+  })})`,
+  sandbox
+)
+assertions.push(
+  ['create_tree 建出 4 条书签', treeRun.links === 4],
+  ['create_tree 建出 2 个文件夹', treeRun.folders === 2],
+  ['create_tree 无失败', treeRun.failed === 0],
+  ['根别名 __root_bar__ 解析到书签栏 id', treeRun.createdId === '1']
+)
+const barNode = findNode(tree, '1')
+const workFolder = (barNode.children || []).find((n) => n.title === '工作')
+assertions.push(
+  ['工作文件夹挂在书签栏下', !!workFolder],
+  ['工作下 3 个子节点（含子目录）', !!workFolder && workFolder.children.length === 3],
+  [
+    '孙级书签落在子目录里',
+    !!workFolder &&
+      !!findNode(workFolder, (workFolder.children.find((n) => n.title === '子目录') || {}).id) &&
+      findNode(workFolder, workFolder.children.find((n) => n.title === '子目录').id).children[0].url ===
+        'https://w3.example',
+  ]
+)
+
+// 单条被拒（place: 智能书签）不该拖垮整棵
+const rejectRun = await vm.runInContext(
+  `runOp(${JSON.stringify({
+    kind: 'create_tree',
+    payload: {
+      parentId: '__root_other__',
+      nodes: [
+        { title: '智能书签', url: 'place:type=6&sort=14' },
+        { title: '正常', url: 'https://ok.example' },
+      ],
+    },
+  })})`,
+  sandbox
+)
+assertions.push(
+  ['被拒的一条计入 failed', rejectRun.failed === 1],
+  ['同批里正常的一条仍建成', rejectRun.links === 1]
+)
 
 let failed = 0
 for (const [name, ok] of assertions) {

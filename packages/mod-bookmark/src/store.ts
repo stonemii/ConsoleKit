@@ -204,11 +204,15 @@ export const useBookmarkStore = defineStore('bookmark', {
 
     /** 导入浏览器导出的书签文件（HTML/JSON），重复 URL 自动跳过 */
     async importFile(path: string, parentId: string) {
-      return await ipc<{ found: number; added: number; skipped: number }>(
-        'bookmark',
-        'import_file',
-        { path, parentId }
-      )
+      return await ipc<{
+        found: number
+        added: number
+        skipped: number
+        folders: number
+        queued: boolean
+        /** 有没有浏览器快照：没有的话操作要等扩展连上才会执行 */
+        hasSnapshot: boolean
+      }>('bookmark', 'import_file', { path, parentId })
     },
 
     /** 把内置扩展写到用户选的目录，方便手动加载 */

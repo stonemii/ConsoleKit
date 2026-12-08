@@ -305,30 +305,38 @@ async function saveGh() {
   }
 }
 
+/**
+ * 导入浏览器导出的书签文件（HTML / JSON）。
+ *
+ * 文件夹层级会保留：整棵树作为一条 create_tree 排队，扩展递归创建。
+ * 还没连过扩展也能导入——那时目标用根别名 `__root_bar__`，等扩展连上再落盘。
+ */
 async function doImport() {
-  if (!store.roots) {
-    toasts.value?.pushToast({ tone: 'info', title: '先连接浏览器扩展再导入' })
-    return
-  }
   const path = await shellPickFile('书签文件', 'html,json')
   if (!path) return
-  // 目标：当前选中的文件夹；在「全部书签」时落到书签栏根
+  // 目标：当前选中的文件夹；在「全部书签」时落到书签栏根（无快照则用别名）
   const target =
     activeFolder.value !== 'all'
       ? activeFolder.value
-      : (store.roots.bookmark_bar?.id ?? store.roots.other?.id ?? '')
-  if (!target) {
-    toasts.value?.pushToast({ tone: 'error', title: '找不到可用的目标文件夹' })
-    return
-  }
+      : (store.roots?.bookmark_bar?.id ?? store.roots?.other?.id ?? '__root_bar__')
   try {
     const r = await store.importFile(path, target)
-    awaiting.value = r.added > 0
-    toasts.value?.pushToast({
-      tone: r.added > 0 ? 'success' : 'info',
-      title: r.added > 0 ? `已排队导入 ${r.added} 条` : '没有新书签',
-      subtitle: `解析 ${r.found} 条 · 跳过重复 ${r.skipped} 条；浏览器扩展会在 1 分钟内写入`,
-    })
+    awaiting.value = r.queued
+    if (!r.queued) {
+      toasts.value?.pushToast({
+        tone: 'info',
+        title: '没有新书签',
+        subtitle: `解析 ${r.found} 条 · 跳过 ${r.skipped} 条（已存在的不会重复导入）`,
+      })
+    } else {
+      toasts.value?.pushToast({
+        tone: 'success',
+        title: `已排队 ${r.added} 个书签${r.folders ? ` · ${r.folders} 个文件夹` : ''}`,
+        subtitle: r.hasSnapshot
+          ? `解析 ${r.found} 条 · 跳过 ${r.skipped} 条；浏览器扩展会在 1 分钟内写入`
+          : '还没连上浏览器扩展：操作已排队，扩展连上后会自动写入',
+      })
+    }
     await store.load()
   } catch (e) {
     toasts.value?.pushToast({ tone: 'error', title: '导入失败', subtitle: String(e) })

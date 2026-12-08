@@ -121,6 +121,50 @@ async function pushSnapshot() {
   await api('/snapshot', { method: 'POST', body: JSON.stringify({ tree }) })
 }
 
+/**
+ * 根别名 → 浏览器真实根 id。
+ *
+ * 为什么需要：ConsoleKit 在「还没连过扩展」时也要允许导入浏览器导出的 HTML，
+ * 那时它拿不到 bookmark_bar / other 的真实 id，就用 `__root_bar__` 占位。
+ * 扩展执行时再把别名解析成当前浏览器的真实根文件夹。
+ */
+async function resolveParentId(parentId) {
+  const p = String(parentId || '')
+  if (p !== '__root_bar__' && p !== '__root_other__') return p
+  const [root] = await ext.bookmarks.getTree()
+  const kids = root.children || []
+  const want = p === '__root_bar__' ? 'bookmark_bar' : 'other'
+  for (const [i, child] of kids.entries()) {
+    if (rootKeyOf(child, i) === want) return String(child.id)
+  }
+  const fallback = kids.find((c) => Array.isArray(c.children)) || kids[0]
+  return fallback ? String(fallback.id) : p
+}
+
+/**
+ * 递归建子树。单条失败不拖垮整棵——不同浏览器的 URL 校验宽严不一
+ * （比如某些版本拒 `javascript:` 之外还拒 `data:`），失败计数回报即可。
+ */
+async function createSubtree(parentId, node, stats) {
+  try {
+    const created = await ext.bookmarks.create({
+      parentId,
+      title: node.title || '未命名',
+      ...(node.url ? { url: node.url } : {}),
+    })
+    if (node.url) stats.links += 1
+    else stats.folders += 1
+    for (const child of node.children || []) {
+      await createSubtree(String(created.id), child, stats)
+    }
+  } catch (e) {
+    stats.failed += 1
+    if (stats.errors.length < 5) {
+      stats.errors.push(`${node.title || node.url || '(空)'}：${e.message || e}`)
+    }
+  }
+}
+
 /** 执行一条操作；返回 chrome 产生的节点（create 用得到，便于前端选中新建项） */
 async function runOp(op) {
   const p = op.payload || {}
@@ -152,6 +196,15 @@ async function runOp(op) {
       if (typeof p.index === 'number') dest.index = p.index
       await ext.bookmarks.move(String(p.id), dest)
       return {}
+    }
+    case 'create_tree': {
+      // 导入 HTML / JSON 用：一次建整棵子树（含文件夹层级）
+      const parentId = await resolveParentId(p.parentId)
+      const stats = { folders: 0, links: 0, failed: 0, errors: [] }
+      for (const node of p.nodes || []) {
+        await createSubtree(parentId, node, stats)
+      }
+      return { createdId: parentId, ...stats }
     }
     default:
       throw new Error(`未知操作：${op.kind}`)

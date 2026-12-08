@@ -5,6 +5,8 @@
 - 设计简报与 80 张画板：`design/brief.md`（画布 <https://ardot.tencent.com/file/752167863684987>）
 - 实现方案（插件式多域模块架构）：`docs/实现方案.md`
 - 书签桥扩展（MV3，`chrome.bookmarks` 双向同步）：`extensions/bookmark-bridge/README.md`
+- 书签导入支持浏览器导出的 HTML / JSON（Netscape 格式），**保留文件夹层级**；
+  没连扩展也能先排队，扩展连上后自动写入
 
 ## 开发
 
