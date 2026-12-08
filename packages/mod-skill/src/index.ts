@@ -32,8 +32,10 @@ const routes: DomainRoute[] = [
 
 export const skillModule: DomainModule = {
   id: 'skill',
+  title: '技能',
   routes,
   hubCard: HubCard,
+  commands: [{ cmd: '/skill', label: '打开技能库', to: '/skill' }],
 
   palette: {
     search(query: string): PaletteItem[] {

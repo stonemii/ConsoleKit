@@ -29,8 +29,10 @@ const routes: DomainRoute[] = [{ name: 'clippings-library', path: '', component:
 
 export const clippingsModule: DomainModule = {
   id: 'clippings',
+  title: '剪藏',
   routes,
   hubCard: HubCard,
+  commands: [{ cmd: '/clippings', label: '打开剪藏库', to: '/clippings' }],
 
   palette: {
     search(query: string): PaletteItem[] {

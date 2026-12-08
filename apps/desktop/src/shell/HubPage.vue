@@ -10,21 +10,15 @@ import { registry } from '../registry'
 import { Skeleton } from '@ck/ui'
 import type { DomainStats } from '@ck/kernel'
 import { useSettingsStore } from './settings'
-import { useAppStore } from '@ck/mod-app'
-import { useCommandStore } from '@ck/mod-command'
 
 const router = useRouter()
 const settings = useSettingsStore()
-const appStore = useAppStore()
-const commandStore = useCommandStore()
 
 const stats = ref<Array<{ id: string; stats: DomainStats }>>([])
-const launching = ref<number | null>(null)
 
 onMounted(async () => {
   await settings.init()
   stats.value = await registry.statsAll()
-  await Promise.all([appStore.init(), commandStore.init()])
   if (router.currentRoute.value.path !== '/') {
     await settings.touchLastPath(router.currentRoute.value.fullPath)
   }
@@ -46,47 +40,19 @@ const greeting = computed(() => {
 const lastVisitLabel = computed(() => {
   if (!settings.lastPath || settings.lastPath === '/') return ''
   const domain = settings.lastPath.split('/')[1] ?? ''
-  const name =
-      { app: '应用', skill: '技能', command: '命令', bookmark: '书签', clippings: '剪藏', settings: '设置' }[domain] ??
-      settings.lastPath
-  return name
+  if (domain === 'settings') return '设置'
+  // 中文名由模块自报，壳不再维护映射表
+  const mod = registry.all().find((m) => m.id === domain)
+  return mod?.title ?? settings.lastPath
 })
 
-/** 收藏应用 tile（一行 8 个，125×96） */
-const quickApps = computed(() => appStore.favorites.slice(0, 8))
-
-async function launchApp(id: number) {
-  launching.value = id
-  await appStore.launch(id)
-  setTimeout(() => (launching.value = null), 680)
-}
-
-/** 运行中命令（mod-command store，事件驱动） */
-const runningRows = computed(() => {
-  const list = commandStore.runningList
-  return list.map((r) => {
-    const item = commandStore.items.find((it) => it.id === r.itemId)
-    return { ...r, name: item?.name ?? `#${r.itemId}` }
-  })
-})
-
-const failedRuns = computed(() =>
-  commandStore.runs
-    .filter((r) => r.exitCode !== null && r.exitCode !== 0)
-    .slice(0, 3)
-)
+/** 首页上的额外区块由模块自报（快速启动、运行中…），壳只负责摆放 */
+const sections = computed(() => registry.all().flatMap((m) => m.hubSections ?? []))
 
 function goDomain(id: string) {
   void router.push(`/${id}`)
 }
 
-/** tile 首字母色（与 mod-app letterColor 同 palette） */
-function tileColor(name: string): string {
-  const palette = ['#4C5BD4', '#3E6BD4', '#2C8FD6', '#E05252', '#7A63CF', '#DE8B2E', '#1F9D62']
-  let h = 0
-  for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) >>> 0
-  return palette[h % palette.length]
-}
 </script>
 
 <template>
@@ -95,7 +61,7 @@ function tileColor(name: string): string {
     <div class="greet">
       <div class="greet-text">
         <span class="greet-hello">{{ greeting }}。</span>
-        <span class="greet-sub">三域就绪，随时开工。</span>
+        <span class="greet-sub">{{ registry.all().length }} 个模块就绪，随时开工。</span>
       </div>
       <div class="spacer" />
       <button
@@ -138,58 +104,8 @@ function tileColor(name: string): string {
       </button>
     </div>
 
-    <!-- 快速启动区（收藏 + O-01 引导） -->
-    <div class="section">
-      <div class="section-title">快速启动</div>
-      <div v-if="quickApps.length" class="tiles">
-        <button
-          v-for="it in quickApps"
-          :key="it.id"
-          class="tile"
-          :class="{ launching: launching === it.id }"
-          type="button"
-          :title="it.name"
-          @click="launchApp(it.id)"
-        >
-          <span class="tile-icon" :style="{ background: tileColor(it.name) }">{{ it.name.slice(0, 1) }}</span>
-          <span class="tile-name">{{ it.name }}</span>
-        </button>
-      </div>
-      <div v-else-if="appStore.items.length === 0" class="onboard">
-        还没有应用。<button class="link" type="button" @click="router.push('/app')">去应用库扫描本机 →</button>
-      </div>
-      <div v-else class="hint">在应用库收藏应用，这里会显示为启动 tile。</div>
-    </div>
-
-    <!-- 双列：运行中 | 最近失败 -->
-    <div class="two-col">
-      <div class="col">
-        <div class="section-title">
-          运行中
-          <button class="link" type="button" @click="router.push('/command/runs')">运行中心 →</button>
-        </div>
-        <div v-if="runningRows.length === 0" class="hint">没有正在运行的命令。</div>
-        <div v-for="r in runningRows" :key="r.runId" class="run-row" @click="router.push('/command/runs')">
-          <span class="dot running" />
-          <span class="run-name">{{ r.name }}</span>
-          <button class="mini danger" type="button" @click.stop="commandStore.stop(r.itemId)">停止</button>
-        </div>
-      </div>
-      <div class="col">
-        <div class="section-title">最近失败</div>
-        <div v-if="failedRuns.length === 0" class="hint">最近没有失败的命令。</div>
-        <div
-          v-for="r in failedRuns"
-          :key="r.id"
-          class="run-row"
-          @click="router.push({ path: '/command', query: { select: String(r.itemId) } })"
-        >
-          <span class="dot failed" />
-          <span class="run-name">{{ r.name }}</span>
-          <span class="run-code">退出 {{ r.exitCode }}</span>
-        </div>
-      </div>
-    </div>
+    <!-- 模块自报的首页区块：拔掉模块，这里自然少一块，壳不用改 -->
+    <component :is="sec" v-for="(sec, i) in sections" :key="i" />
   </div>
 </template>
 

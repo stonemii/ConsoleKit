@@ -6,6 +6,7 @@ import { defineComponent, h } from 'vue'
 import { ipc } from '@ck/kernel'
 import type { DomainModule, DomainRoute, DomainStats, PaletteItem } from '@ck/kernel'
 import { AppLibraryPage } from './pages/loader'
+import HubQuickStart from './components/HubQuickStart.vue'
 import { useAppStore, type AppRow } from './store'
 
 const HubCard = defineComponent({
@@ -30,8 +31,12 @@ const routes: DomainRoute[] = [{ name: 'app-library', path: '', component: AppLi
 
 export const appModule: DomainModule = {
   id: 'app',
+  title: '应用',
   routes,
   hubCard: HubCard,
+  // 首页「快速启动」由本模块自己渲染：壳不需要知道应用域有收藏与启动
+  hubSections: [HubQuickStart],
+  commands: [{ cmd: '/app', label: '打开应用库', to: '/app' }],
 
   palette: {
     search(query: string): PaletteItem[] {

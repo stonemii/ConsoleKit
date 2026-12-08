@@ -45,13 +45,34 @@ export interface PaletteProvider {
   search(query: string): PaletteItem[]
 }
 
+/** 命令面板里的一条快捷命令（模块自报，壳负责跳转） */
+export interface PaletteCommand {
+  /** 输入 `/run` 这样的触发串 */
+  cmd: string
+  label: string
+  /** 目标路由：路径 + 可选 query（如 `/command/runs` + `{ tab: 'failed' }`） */
+  to: string | { path: string; query?: Record<string, string> }
+}
+
 export interface DomainModule {
   id: DomainId
+
+  /** 域的中文名（壳用它生成导航/「上次停在」文案，不再硬编码映射表） */
+  title: string
 
   routes: DomainRoute[]
 
   /** 首页入口卡：卡片内容模块自己渲染，壳只给位置 */
   hubCard: Component
+
+  /**
+   * 首页上的额外区块（快速启动、运行中心…），模块自己渲染。
+   * 拔掉模块时这些区块自动消失——壳不该为了某个域的首页内容去 import 那个域。
+   */
+  hubSections?: Component[]
+
+  /** 命令面板快捷命令（`/run` `/failed`…），同样由模块自报 */
+  commands?: PaletteCommand[]
 
   palette: PaletteProvider
 

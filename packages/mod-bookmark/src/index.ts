@@ -29,8 +29,10 @@ const routes: DomainRoute[] = [{ name: 'bookmark-library', path: '', component: 
 
 export const bookmarkModule: DomainModule = {
   id: 'bookmark',
+  title: '书签',
   routes,
   hubCard: HubCard,
+  commands: [{ cmd: '/bookmark', label: '打开书签库', to: '/bookmark' }],
 
   palette: {
     search(query: string): PaletteItem[] {

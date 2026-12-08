@@ -27,16 +27,21 @@ interface Row {
   complete?: string
 }
 
+/**
+ * 快捷命令由模块自报（`DomainModule.commands`），壳只负责跳转。
+ * 这样拔掉/新增模块时，命令面板不会留下指向已不存在域的死命令。
+ */
 const SLASH_COMMANDS = [
-  { cmd: '/app', label: '打开应用库', run: () => router.push('/app') },
-  { cmd: '/skill', label: '打开技能库', run: () => router.push('/skill') },
-  { cmd: '/clippings', label: '打开剪藏库', run: () => router.push('/clippings') },
-  { cmd: '/run', label: '打开运行中心', run: () => router.push('/command/runs') },
-  {
-    cmd: '/failed',
-    label: '运行中心 · 最近失败',
-    run: () => router.push({ path: '/command/runs', query: { tab: 'failed' } }),
-  },
+  ...registry.all().flatMap((m) =>
+    (m.commands ?? []).map((c) => ({
+      cmd: c.cmd,
+      label: c.label,
+      run: () => {
+        if (typeof c.to === 'string') void router.push(c.to)
+        else void router.push({ path: c.to.path, query: c.to.query })
+      },
+    }))
+  ),
   { cmd: '/settings', label: '打开设置', run: () => router.push('/settings') },
 ]
 
@@ -100,7 +105,8 @@ const results = computed<Row[]>(() => {
 
   // 实体组：registry 聚合三域 palette.search（模块自己做模糊匹配）
   for (const item of registry.paletteSearch(q)) {
-    const domainName = ({ app: '应用', skill: '技能', command: '命令', clippings: '剪藏' } as Record<string, string>)[item.domain] ?? item.domain
+    const domainName =
+      registry.all().find((m) => m.id === item.domain)?.title ?? item.domain
     rows.push({
       group: '实体',
       label: item.title,

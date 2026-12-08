@@ -7,6 +7,7 @@ import { ipc } from '@ck/kernel'
 import type { DomainModule, DomainRoute, DomainStats, PaletteItem } from '@ck/kernel'
 import { CommandLibraryPage, RunCenterPage, TerminalPage } from './pages/loader'
 import { useCommandStore, type CommandRow } from './store'
+import HubRuns from './components/HubRuns.vue'
 
 const HubCard = defineComponent({
   name: 'CommandHubCard',
@@ -34,8 +35,15 @@ const routes: DomainRoute[] = [
 
 export const commandModule: DomainModule = {
   id: 'command',
+  title: '命令',
   routes,
   hubCard: HubCard,
+  // 首页「运行中 / 最近失败」是命令域的自我表达，壳只负责摆放
+  hubSections: [HubRuns],
+  commands: [
+    { cmd: '/run', label: '打开运行中心', to: '/command/runs' },
+    { cmd: '/failed', label: '运行中心 · 最近失败', to: { path: '/command/runs', query: { tab: 'failed' } } },
+  ],
 
   palette: {
     search(query: string): PaletteItem[] {
