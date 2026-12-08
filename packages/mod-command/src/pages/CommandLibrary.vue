@@ -434,11 +434,22 @@ async function saveForm() {
   editing.value = false
 }
 
+/**
+ * 运行并跳到终端页看输出。
+ *
+ * 之前列表里的 ▶ 直接 `store.run(it)`（管道模式）就算了——管道模式的输出是推给
+ * 事件流的，用户不主动打开终端页就「什么都看不到」，看着像没运行。
+ */
+async function runAndShow(it: CommandRow, params?: Record<string, string>) {
+  const runId = await store.run(it, params)
+  void router.push({ path: '/command/terminal', query: { runId: String(runId) } })
+}
+
 /** 试运行：带参数执行当前表单对应实体 */
 async function trialRun() {
   const target = form.value.id ? store.items.find((it) => it.id === form.value.id) : null
   if (!target) return
-  await store.run(target, paramValues.value)
+  await runAndShow(target, paramValues.value)
 }
 
 const CATEGORY_COLORS: Record<string, string> = {
@@ -469,15 +480,6 @@ function fmtTime(ms: number | null): string {
         <button class="btn ghost" type="button" @click="router.push('/command/runs')">
           运行中心
           <span v-if="store.runningList.length" class="badge-dot">{{ store.runningList.length }}</span>
-        </button>
-        <button
-          class="btn ghost"
-          type="button"
-          :class="{ 'has-fail': store.failedList.length > 0 }"
-          @click="router.push({ path: '/command/runs', query: { tab: 'failed' } })"
-        >
-          最近失败
-          <span v-if="store.failedList.length" class="badge-dot danger">{{ store.failedList.length }}</span>
         </button>
         <button class="btn ghost" type="button" @click="selecting = !selecting; exitSelecting()" v-if="!selecting">多选</button>
         <button class="btn ghost" type="button" @click="exitSelecting" v-else>退出多选</button>
@@ -546,7 +548,7 @@ function fmtTime(ms: number | null): string {
           >
             ■
           </button>
-          <button v-else class="btn icon sm" type="button" @click.stop="store.run(it)">▶</button>
+          <button v-else class="btn icon sm" type="button" title="运行并查看输出" @click.stop="runAndShow(it)">▶</button>
         </div>
 
         <!-- 批量执行底部操作条（brief A-03 范式：跟随内容区宽度，不写死偏移） -->
@@ -1074,10 +1076,6 @@ function fmtTime(ms: number | null): string {
   font-size: 9px;
   font-weight: 600;
   line-height: 1;
-}
-.badge-dot.danger {
-  background: color-mix(in srgb, var(--ck-danger, #d9534f) 16%, transparent);
-  color: var(--ck-danger, #d9534f);
 }
 .cmd-page {
   display: flex;

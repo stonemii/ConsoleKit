@@ -612,6 +612,11 @@ impl CommandHandle {
                 if !workdir.is_empty() {
                     c.current_dir(&workdir);
                 }
+                // 这层 cmd 只是「启动器」：不加 CREATE_NO_WINDOW 它会给自己分配一个控制台，
+                // 于是先闪一个黑窗、再由 start 打开真正的 powershell 窗口。
+                // 真正的终端窗口由 start 里的新进程创建，不受这个标志影响。
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                c.creation_flags(CREATE_NO_WINDOW);
                 c
             };
             cmd.spawn()
@@ -1444,9 +1449,9 @@ mod tests {
     #[test]
     fn run_echo_publishes_events() {
         let (db, bus, registry) = setup();
-        let (tx, rx) = mpsc::channel::<String>();
-        bus.subscribe_all(Box::new(move |topic, _payload| {
-            tx.send(topic.to_string()).unwrap();
+        let (tx, rx) = mpsc::channel::<(String, serde_json::Value)>();
+        bus.subscribe_all(Box::new(move |topic, payload| {
+            let _ = tx.send((topic.to_string(), payload.clone()));
         }));
 
         let id = create(&registry, &db, "echo", None);
@@ -1456,11 +1461,15 @@ mod tests {
         assert!(r["runId"].as_i64().unwrap() > 0);
 
         let (mut started, mut finished, mut output) = (false, false, false);
+        let mut lines: Vec<String> = Vec::new();
         for _ in 0..1500 {
-            if let Ok(topic) = rx.recv_timeout(std::time::Duration::from_millis(10)) {
+            if let Ok((topic, payload)) = rx.recv_timeout(std::time::Duration::from_millis(10)) {
                 match topic.as_str() {
                     "command.run.started" => started = true,
-                    "command.run.output" => output = true,
+                    "command.run.output" => {
+                        output = true;
+                        lines.push(payload["line"].as_str().unwrap_or("").to_string());
+                    }
                     "command.run.finished" => finished = true,
                     _ => {}
                 }
@@ -1470,6 +1479,11 @@ mod tests {
             }
         }
         assert!(started && finished && output, "run event flow incomplete");
+        // 不只是"有 output 事件"：stdout 的内容必须真的到过事件流里
+        assert!(
+            !lines.is_empty() && lines.iter().any(|l| !l.trim().is_empty()),
+            "输出内容为空，实际收到：{lines:?}"
+        );
 
         let list = registry.call(&db, DomainId::Command, "list", serde_json::json!({})).unwrap();
         let runs = list["runs"].as_array().unwrap();

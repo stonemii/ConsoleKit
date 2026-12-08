@@ -40,10 +40,7 @@ export const commandModule: DomainModule = {
   hubCard: HubCard,
   // 首页「运行中 / 最近失败」是命令域的自我表达，壳只负责摆放
   hubSections: [HubRuns],
-  commands: [
-    { cmd: '/run', label: '打开运行中心', to: '/command/runs' },
-    { cmd: '/failed', label: '运行中心 · 最近失败', to: { path: '/command/runs', query: { tab: 'failed' } } },
-  ],
+  commands: [{ cmd: '/run', label: '打开运行中心', to: '/command/runs' }],
 
   palette: {
     search(query: string): PaletteItem[] {

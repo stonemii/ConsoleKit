@@ -13,7 +13,13 @@ const route = useRoute()
 const router = useRouter()
 const store = useCommandStore()
 
-const runId = computed(() => Number(route.query.runId ?? 0))
+const queryRunId = computed(() => Number(route.query.runId ?? 0))
+/**
+ * 没带 runId 时接到最近一次运行。
+ * 以前直接 `Number(... ?? 0)`：从菜单点进终端、或链接里 runId 丢了，
+ * 页面就挂在一个永远拿不到输出的 runId=0 上，表现是「终端一片空白」。
+ */
+const runId = computed(() => (queryRunId.value > 0 ? queryRunId.value : (store.runs[0]?.id ?? 0)))
 /** 会话名：优先从运行中映射找，已结束的从历史找 */
 const item = computed(() => {
   const entry = store.runningList.find((e) => e.runId === runId.value)
@@ -21,6 +27,19 @@ const item = computed(() => {
   const run = store.runs.find((r) => r.id === runId.value)
   return run ? store.items.find((it) => it.id === run.itemId) ?? null : null
 })
+/**
+ * 名称兜底：刚跑完那一瞬 runningList 已清、runs 还没刷回来，
+ * 标题会从「启动开发服务器」闪成「会话 #42」。把最后解析到的名字留住。
+ */
+const lastName = ref('')
+watch(
+  item,
+  (v) => {
+    if (v?.name) lastName.value = v.name
+  },
+  { immediate: true }
+)
+const title = computed(() => item.value?.name ?? lastName.value ?? '')
 const lines = computed(() => store.outputs[runId.value] ?? [])
 /** PTY 会话才显示输入行；管道模式是只读输出 */
 const isPty = computed(() => store.runModes[runId.value] === 'pty')
@@ -29,10 +48,13 @@ const input = ref('')
 const outEl = ref<HTMLElement | null>(null)
 const autoScroll = ref(true)
 
-onMounted(() => {
-  void store.init()
-  void store.ptyResize(runId.value, 24, 100)
-  // 终端不在 store 订阅范围外——事件已全局订阅，这里只负责滚动
+onMounted(async () => {
+  await store.init()
+  if (!queryRunId.value && runId.value) {
+    void router.replace({ path: '/command/terminal', query: { runId: String(runId.value) } })
+  }
+  if (runId.value) void store.ptyResize(runId.value, 24, 100)
+  // 输出事件是 store 全局订阅的，这里只负责滚动
 })
 
 onBeforeUnmount(() => {
@@ -69,7 +91,7 @@ async function stopSession() {
 
 <template>
   <div class="terminal-page">
-    <PageHeader :title="item?.name ?? `会话 #${runId}`" back-label="命令" @back="router.push('/command')">
+    <PageHeader :title="title || `会话 #${runId}`" back-label="命令" @back="router.push('/command')">
       <template #actions>
         <button class="btn ghost" type="button" @click="void store.ptyResize(runId, 24, 100)">重排</button>
         <button class="btn danger" type="button" @click="stopSession">停止</button>
@@ -79,7 +101,9 @@ async function stopSession() {
     <div class="term" data-theme="dark">
       <div ref="outEl" class="out mono" @scroll="onScroll">
         <div v-for="(line, i) in lines" :key="i" class="line">{{ line }}</div>
-        <div v-if="lines.length === 0" class="line muted">（等待输出…）</div>
+        <div v-if="lines.length === 0" class="line muted">
+          {{ runId ? '（等待输出…）' : '还没有运行记录：回到命令库按 ▶ 运行一条' }}
+        </div>
       </div>
       <div v-if="isPty" class="input-row">
         <span class="prompt">$</span>
