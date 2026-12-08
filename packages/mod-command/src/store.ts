@@ -120,6 +120,10 @@ export const useCommandStore = defineStore('command', {
           r.finishedAt * 1000 >= today
       ).length
     },
+    /** 失败记录（最近在前）：命令库的「最近失败」入口与运行中心的失败视图共用 */
+    failedList(state): RunRow[] {
+      return state.runs.filter((r) => r.exitCode !== null && r.exitCode !== 0)
+    },
     lastRunOf(state) {
       return (itemId: number): RunRow | undefined =>
         state.runs.find((r) => r.itemId === itemId)

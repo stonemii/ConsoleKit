@@ -466,6 +466,19 @@ function fmtTime(ms: number | null): string {
   <div class="cmd-page">
     <PageHeader title="命令" :count="`${store.items.length} 条`" back-label="工作台" @back="router.push('/')" >
       <template #actions>
+        <button class="btn ghost" type="button" @click="router.push('/command/runs')">
+          运行中心
+          <span v-if="store.runningList.length" class="badge-dot">{{ store.runningList.length }}</span>
+        </button>
+        <button
+          class="btn ghost"
+          type="button"
+          :class="{ 'has-fail': store.failedList.length > 0 }"
+          @click="router.push({ path: '/command/runs', query: { tab: 'failed' } })"
+        >
+          最近失败
+          <span v-if="store.failedList.length" class="badge-dot danger">{{ store.failedList.length }}</span>
+        </button>
         <button class="btn ghost" type="button" @click="selecting = !selecting; exitSelecting()" v-if="!selecting">多选</button>
         <button class="btn ghost" type="button" @click="exitSelecting" v-else>退出多选</button>
         <button class="btn ghost" type="button" @click="envOpen = true">环境管理</button>
@@ -1046,6 +1059,26 @@ function fmtTime(ms: number | null): string {
   border: 1px solid var(--ck-line);
 }
 
+/* 页头入口上的计数：运行中（accent）/ 失败（danger） */
+.badge-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  margin-left: 5px;
+  border-radius: 999px;
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+}
+.badge-dot.danger {
+  background: color-mix(in srgb, var(--ck-danger, #d9534f) 16%, transparent);
+  color: var(--ck-danger, #d9534f);
+}
 .cmd-page {
   display: flex;
   flex-direction: column;

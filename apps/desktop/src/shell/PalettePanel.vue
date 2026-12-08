@@ -32,6 +32,11 @@ const SLASH_COMMANDS = [
   { cmd: '/skill', label: '打开技能库', run: () => router.push('/skill') },
   { cmd: '/clippings', label: '打开剪藏库', run: () => router.push('/clippings') },
   { cmd: '/run', label: '打开运行中心', run: () => router.push('/command/runs') },
+  {
+    cmd: '/failed',
+    label: '运行中心 · 最近失败',
+    run: () => router.push({ path: '/command/runs', query: { tab: 'failed' } }),
+  },
   { cmd: '/settings', label: '打开设置', run: () => router.push('/settings') },
 ]
 

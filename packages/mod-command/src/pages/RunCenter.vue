@@ -3,15 +3,41 @@
  * R-01 运行中心：统计带（运行中 / 今日失败）+ 运行中卡 + 历史。
  * 状态全部来自事件流（store.running / store.outputs / store.runs）。
  */
-import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { PageHeader, ConfirmDialog } from '@ck/ui'
 import { useCommandStore } from '../store'
 import type { CommandRow } from '../store'
 
 const router = useRouter()
+const route = useRoute()
 const store = useCommandStore()
 const confirmStop = ref<CommandRow | null>(null)
+
+/**
+ * 三个视图：运行中 / 最近失败 / 全部历史。
+ * 首页的「运行中心 →」落到运行中，「最近失败」落按需 tab=failed——
+ * 命令库页头那两个入口也走同一套 query，这样四处的落点是一致的。
+ */
+type RunTab = 'running' | 'failed' | 'all'
+const activeTab = ref<RunTab>('running')
+
+function readTab(): RunTab {
+  const t = String(route.query.tab ?? '')
+  return t === 'failed' || t === 'all' ? (t as RunTab) : 'running'
+}
+activeTab.value = readTab()
+watch(
+  () => route.query.tab,
+  () => {
+    activeTab.value = readTab()
+  }
+)
+
+function switchTab(t: RunTab) {
+  activeTab.value = t
+  void router.replace({ path: '/command/runs', query: t === 'running' ? {} : { tab: t } })
+}
 
 onMounted(() => void store.init())
 
@@ -25,11 +51,14 @@ const runningCards = computed(() =>
 )
 
 const historyRows = computed(() =>
-  store.runs.slice(0, 20).map((r) => ({
+  store.runs.slice(0, 50).map((r) => ({
     ...r,
-    name: store.items.find((it) => it.id === r.itemId)?.name ?? `#${r.itemId}`,
+    name: store.items.find((it) => it.id === r.itemId)?.name ?? r.name ?? `#${r.itemId}`,
   }))
 )
+
+/** 失败记录（最近在前），点一行回命令库选中那条命令 */
+const failedRows = computed(() => store.failedList)
 
 async function confirmStopYes() {
   if (confirmStop.value) await store.stop(confirmStop.value.id)
@@ -46,26 +75,39 @@ function fmtTime(ms: number | null): string {
 
 <template>
   <div class="runs-page">
-    <PageHeader title="运行" :count="`${store.runningList.length} 个任务`" back-label="工作台" @back="router.push('/')" />
+    <PageHeader
+      title="运行中心"
+      :count="`${store.runningList.length} 个运行中 · ${store.failedList.length} 条失败`"
+      back-label="工作台"
+      @back="router.push('/')"
+    >
+      <template #actions>
+        <button class="btn ghost" type="button" @click="router.push('/command')">返回命令库</button>
+      </template>
+    </PageHeader>
 
-    <!-- 统计带 -->
-    <div class="stats">
-      <div class="stat">
-        <span class="label">运行中</span>
-        <span class="value">{{ store.runningList.length }}</span>
-      </div>
-      <div class="stat">
-        <span class="label">今日失败</span>
-        <span class="value" :class="{ danger: store.todayFailures > 0 }">{{ store.todayFailures }}</span>
-      </div>
-      <div class="stat">
-        <span class="label">历史记录</span>
-        <span class="value">{{ store.runs.length }}</span>
-      </div>
+    <!-- 统计带：点一下就切到对应视图 -->
+    <div class="tabs">
+      <button class="tab" :class="{ on: activeTab === 'running' }" type="button" @click="switchTab('running')">
+        运行中 <span class="tab-n">{{ store.runningList.length }}</span>
+      </button>
+      <button
+        class="tab"
+        :class="{ on: activeTab === 'failed', bad: store.failedList.length > 0 }"
+        type="button"
+        @click="switchTab('failed')"
+      >
+        最近失败 <span class="tab-n">{{ store.failedList.length }}</span>
+      </button>
+      <button class="tab" :class="{ on: activeTab === 'all' }" type="button" @click="switchTab('all')">
+        全部历史 <span class="tab-n">{{ store.runs.length }}</span>
+      </button>
+      <span class="spacer" />
+      <span class="today">今日失败 {{ store.todayFailures }}</span>
     </div>
 
     <!-- 运行中 -->
-    <section class="section">
+    <section v-if="activeTab === 'running'" class="section">
       <div class="section-head">
         <h3>运行中</h3>
         <span class="count">{{ store.runningList.length }}</span>
@@ -84,8 +126,29 @@ function fmtTime(ms: number | null): string {
       </div>
     </section>
 
+    <!-- 最近失败 -->
+    <section v-if="activeTab === 'failed'" class="section">
+      <div class="section-head">
+        <h3>最近失败</h3>
+        <span class="count">最近 {{ failedRows.length }} 条</span>
+      </div>
+      <div v-if="failedRows.length === 0" class="empty">最近没有失败的命令。</div>
+      <div
+        v-for="r in failedRows"
+        :key="r.id"
+        class="fail-row"
+        @click="router.push({ path: '/command', query: { select: String(r.itemId) } })"
+      >
+        <span class="dot bad" />
+        <span class="h-time mono">{{ fmtTime(r.finishedAt ?? r.startedAt) }}</span>
+        <span class="h-name">{{ r.name }}</span>
+        <span class="h-exit mono bad">退出 {{ r.exitCode }}</span>
+        <span class="go">查看 →</span>
+      </div>
+    </section>
+
     <!-- 历史 -->
-    <section class="section">
+    <section v-if="activeTab === 'all'" class="section">
       <div class="section-head">
         <h3>历史</h3>
         <span class="count">最近 {{ historyRows.length }} 次</span>
@@ -129,20 +192,79 @@ function fmtTime(ms: number | null): string {
   height: 100%;
   overflow: auto;
 }
-.stats {
+/* 视图切换：capsule 分段控件，与全站按钮风格一致 */
+.tabs {
   display: flex;
-  gap: 16px;
+  align-items: center;
+  gap: 6px;
 }
-.stat {
-  flex: 1;
-  height: 80px;
-  border-radius: var(--ck-radius-l);
-  background: var(--ck-panel);
+.tab {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
   border: 1px solid var(--ck-line);
-  padding: 14px 16px;
+  background: var(--ck-panel);
+  color: var(--ck-on-surface-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.tab:hover {
+  border-color: var(--ck-accent);
+  color: var(--ck-accent);
+}
+.tab.on {
+  background: var(--ck-accent-soft);
+  border-color: var(--ck-accent);
+  color: var(--ck-accent);
+  font-weight: 600;
+}
+.tab.bad .tab-n {
+  color: var(--ck-danger);
+}
+.tab-n {
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+}
+.tabs .spacer {
+  flex: 1;
+}
+.today {
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+}
+/* 失败行：时间 / 名称 / 退出码 / 跳转 */
+.fail-row {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel);
+  font-size: 12px;
+  cursor: pointer;
+}
+.fail-row:hover {
+  border-color: var(--ck-accent);
+}
+.dot.bad {
+  background: var(--ck-danger);
+}
+.fail-row .h-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ck-on-surface);
+}
+.fail-row .h-exit.bad {
+  color: var(--ck-danger);
+}
+.fail-row .go {
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
 }
 .label {
   font-size: 11px;
