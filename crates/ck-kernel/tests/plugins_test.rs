@@ -17,12 +17,13 @@ struct FakeModule {
 
 impl FakeModule {
     fn new(id: DomainId) -> Self {
-        let table = match id {
-            DomainId::App => "app_items",
-            DomainId::Skill => "skill_items",
-            DomainId::Command => "cmd_items",
-            DomainId::Bookmark => "bm_items",
-            DomainId::Clippings => "clip_items",
+        // 用 as_str 拼：新增一个域时这个测试不该再被迫改一次（曾经是编译错误）
+        let table = match id.as_str() {
+            "app" => "app_items",
+            "skill" => "skill_items",
+            "command" => "cmd_items",
+            "bookmark" => "bm_items",
+            _ => "clip_items",
         };
         Self { id, table }
     }

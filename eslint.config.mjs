@@ -7,8 +7,17 @@ import tseslint from 'typescript-eslint'
 import pluginVue from 'eslint-plugin-vue'
 import vueParser from 'vue-eslint-parser'
 
-// 三个域的目录名（R2 逐个模块配「禁另外两个」）
-const DOMAINS = ['mod-app', 'mod-skill', 'mod-command', 'mod-bookmark', 'mod-clippings']
+// 域的目录名（R2 逐个模块配「禁其他模块」）。
+// 自动发现 packages/mod-*：新增一个模块不用再回来改这份名单，隔离规则自动覆盖到它。
+import { readdirSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+
+const DOMAINS = readdirSync(join(dirname(fileURLToPath(import.meta.url)), 'packages'), {
+  withFileTypes: true,
+})
+  .filter((d) => d.isDirectory() && d.name.startsWith('mod-'))
+  .map((d) => d.name)
 
 export default tseslint.config(
   ...tseslint.configs.recommended,
