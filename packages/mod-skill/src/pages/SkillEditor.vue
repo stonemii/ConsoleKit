@@ -716,6 +716,76 @@ async function doAddMeta(fmt: MetaFormat) {
   }
 }
 
+// ---------------- 缩进：Tab / Shift+Tab ----------------
+/**
+ * 编辑区是裸 textarea，Tab 走浏览器默认行为 = 把焦点移到下一个控件，
+ * 在写 Markdown / JSON 时几乎等于"按了没反应"。
+ * 这里接管成：Tab 插入两个空格、Shift+Tab 反缩进；多行选区按行整体缩进。
+ * ⚠ 只吃「干净的 Tab」——Ctrl/⌘/Alt + Tab 仍交给系统（切窗口/切应用）。
+ */
+const INDENT = '  '
+
+function indentSelection(el: HTMLTextAreaElement, outdent: boolean) {
+  const value = el.value
+  const start = el.selectionStart
+  const end = el.selectionEnd
+  const lineStart = value.lastIndexOf('\n', start - 1) + 1
+  const multiline = value.slice(start, end).includes('\n')
+
+  // 单行 + 缩进：光标处插入（有选区就替换掉）
+  if (!outdent && !multiline) {
+    return {
+      next: value.slice(0, start) + INDENT + value.slice(end),
+      start: start + INDENT.length,
+      end: start + INDENT.length,
+    }
+  }
+
+  // 涉及到的整行范围
+  const nextBreak = value.indexOf('\n', end)
+  const blockEnd = multiline || nextBreak === -1 ? (multiline ? end : value.length) : nextBreak
+  const lines = value.slice(lineStart, blockEnd).split('\n')
+
+  let removedFirst = 0
+  let removedTotal = 0
+  const nextLines = lines.map((line, i) => {
+    if (!outdent) return INDENT + line
+    // 反缩进：优先去掉一个缩进块，其次一个制表符，再次一个空格
+    let n = 0
+    if (line.startsWith(INDENT)) n = INDENT.length
+    else if (line.startsWith('\t')) n = 1
+    else if (line.startsWith(' ')) n = 1
+    if (i === 0) removedFirst = n
+    removedTotal += n
+    return line.slice(n)
+  })
+
+  const next = value.slice(0, lineStart) + nextLines.join('\n') + value.slice(blockEnd)
+  if (!outdent) {
+    return { next, start: start + INDENT.length, end: end + INDENT.length * lines.length }
+  }
+  return {
+    next,
+    start: Math.max(lineStart, start - removedFirst),
+    end: Math.max(lineStart, end - removedTotal),
+  }
+}
+
+/** 两个 textarea（带高亮的 / 普通的）共用 */
+async function onEditorKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Tab' || e.ctrlKey || e.metaKey || e.altKey) return
+  const el = e.target as HTMLTextAreaElement | null
+  if (!el || el.tagName !== 'TEXTAREA') return
+  e.preventDefault()
+  const { next, start, end } = indentSelection(el, e.shiftKey)
+  if (next === el.value) return
+  const el2 = el
+  text.value = next
+  // v-model 会重写 textarea 的值，等一帧再恢复光标/选区
+  await nextTick()
+  el2.setSelectionRange(start, end)
+}
+
 // ---------------- 快捷键 / 离开 ----------------
 function onKeydown(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
@@ -970,6 +1040,7 @@ async function leaveEditor() {
             spellcheck="false"
             wrap="off"
             @scroll="syncHlScroll"
+            @keydown="onEditorKeydown"
           />
         </div>
         <textarea
@@ -978,6 +1049,7 @@ async function leaveEditor() {
           class="edit mono"
           spellcheck="false"
           :placeholder="`在此编辑 ${activeFile}`"
+          @keydown="onEditorKeydown"
         />
         <!-- 图片 / 二进制不在编辑器里硬解：给一句说明 + 用系统默认程序打开 -->
         <div v-else class="non-text">
