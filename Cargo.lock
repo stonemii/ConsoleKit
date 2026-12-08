@@ -432,7 +432,7 @@ checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
 
 [[package]]
 name = "ck-kernel"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "parking_lot",
  "rusqlite",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-app"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-bookmark"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-clippings"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-command"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "ck-kernel",
  "portable-pty",
@@ -493,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-skill"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "consolekit"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "ck-kernel",
  "ck-mod-app",
