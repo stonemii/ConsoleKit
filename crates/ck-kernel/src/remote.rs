@@ -175,6 +175,59 @@ impl RemoteRepo {
         }
     }
 
+    /// 写请求的规划结果（纯数据）。
+    ///
+    /// 抽出来是为了能确定性地测「两个平台的差异」：Gitee 用 POST + token 在 body，
+    /// GitHub 用 PUT + Authorization 头。真实发送只是把这份规划丢给 ureq。
+    pub fn upload_plan(&self, content: &str, sha: Option<&str>, message: &str) -> UploadPlan {
+        let b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            content.as_bytes(),
+        );
+        if self.is_github() {
+            let mut body = serde_json::json!({
+                "message": message,
+                "content": b64,
+                "branch": self.branch,
+            });
+            if let Some(sha) = sha {
+                body["sha"] = Value::String(sha.to_string());
+            }
+            let mut headers = vec![
+                ("Accept".to_string(), "application/vnd.github+json".to_string()),
+                ("User-Agent".to_string(), "ConsoleKit".to_string()),
+            ];
+            if !self.token.is_empty() {
+                headers.push(("Authorization".to_string(), format!("Bearer {}", self.token)));
+            }
+            UploadPlan {
+                method: "PUT",
+                url: self.content_url(false),
+                body,
+                headers,
+            }
+        } else {
+            let mut body = serde_json::json!({
+                "access_token": self.token,
+                "content": b64,
+                "message": message,
+                "branch": self.branch,
+            });
+            if let Some(sha) = sha {
+                body["sha"] = Value::String(sha.to_string());
+            }
+            UploadPlan {
+                method: "POST",
+                url: self.content_url(false),
+                body,
+                headers: vec![
+                    ("Accept".to_string(), "application/json".to_string()),
+                    ("User-Agent".to_string(), "ConsoleKit".to_string()),
+                ],
+            }
+        }
+    }
+
     /// 写入文件（覆盖）。更新已有文件时自动带上 sha——Contents API 的乐观锁。
     pub fn upload(&self, content: &str, message: &str) -> Result<Value, KernelError> {
         if self.token.trim().is_empty() {
@@ -183,69 +236,37 @@ impl RemoteRepo {
             ));
         }
         let existing = self.fetch()?.and_then(|(_, sha)| sha);
-        let b64 = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            content.as_bytes(),
-        );
+        let plan = self.upload_plan(content, existing.as_deref(), message);
 
-        if self.is_github() {
-            let url = self.content_url(false);
-            let mut body = serde_json::json!({
-                "message": message,
-                "content": b64,
-                "branch": self.branch,
-            });
-            if let Some(sha) = &existing {
-                body["sha"] = Value::String(sha.clone());
-            }
-            let mut req = ureq::put(&url);
-            for (k, v) in self.headers() {
-                req = req.header(&k, &v);
-            }
-            let mut resp = req
-                .send_json(&body)
-                .map_err(|e| match e {
-                    ureq::Error::StatusCode(c) => KernelError::Module(self.describe_http(c)),
-                    other => KernelError::Module(format!("上传失败：{other}")),
-                })?;
-            let _: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
-            Ok(serde_json::json!({
-                "repo": self.label(),
-                "path": self.path,
-                "branch": self.branch,
-                "sha": existing,
-            }))
+        let mut req = if plan.method == "PUT" {
+            ureq::put(&plan.url)
         } else {
-            // Gitee：token 与 sha 都在 body 里
-            let url = self.content_url(false);
-            let mut body = serde_json::json!({
-                "access_token": self.token,
-                "content": b64,
-                "message": message,
-                "branch": self.branch,
-            });
-            if let Some(sha) = &existing {
-                body["sha"] = Value::String(sha.clone());
-            }
-            let mut req = ureq::post(&url);
-            for (k, v) in self.headers() {
-                req = req.header(&k, &v);
-            }
-            let mut resp = req
-                .send_json(&body)
-                .map_err(|e| match e {
-                    ureq::Error::StatusCode(c) => KernelError::Module(self.describe_http(c)),
-                    other => KernelError::Module(format!("上传失败：{other}")),
-                })?;
-            let _: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
-            Ok(serde_json::json!({
-                "repo": self.label(),
-                "path": self.path,
-                "branch": self.branch,
-                "sha": existing,
-            }))
+            ureq::post(&plan.url)
+        };
+        for (k, v) in &plan.headers {
+            req = req.header(k, v);
         }
+        let mut resp = req.send_json(&plan.body).map_err(|e| match e {
+            ureq::Error::StatusCode(c) => KernelError::Module(self.describe_http(c)),
+            other => KernelError::Module(format!("上传失败：{other}")),
+        })?;
+        let _: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+        Ok(serde_json::json!({
+            "repo": self.label(),
+            "path": self.path,
+            "branch": self.branch,
+            "sha": existing,
+            "method": plan.method,
+        }))
     }
+}
+
+/// 一次写请求的完整描述（方法 / 地址 / body / 头）
+pub struct UploadPlan {
+    pub method: &'static str,
+    pub url: String,
+    pub body: Value,
+    pub headers: Vec<(String, String)>,
 }
 
 fn urlencode(s: &str) -> String {
@@ -322,88 +343,52 @@ mod tests {
         assert_eq!(r.platform, DEFAULT_PLATFORM);
     }
 
-    /// 上传：Gitee 把令牌放 body、GitHub 放 Authorization 头 —— 这是两个平台唯一的硬差异
+    /// 上传：Gitee 把令牌放 body、GitHub 放 Authorization 头 —— 两个平台唯一的硬差异。
+    /// 断言的是「给 ureq 的请求长什么样」，不依赖网络（套接字版在 Windows 上会偶发 RST）。
     #[test]
-    fn upload_sends_token_per_platform() {
-        use std::io::{Read, Write};
-        use std::sync::mpsc;
-
-        fn serve(captured: mpsc::Sender<String>) -> (String, std::thread::JoinHandle<()>) {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let handle = std::thread::spawn(move || {
-                // 第 1 个请求是 fetch()（取 sha），第 2 个才是写
-                let mut seen = 0;
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { break };
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                    seen += 1;
-                    if seen == 2 {
-                        let _ = captured.send(text);
-                        let body = r#"{"ok":true}"#;
-                        let _ = stream.write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            )
-                            .as_bytes(),
-                        );
-                        break;
-                    }
-                    // 第一次：假装文件不存在（Gitee 风格 200 + []）
-                    let body = "[]";
-                    let _ = stream.write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                        .as_bytes(),
-                    );
-                }
-            });
-            (format!("http://{addr}"), handle)
-        }
-
-        // Gitee：令牌在 JSON body 里
-        let (tx, rx) = mpsc::channel();
-        let (base, h) = serve(tx);
+    fn upload_plan_differs_per_platform() {
         let gitee = RemoteRepo::from_value(
-            &json!({ "platform": "gitee", "owner": "a", "repo": "b", "token": "tk-gitee",
-                     "apiBase": base, "bookmarksPath": "x.json" }),
+            &json!({ "platform": "gitee", "owner": "a", "repo": "b", "branch": "main",
+                     "token": "tk-gitee", "bookmarksPath": "x.json" }),
             "bookmarksPath",
             "d",
         )
         .unwrap();
-        gitee.upload("{}", "test").unwrap();
-        let req = rx.recv().unwrap();
-        assert!(req.starts_with("POST "), "Gitee 用 POST：{req}");
-        assert!(req.contains("tk-gitee"), "Gitee 令牌应在 body：{req}");
-        assert!(!req.contains("Authorization"), "Gitee 不该带 Authorization 头");
-        let _ = h.join();
+        let g = gitee.upload_plan("{\"a\":1}", None, "msg");
+        assert_eq!(g.method, "POST", "Gitee 用 POST");
+        assert_eq!(g.body["access_token"], "tk-gitee", "令牌在 body");
+        assert_eq!(g.body["branch"], "main");
+        assert!(!g.url.contains("access_token"), "写请求的令牌不进 URL：{}", g.url);
+        assert!(
+            !g.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "Gitee 不该带 Authorization"
+        );
+        // content 是 base64，解回来应是原文
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(g.body["content"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), "{\"a\":1}");
+        assert!(g.body.get("sha").is_none(), "首次写入不带 sha");
 
-        // GitHub：令牌在 Authorization 头，方法 PUT
-        let (tx2, rx2) = mpsc::channel();
-        let (base2, h2) = serve(tx2);
         let github = RemoteRepo::from_value(
             &json!({ "platform": "github", "owner": "a", "repo": "b", "token": "tk-gh",
-                     "apiBase": base2, "bookmarksPath": "x.json" }),
+                     "bookmarksPath": "x.json" }),
             "bookmarksPath",
             "d",
         )
         .unwrap();
-        github.upload("{}", "test").unwrap();
-        let req2 = rx2.recv().unwrap();
-        assert!(req2.starts_with("PUT "), "GitHub 用 PUT：{req2}");
+        let h = github.upload_plan("{}", Some("sha123"), "msg");
+        assert_eq!(h.method, "PUT", "GitHub 用 PUT");
+        assert!(h.body.get("access_token").is_none(), "GitHub 令牌不进 body");
         assert!(
-            req2.to_ascii_lowercase()
-                .contains("authorization: bearer tk-gh"),
-            "GitHub 令牌应在 Authorization 头：{req2}"
+            h.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer tk-gh"),
+            "GitHub 令牌在 Authorization 头"
         );
-        let _ = h2.join();
+        assert_eq!(h.body["sha"], "sha123", "覆盖已有文件要带 sha");
+        assert!(h.url.starts_with("https://api.github.com/repos/a/b/contents/x.json"));
     }
 
     #[test]
