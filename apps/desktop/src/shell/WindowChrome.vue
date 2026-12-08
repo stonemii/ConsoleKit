@@ -5,11 +5,66 @@
  * Windows：40px 标题栏，左 ☰ + 应用名 + 搜索，右窗口键
  * M0 先做视觉与占位交互；托盘/菜单/热键在 M4 接真。
  */
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { isTauri, usePlatform } from '@ck/kernel'
 import { paletteState } from './paletteState'
 
 const { isMac, chromeHeight } = usePlatform()
+
+/**
+ * 最大化状态：右上角「最大化 / 还原」图标要跟着变。
+ * 来源三条——启动时查一次、窗口尺寸变化时再查（最大化/还原必然改尺寸）、
+ * 自己点按钮后立刻查（不等事件）。
+ */
+const maximized = ref(false)
+let stopResize: (() => void) | null = null
+let syncTimer: number | null = null
+
+async function win() {
+  const { getCurrentWindow } = await import('@tauri-apps/api/window')
+  return getCurrentWindow()
+}
+
+async function syncMaximized() {
+  if (!isTauri()) return
+  try {
+    maximized.value = await (await win()).isMaximized()
+  } catch {
+    /* 窗口还没就绪 */
+  }
+}
+
+/** 拖拽改变尺寸时 onResized 会连续触发，节流一下再查 */
+function scheduleSync() {
+  if (syncTimer !== null) window.clearTimeout(syncTimer)
+  syncTimer = window.setTimeout(() => {
+    syncTimer = null
+    void syncMaximized()
+  }, 80)
+}
+
+async function toggleMaximize() {
+  if (!isTauri()) return
+  const w = await win()
+  await w.toggleMaximize()
+  // 立刻回读，别等 onResized（Windows 上最大化事件偶尔晚一拍，图标会闪一下旧状态）
+  await syncMaximized()
+}
+
+onMounted(async () => {
+  if (!isTauri()) return
+  await syncMaximized()
+  try {
+    stopResize = await (await win()).onResized(() => scheduleSync())
+  } catch {
+    /* 事件订阅失败不影响按钮 */
+  }
+})
+
+onBeforeUnmount(() => {
+  stopResize?.()
+  if (syncTimer !== null) window.clearTimeout(syncTimer)
+})
 
 const searchPlaceholder = computed(() =>
   isMac ? '搜索或运行命令' : '搜索或运行命令'
@@ -21,32 +76,61 @@ const searchHotkey = computed(() => (isMac ? '⌘K' : 'Ctrl K'))
  * mousedown 时自行调 startDragging——行为确定性 100%。
  * 命中规则：按下点在 data-tauri-drag-region 标记内，且不在任何交互控件上。
  */
+/**
+ * 拖拽 + 双击最大化。
+ *
+ * ⚠ 为什么不用 @dblclick：mousedown 里一调 `startDragging()`，窗口就进入系统的拖拽循环
+ * （Windows 上是 WM_NCLBUTTONDOWN + HTCAPTION），第二次点击被这个循环吃掉，
+ * webview 根本收不到 dblclick —— 表现就是"双击标题栏没反应"。
+ * 所以双击只能自己在 mousedown 里按「时间 + 位移」判定，并在第二次按下时
+ * **不进拖拽循环**，直接切换最大化。
+ */
+const DOUBLE_CLICK_MS = 320
+const DOUBLE_CLICK_SLOP = 6
+let lastDownAt = 0
+let lastDownX = 0
+let lastDownY = 0
+
+/** 标题栏上哪些地方不该触发拖拽/双击（控件自己处理） */
+function onControl(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  return !!el?.closest('button, input, select, textarea, a, [role="button"]')
+}
+
 async function dragStart(e: MouseEvent) {
   if (e.button !== 0 || !isTauri()) return
   const target = e.target as HTMLElement
-  if (target.closest('button, input, select, textarea, [role="button"]')) return
+  if (onControl(target)) return
   if (!target.closest('[data-tauri-drag-region]')) return
+
+  const now = Date.now()
+  const near =
+    Math.abs(e.clientX - lastDownX) <= DOUBLE_CLICK_SLOP &&
+    Math.abs(e.clientY - lastDownY) <= DOUBLE_CLICK_SLOP
+  if (now - lastDownAt <= DOUBLE_CLICK_MS && near) {
+    lastDownAt = 0
+    e.preventDefault()
+    await toggleMaximize()
+    return
+  }
+
+  lastDownAt = now
+  lastDownX = e.clientX
+  lastDownY = e.clientY
   e.preventDefault()
-  const { getCurrentWindow } = await import('@tauri-apps/api/window')
-  await getCurrentWindow().startDragging()
+  try {
+    await (await win()).startDragging()
+  } catch {
+    /* 窗口不可拖时忽略 */
+  }
 }
 
-/** 双击拖拽区 = 最大化切换（窗口惯例） */
-async function dragDouble(e: MouseEvent) {
-  const target = e.target as HTMLElement
-  if (target.closest('button, input, select, textarea, [role="button"]')) return
-  if (!target.closest('[data-tauri-drag-region]') || !isTauri()) return
-  const { getCurrentWindow } = await import('@tauri-apps/api/window')
-  await getCurrentWindow().toggleMaximize()
-}
-
-async function windowAction(action: 'minimize' | 'toggleMaximize' | 'close') {
+async function windowAction(action: 'minimize' | 'maximize' | 'close') {
   if (!isTauri()) return
-  const { getCurrentWindow } = await import('@tauri-apps/api/window')
-  const win = getCurrentWindow()
-  if (action === 'close') await win.close()
-  else if (action === 'minimize') await win.minimize()
-  else await win.toggleMaximize()
+  const w = await win()
+  if (action === 'close') await w.close()
+  else if (action === 'minimize') await w.minimize()
+  else await toggleMaximize()
 }
 </script>
 
@@ -58,12 +142,16 @@ async function windowAction(action: 'minimize' | 'toggleMaximize' | 'close') {
     :style="{ height: `${chromeHeight}px` }"
     data-tauri-drag-region
     @mousedown="dragStart"
-    @dblclick="dragDouble"
   >
     <div class="lights" data-tauri-drag-region>
       <button class="light red" type="button" @click="windowAction('close')" />
       <button class="light yellow" type="button" @click="windowAction('minimize')" />
-      <button class="light green" type="button" @click="windowAction('toggleMaximize')" />
+      <button
+        class="light green"
+        type="button"
+        :title="maximized ? '还原' : '最大化'"
+        @click="windowAction('maximize')"
+      />
     </div>
     <div class="spacer" data-tauri-drag-region />
     <div class="search" role="button" @click="paletteState.open = true">
@@ -79,7 +167,6 @@ async function windowAction(action: 'minimize' | 'toggleMaximize' | 'close') {
     :style="{ height: `${chromeHeight}px` }"
     data-tauri-drag-region
     @mousedown="dragStart"
-    @dblclick="dragDouble"
   >
     <button class="menu-btn" type="button" title="菜单">
       <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
@@ -98,8 +185,36 @@ async function windowAction(action: 'minimize' | 'toggleMaximize' | 'close') {
           <path d="M3.5 8h9" />
         </svg>
       </button>
-      <button class="win-btn" type="button" title="最大化" @click="windowAction('toggleMaximize')">
-        <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+      <button
+        class="win-btn"
+        type="button"
+        :title="maximized ? '还原' : '最大化'"
+        @click="windowAction('maximize')"
+      >
+        <!-- 还原：两个叠放的方框；最大化：一个方框 -->
+        <svg
+          v-if="maximized"
+          class="ico"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.3"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect x="3.2" y="5.6" width="7.2" height="7.2" rx="1" />
+          <path d="M5.7 5.6V4.5a1.2 1.2 0 0 1 1.2-1.2h4.9a1.2 1.2 0 0 1 1.2 1.2v4.9a1.2 1.2 0 0 1-1.2 1.2h-1.1" />
+        </svg>
+        <svg
+          v-else
+          class="ico"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.3"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
           <rect x="3.7" y="3.7" width="8.6" height="8.6" rx="1" />
         </svg>
       </button>
