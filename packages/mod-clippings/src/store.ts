@@ -22,6 +22,8 @@ export interface ClipRow {
   createdAt: string
   imageFileName: string | null
   readCount: number
+  /** 本地改过标签的时间（0 = 未改）；回写云端后清零 */
+  editedAt: number
 }
 
 export interface TagRow {
@@ -124,6 +126,33 @@ export const useClippingsStore = defineStore('clippings', {
     },
 
     /** 拉远端。返回结果给页面做提示（也写进 notice） */
+    /**
+     * 改标签（本地）。只影响本地库：远端是整份快照，得「回写云端」才带过去。
+     * 改完重新 load 一次——新标签可能进字典，筛选栏要能看到。
+     */
+    async setTags(id: string, tags: string[]) {
+      const res = await ipc<{ id: string; tags: string[]; editedAt: number }>(
+        'clippings',
+        'tag_set',
+        { id, tags }
+      )
+      await this.load()
+      return res
+    },
+
+    /** 本地 → 远端：整份写回，标签编辑才会出现在 ClippingsAPP 里 */
+    async pushRemote() {
+      const res = await ipc<{
+        repo: string
+        path: string
+        branch: string
+        clips: number
+        bytes: number
+      }>('clippings', 'push_remote')
+      await this.load()
+      return res
+    },
+
     async refresh(): Promise<RefreshResult | null> {
       this.refreshing = true
       try {

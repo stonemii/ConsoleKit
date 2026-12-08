@@ -30,7 +30,7 @@ packages/mod-app     应用域（A 屏）
 packages/mod-skill   技能域（S 屏）
 packages/mod-command 命令域（C/R 屏）
 packages/mod-bookmark 书签域（B 屏）
-packages/mod-clippings 剪藏域（C 屏）：Gitee / GitHub 上的剪藏镜像（只读）
+packages/mod-clippings 剪藏域（C 屏）：Gitee / GitHub 上的剪藏镜像（可改标签 + 回写）
                      （与书签备份共用「设置 → 云端仓库」这份配置）
 apps/desktop         组合根：壳 + 窗口 chrome + hub 首页 + tauri 壳 crate
 crates/ck-kernel     后端内核：模块 trait、SQLite 迁移命名空间、配置、事件
@@ -45,7 +45,7 @@ IPC 命令强制 `domain__action` 前缀；数据表前缀 `app_ / skill_ / cmd_
 
 ## 剪藏域
 
-把 **ClippingsAPP**（手机端）同步到 Gitee / GitHub 的剪藏镜像读进桌面端，只读展示。
+把 **ClippingsAPP**（手机端）同步到 Gitee / GitHub 的剪藏镜像读进桌面端；可改标签并回写。
 数据契约与手机端 `lib/store.dart::buildSyncPayload` 一致——远端是**一个 JSON 文件**（默认
 `clippings/backup.json`），经 Contents API 以 base64 存放：
 
@@ -55,7 +55,9 @@ IPC 命令强制 `domain__action` 前缀；数据表前缀 `app_ / skill_ / cmd_
   "tags": [{ "name","color","sort" }], "settings": {…}, "images": ["x.jpg"] }
 ```
 
-- **只读**：手机端是「采集 → 推整份备份」，回写会和它互相覆盖（Contents API 无合并语义）
+- **读 + 回写**：默认只读；本地改过标签后可「回写云端」整份覆盖远端（Contents API 无合并语义，
+  所以刷新与回写都会二次确认）。固定标签 `已完成` 用来标记已处理
+- 详情里可直接：复制链接 / 复制文本 / 标记完成；正文可选中复制
 - 平台：Gitee（`gitee.com/api/v5`）/ GitHub（`api.github.com`）都支持；`apiBase` 可指向自建实例
 - 令牌：只存本机数据目录，**不进 git、不上传**
 - 首次使用：`<数据目录>/clippings.json` 存在时会自动灌入设置（装好即用）

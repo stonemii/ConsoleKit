@@ -27,11 +27,15 @@ use ck_kernel::{
 };
 
 /// 默认值（仓库本身在设置页的「云端仓库」里配，token 绝不写进代码）
+/// 固定标签：详情里「标记完成」一键打上它，回写后 ClippingsAPP 里也能看到
+pub const TAG_DONE: &str = "已完成";
+
 const DEFAULT_PLATFORM: &str = "gitee";
 const DEFAULT_BRANCH: &str = "master";
 const DEFAULT_PATH: &str = "clippings/backup.json";
 
-const MIGRATIONS: &[(i64, &str)] = &[(
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
     1,
     r#"
     CREATE TABLE IF NOT EXISTS clip_items (
@@ -69,7 +73,40 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         total   INTEGER NOT NULL DEFAULT 0
     );
     "#,
-)];
+    ),
+    (
+        2,
+        // 本地改过标签的时间：远端刷新是整份覆盖，得让用户知道哪些条还没回写
+        "ALTER TABLE clip_items ADD COLUMN edited_at INTEGER NOT NULL DEFAULT 0;",
+    ),
+];
+
+/// 毫秒 → `YYYY-MM-DDTHH:MM:SS.mmmZ`（只用于 exportedAt，不引入 chrono）
+fn iso_utc(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let millis = ms.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // days → 民用历（Howard Hinnant 的算法，和 bookmark 里的 today_stamp 同源）
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -359,6 +396,162 @@ impl ClippingsHandle {
         })
     }
 
+    /// 改一条剪藏的标签。
+    ///
+    /// 只改本地：远端文件是整份快照，只有「回写云端」才会把它带过去（`push_remote`）。
+    /// 归一化规则：去空白、去重保序、单个标签截断到 24 字、最多 12 个。
+    fn tag_set(&self, args: &serde_json::Value) -> Result<serde_json::Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let incoming: Vec<String> = args
+            .get("tags")
+            .and_then(|t| t.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|t| t.trim().chars().take(24).collect::<String>())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut tags: Vec<String> = Vec::new();
+        for t in incoming {
+            if !tags.contains(&t) {
+                tags.push(t);
+            }
+            if tags.len() >= 12 {
+                break;
+            }
+        }
+        let json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
+        let now = now_millis();
+
+        self.db.with_conn(|conn| {
+            let n = conn
+                .execute(
+                    "UPDATE clip_items SET tags=?1, edited_at=?2 WHERE id=?3",
+                    rusqlite::params![json, now, id],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            if n == 0 {
+                return Err(KernelError::Module(format!("没有这条剪藏：{id}")));
+            }
+            // 新标签进字典，下次补全就能选到（颜色/排序用默认值）
+            for name in &tags {
+                conn.execute(
+                    "INSERT OR IGNORE INTO clip_tags (name, color, sort) VALUES (?1, 0, 0)",
+                    rusqlite::params![name],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            Ok(())
+        })?;
+
+        Ok(serde_json::json!({ "id": id, "tags": tags, "editedAt": now }))
+    }
+
+    /// 本地 → 远端：按 ClippingsAPP 的格式整份写回（标签编辑只有回写后才落到远端）
+    fn push_remote(&self) -> Result<serde_json::Value, KernelError> {
+        let repo = self.resolve_repo().ok_or_else(|| {
+            KernelError::Module("还没配置云端仓库：设置 → 云端仓库（Gitee / GitHub 通用）".into())
+        })?;
+        if repo.token.trim().is_empty() {
+            return Err(KernelError::Module("还没填访问令牌：设置 → 云端仓库".into()));
+        }
+
+        let (clips, tags) = self.export_snapshot()?;
+        if clips.is_empty() {
+            return Err(KernelError::Module(
+                "本地还没有剪藏可回写（先「刷新」从远端拉一次）".into(),
+            ));
+        }
+        let body = serde_json::json!({
+            "app": "clippings",
+            "formatVersion": 1,
+            "exportedAt": iso_utc(now_millis()),
+            "clips": clips,
+            "tags": tags,
+            "settings": {},
+            "images": [],
+        });
+        let text = serde_json::to_string_pretty(&body)
+            .map_err(|e| KernelError::Module(format!("序列化失败：{e}")))?;
+        let out = repo.upload(&text, &format!("clippings push {}", now_millis()))?;
+
+        let count = clips.len() as u64;
+        self.log_sync(
+            "push",
+            &format!("{}/{}", repo.label(), repo.path),
+            0,
+            count,
+            count,
+        );
+        // 回写成功后本地不再有「未回写」标记
+        let _ = self.db.with_conn(|conn| {
+            conn.execute("UPDATE clip_items SET synced_at=?1, edited_at=0", [now_millis()])
+                .map_err(|e| KernelError::Db(e.to_string()))
+        });
+
+        Ok(serde_json::json!({
+            "repo": repo.label(),
+            "path": repo.path,
+            "branch": repo.branch,
+            "clips": count,
+            "bytes": text.len(),
+            "sha": out["sha"].clone(),
+        }))
+    }
+
+    /// 把本地库拼成 ClippingsAPP 认的 clips / tags 两段
+    fn export_snapshot(&self) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), KernelError> {
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, kind, title, summary, source, url, domain, tags, created_at, image_file, read_count
+                     FROM clip_items ORDER BY created_at DESC",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let clips = stmt
+                .query_map([], |r| {
+                    let tags_raw: String = r.get(7)?;
+                    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "type": r.get::<_, String>(1)?,
+                        "title": r.get::<_, String>(2)?,
+                        "summary": r.get::<_, String>(3)?,
+                        "source": r.get::<_, String>(4)?,
+                        "url": r.get::<_, String>(5)?,
+                        "domain": r.get::<_, String>(6)?,
+                        "tags": tags,
+                        "createdAt": r.get::<_, String>(8)?,
+                        "imageFileName": r.get::<_, Option<String>>(9)?,
+                        "readCount": r.get::<_, i64>(10)?,
+                    }))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+
+            let mut tag_stmt = conn
+                .prepare("SELECT name, color, sort FROM clip_tags ORDER BY sort, name")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let tags = tag_stmt
+                .query_map([], |r| {
+                    Ok(serde_json::json!({
+                        "name": r.get::<_, String>(0)?,
+                        "color": r.get::<_, i64>(1)?,
+                        "sort": r.get::<_, i64>(2)?,
+                    }))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+
+            Ok((clips, tags))
+        })
+    }
+
     fn log_sync(&self, status: &str, detail: &str, added: u64, updated: u64, total: u64) {
         let detail: String = detail.chars().take(300).collect();
         let _ = self.db.with_conn(|conn| {
@@ -425,7 +618,7 @@ impl ClippingsHandle {
             .with_conn(|conn| {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, kind, title, summary, source, url, domain, tags, created_at, image_file, read_count
+                        "SELECT id, kind, title, summary, source, url, domain, tags, created_at, image_file, read_count, edited_at
                          FROM clip_items ORDER BY created_at DESC",
                     )
                     .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -446,6 +639,7 @@ impl ClippingsHandle {
                             "createdAt": r.get::<_, String>(8)?,
                             "imageFileName": r.get::<_, Option<String>>(9)?,
                             "readCount": r.get::<_, i64>(10)?,
+                            "editedAt": r.get::<_, i64>(11)?,
                         }))
                     })
                     .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -667,6 +861,22 @@ impl DomainModule for ClippingsModule {
                 let h = self.handle.clone();
                 move |_| Ok(h.config_json())
             }),
+            wrap("tag_set", {
+                let h = self.handle.clone();
+                move |args| h.tag_set(&args)
+            }),
+            wrap("push_remote", {
+                let h = self.handle.clone();
+                move |_| h.push_remote()
+            }),
+            wrap("export_snapshot", {
+                // 给「回写前预览」和测试用：不碰网络，只看会写出什么
+                let h = self.handle.clone();
+                move |_| {
+                    let (clips, tags) = h.export_snapshot()?;
+                    Ok(serde_json::json!({ "clips": clips, "tags": tags }))
+                }
+            }),
         ]
     }
 }
@@ -869,6 +1079,109 @@ mod tests {
     }
 
     /// 首次启动：本地 clippings.json 里的配置会被灌进设置（token 不进 git）
+    /// 改标签：去空/去重/截断/限量，并进标签字典，同时打上「本地已改」
+    #[test]
+    fn tag_set_normalizes_and_marks_edited() {
+        let (_db, module, data, _cfg) = setup();
+        let h = &module.handle;
+        let out = h
+            .apply_payload(&serde_json::json!({
+                "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-08T09:00:00.000Z",
+                "clips": [{
+                    "id": "c1", "type": "link", "title": "海洋渔业图层组织", "summary": "摘要",
+                    "source": "公众号", "url": "https://example.com/a", "domain": "mp.weixin.qq.com",
+                    "tags": ["GIS"], "createdAt": "2026-12-07T10:12:00.000Z",
+                    "imageFileName": null, "readCount": 3
+                }],
+                "tags": [{ "name": "GIS", "color": 0, "sort": 0 }], "settings": {}, "images": []
+            }))
+            .unwrap();
+        assert_eq!(out["added"].as_u64(), Some(1));
+
+        let res = h
+            .tag_set(&serde_json::json!({
+                "id": "c1",
+                // 空串 / 前后空白 / 重复 / 超长 都要被规整掉
+                "tags": ["  GIS  ", "", "已完成", "已完成", "   ", "超长标签超长标签超长标签超长标签超长标签超长标签超长标签超长标签"]
+            }))
+            .unwrap();
+        let tags: Vec<String> = serde_json::from_value(res["tags"].clone()).unwrap();
+        assert_eq!(
+            tags,
+            vec![
+                "GIS".to_string(),
+                "已完成".to_string(),
+                // 32 字输入 → 截断到 24 字（6 组）
+                "超长标签超长标签超长标签超长标签超长标签超长标签".to_string()
+            ]
+        );
+        assert!(res["editedAt"].as_i64().unwrap() > 0, "本地改动要有时间戳");
+
+        // 列表里能读到新标签 + editedAt
+        let list = module.handle.list(&serde_json::json!({})).unwrap();
+        let item = &list["items"][0];
+        assert_eq!(item["tags"][1], "已完成");
+        assert!(item["editedAt"].as_i64().unwrap() > 0);
+        // 标签字典里也应有「已完成」，下次补全能选到
+        let names: Vec<String> = list["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(names.contains(&"已完成".to_string()), "字典里缺少新标签：{names:?}");
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 回写格式自洽：export_snapshot 的输出能被 apply_payload 原样吃回去
+    #[test]
+    fn export_snapshot_round_trips_through_apply() {
+        let (_db, module, data, _cfg) = setup();
+        let h = &module.handle;
+        h.apply_payload(&serde_json::json!({
+            "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-08T09:00:00.000Z",
+            "clips": [
+                { "id": "c1", "type": "link", "title": "A", "summary": "s1", "source": "公众号",
+                  "url": "https://a.example", "domain": "a.example", "tags": ["GIS"],
+                  "createdAt": "2026-12-07T10:12:00.000Z", "imageFileName": null, "readCount": 1 },
+                { "id": "c2", "type": "text", "title": "B", "summary": "s2", "source": "手动",
+                  "url": "", "domain": "", "tags": [],
+                  "createdAt": "2026-12-06T10:12:00.000Z", "imageFileName": null, "readCount": 0 }
+            ],
+            "tags": [{ "name": "GIS", "color": 0, "sort": 0 }], "settings": {}, "images": []
+        }))
+        .unwrap();
+        h.tag_set(&serde_json::json!({ "id": "c1", "tags": ["GIS", TAG_DONE] })).unwrap();
+
+        let snap = module.handle.export_snapshot().unwrap();
+        let clips = snap.0;
+        let tags = snap.1;
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips.iter().filter(|c| c["type"] == "link").count(), 1, "字段名要能被 apply 认（type 而非 kind）");
+        assert!(tags.iter().any(|t| t["name"] == TAG_DONE));
+
+        // 换一个干净实例吃回去：条数、标签、标题都要一致
+        let (_db2, module2, data2, _cfg2) = setup();
+        let out = module2
+            .handle
+            .apply_payload(&serde_json::json!({
+                "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-08T09:00:00.000Z",
+                "clips": clips, "tags": tags, "settings": {}, "images": []
+            }))
+            .unwrap();
+        assert_eq!(out["total"].as_u64(), Some(2));
+        let list = module2.handle.list(&serde_json::json!({})).unwrap();
+        let first = &list["items"][0];
+        assert_eq!(first["title"], "A", "按 createdAt 倒序：12-07 在 12-06 前面");
+        let a = list["items"].as_array().unwrap().iter().find(|i| i["title"] == "A").unwrap();
+        assert_eq!(a["tags"][1], TAG_DONE);
+        assert_eq!(a["readCount"], 1);
+
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&data2);
+    }
+
     #[test]
     fn bootstraps_settings_from_local_file() {
         let db = Arc::new(KernelDb::open_in_memory().unwrap());

@@ -3,11 +3,13 @@
  * C-01 剪藏库：读 Gitee / GitHub 上的剪藏镜像（数据由 ClippingsAPP 单向推送）。
  *
  * 左栏：搜索 + 类型 + 标签 + 列表；右栏：详情。
- * 只读——回写会和手机端的整文件覆盖打架（Contents API 没有合并语义）。
+ *
+ * 写路径：标签可以本地改（含固定标签「已完成」），改完必须「回写云端」才会到远端——
+ * Contents API 没有合并语义，远端是整份快照，所以回写前要让用户确认覆盖。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { PageHeader, Skeleton } from '@ck/ui'
+import { ConfirmDialog, PageHeader, Skeleton } from '@ck/ui'
 import { escStack, openUrl } from '@ck/kernel'
 import { useClippingsStore, type ClipRow } from '../store'
 
@@ -20,6 +22,143 @@ const activeTag = ref('')
 const selectedId = ref('')
 
 const KIND_LABEL: Record<string, string> = { link: '链接', text: '文本', image: '图片' }
+
+/** 固定标签：详情里「标记完成」一键打上它 */
+const TAG_DONE = '已完成'
+
+const tagEditing = ref(false)
+const tagInput = ref('')
+const tagInputEl = ref<HTMLInputElement | null>(null)
+const confirmPush = ref(false)
+const confirmRefresh = ref(false)
+const pushing = ref(false)
+
+/** 本地改过、还没回写的条数（页头的提示用） */
+const dirtyCount = computed(() => store.items.filter((it) => it.editedAt > 0).length)
+
+const isDone = computed(() => selected.value?.tags.includes(TAG_DONE) ?? false)
+
+/** 标签建议：字典里有、这条还没打上的 */
+const tagSuggestions = computed(() => {
+  const cur = new Set(selected.value?.tags ?? [])
+  return store.tags
+    .map((t) => t.name)
+    .filter((n) => !cur.has(n) && n !== TAG_DONE)
+    .slice(0, 6)
+})
+
+async function applyTags(next: string[]) {
+  const it = selected.value
+  if (!it) return
+  try {
+    await store.setTags(it.id, next)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function addTag(name: string) {
+  const it = selected.value
+  const n = name.trim()
+  if (!it || !n) return
+  tagInput.value = ''
+  tagEditing.value = false
+  if (it.tags.includes(n)) return
+  await applyTags([...it.tags, n])
+}
+
+async function removeTag(name: string) {
+  const it = selected.value
+  if (!it) return
+  await applyTags(it.tags.filter((t) => t !== name))
+}
+
+async function startTagEdit() {
+  tagEditing.value = true
+  await nextTick()
+  tagInputEl.value?.focus()
+}
+
+/** 标记完成 = 加固定标签「已完成」（不新增字段，回写后手机端也能按标签筛） */
+async function markDone() {
+  const it = selected.value
+  if (!it || isDone.value) return
+  await applyTags([...it.tags, TAG_DONE])
+  store.flash('info', '已标记完成 · 记得「回写云端」同步到手机端')
+}
+
+/**
+ * 复制：先走 navigator.clipboard，失败退回 textarea + execCommand
+ * （部分 webview 里 clipboard API 需要焦点/权限，直接调用会静默失败）。
+ */
+async function copyText(text: string, okText: string) {
+  if (!text.trim()) {
+    store.flash('error', '没有可复制的内容')
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(text)
+    store.flash('info', okText)
+    return
+  } catch {
+    /* 落到兜底 */
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    ta.remove()
+    if (ok) {
+      store.flash('info', okText)
+      return
+    }
+  } catch {
+    /* 兜底也失败 */
+  }
+  store.flash('error', '复制失败：可以手动选中正文复制')
+}
+
+function copyUrl() {
+  void copyText(selected.value?.url ?? '', '已复制原文链接')
+}
+
+function copyBody() {
+  const it = selected.value
+  if (!it) return
+  if (it.summary.trim()) void copyText(it.summary, '已复制正文文本')
+  else void copyText(it.title, '这条没有摘要，已复制标题')
+}
+
+/** 有未回写的本地改动时，刷新会把它冲掉——先确认 */
+async function onRefreshClick() {
+  if (dirtyCount.value > 0) {
+    confirmRefresh.value = true
+    return
+  }
+  await refresh()
+}
+
+async function refreshAnyway() {
+  confirmRefresh.value = false
+  await refresh()
+}
+
+async function doPush() {
+  pushing.value = true
+  try {
+    const r = await store.pushRemote()
+    confirmPush.value = false
+    store.flash('info', `已回写 ${r.clips} 条到 ${r.repo} · ${r.path}`)
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    pushing.value = false
+  }
+}
 
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
@@ -135,7 +274,17 @@ const syncLabel = computed(() => {
     >
       <template #actions>
         <button class="btn ghost" type="button" @click="openConfig">仓库</button>
-        <button class="btn primary" type="button" :disabled="store.refreshing" @click="refresh">
+        <button
+          class="btn ghost"
+          type="button"
+          :disabled="pushing || store.items.length === 0"
+          :title="dirtyCount ? `有 ${dirtyCount} 条本地改动未回写` : '把本地标签与内容整份写回远端仓库'"
+          @click="confirmPush = true"
+        >
+          回写云端
+          <span v-if="dirtyCount" class="badge-dot">{{ dirtyCount }}</span>
+        </button>
+        <button class="btn primary" type="button" :disabled="store.refreshing" @click="onRefreshClick">
           {{ store.refreshing ? '拉取中…' : '刷新' }}
         </button>
       </template>
@@ -250,10 +399,55 @@ const syncLabel = computed(() => {
                 <span>读过 {{ selected.readCount }} 次</span>
               </template>
             </div>
-            <div v-if="selected.tags.length" class="detail-tags">
-              <span v-for="t in selected.tags" :key="t" class="tag-dot">#{{ t }}</span>
+            <div class="detail-tags">
+              <span v-for="t in selected.tags" :key="t" class="tag-dot" :class="{ done: t === TAG_DONE }">
+                #{{ t }}
+                <button class="tag-x" type="button" :title="`移除 ${t}`" @click.stop="removeTag(t)">×</button>
+              </span>
+              <input
+                v-if="tagEditing"
+                ref="tagInputEl"
+                v-model="tagInput"
+                class="tag-input"
+                type="text"
+                placeholder="标签名，回车添加"
+                spellcheck="false"
+                @keydown.enter.prevent="addTag(tagInput)"
+                @keydown.esc.stop="tagEditing = false"
+                @blur="tagEditing = false"
+              />
+              <button v-else class="tag-add" type="button" @click="startTagEdit">+ 标签</button>
+              <button
+                v-for="s in tagSuggestions"
+                :key="s"
+                class="tag-sug"
+                type="button"
+                :title="`添加 ${s}`"
+                @click="addTag(s)"
+              >
+                +{{ s }}
+              </button>
             </div>
           </div>
+
+          <!-- 正文操作：复制链接 / 复制文本 / 标记完成 -->
+          <div class="detail-actions">
+            <button class="btn ghost sm" type="button" :disabled="!selected.url" @click="copyUrl">
+              复制链接
+            </button>
+            <button class="btn ghost sm" type="button" @click="copyBody">复制文本</button>
+            <button
+              class="btn sm"
+              :class="isDone ? 'ghost done' : 'primary'"
+              type="button"
+              :disabled="isDone"
+              @click="markDone"
+            >
+              {{ isDone ? '已完成' : '标记完成' }}
+            </button>
+            <span v-if="selected.editedAt" class="edit-flag">本地已改 · 未回写</span>
+          </div>
+
           <div class="detail-body">{{ selected.summary || '（这条剪藏没有摘要）' }}</div>
           <div class="detail-foot">
             <button
@@ -332,6 +526,34 @@ const syncLabel = computed(() => {
         </div>
       </div>
     </Teleport>
+
+    <!-- 刷新确认：没回写的改动会被远端整份覆盖掉 -->
+    <ConfirmDialog
+      :open="confirmRefresh"
+      title="刷新会丢弃本地改动"
+      :description="`有 ${dirtyCount} 条标签改动还没回写，刷新会用远端文件整份覆盖本地。`"
+      :detail="['想保留改动：先取消，点「回写云端」', '确定丢弃：继续刷新']"
+      confirm-text="丢弃并刷新"
+      danger
+      @confirm="refreshAnyway"
+      @cancel="confirmRefresh = false"
+    />
+
+    <!-- 回写确认：远端是整份快照，写下去会覆盖手机端此前的推送 -->
+    <ConfirmDialog
+      :open="confirmPush"
+      title="回写云端？"
+      :description="`会把本地 ${store.items.length} 条剪藏（含标签改动）整份写入远端文件，覆盖手机端此前推送的内容。`"
+      :detail="[
+        `仓库：${store.repoLabel || '未配置'}`,
+        `文件：${store.config?.path ?? ''}`,
+        '注意：手机端若还有未推送的新剪藏，会在这之后被覆盖',
+      ]"
+      confirm-text="确认回写"
+      danger
+      @confirm="doPush"
+      @cancel="confirmPush = false"
+    />
   </div>
 </template>
 
@@ -552,6 +774,97 @@ const syncLabel = computed(() => {
   gap: 8px;
   flex-wrap: wrap;
 }
+/* 标签可编辑：chip 上的 × 与「+ 标签」输入 */
+.tag-dot.done {
+  color: var(--ck-success, #2f9e6b);
+  font-weight: 600;
+}
+.tag-x {
+  margin-left: 3px;
+  border: none;
+  background: transparent;
+  color: var(--ck-on-surface-3);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 1px;
+}
+.tag-x:hover {
+  color: var(--ck-danger);
+}
+.tag-add,
+.tag-sug {
+  border: 1px dashed var(--ck-line-strong);
+  background: transparent;
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1;
+}
+.tag-add:hover,
+.tag-sug:hover {
+  border-color: var(--ck-accent);
+  color: var(--ck-accent);
+}
+.tag-input {
+  height: 20px;
+  width: 132px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 999px;
+  border: 1px solid var(--ck-accent);
+  background: var(--ck-panel);
+  color: var(--ck-on-surface);
+  outline: none;
+}
+/* 正文操作行 */
+.detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 12px;
+}
+.detail-actions .btn.sm {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+.detail-actions .btn.done {
+  color: var(--ck-success, #2f9e6b);
+  border-color: color-mix(in srgb, var(--ck-success, #2f9e6b) 40%, transparent);
+}
+.edit-flag {
+  font-size: 10px;
+  color: var(--ck-warning, #b6861f);
+}
+.badge-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  margin-left: 5px;
+  border-radius: 999px;
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+}
+/* 正文与标题允许选中复制（壳里 body 是 user-select:none） */
+.detail-title,
+.detail-body,
+.detail-meta,
+.detail-foot .url {
+  user-select: text;
+  cursor: text;
+}
+
 .detail-body {
   padding: 16px 0;
   font-size: 13px;
