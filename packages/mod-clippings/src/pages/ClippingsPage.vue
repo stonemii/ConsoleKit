@@ -11,7 +11,7 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ConfirmDialog, PageHeader, Skeleton } from '@ck/ui'
 import { escStack, openUrl } from '@ck/kernel'
-import { useClippingsStore, type ClipRow } from '../store'
+import { useClippingsStore, type ClipRow, type RemoteDiff } from '../store'
 
 const router = useRouter()
 const store = useClippingsStore()
@@ -32,6 +32,59 @@ const tagInputEl = ref<HTMLInputElement | null>(null)
 const confirmPush = ref(false)
 const confirmRefresh = ref(false)
 const pushing = ref(false)
+/** 对比远端：null = 还没比过 */
+const diff = ref<RemoteDiff | null>(null)
+const diffOpen = ref(false)
+const diffing = ref(false)
+const merging = ref(false)
+
+const FIELD_LABEL: Record<string, string> = {
+  title: '标题',
+  summary: '摘要',
+  source: '来源',
+  url: '链接',
+  domain: '域名',
+  createdAt: '采集时间',
+  readCount: '阅读次数',
+  imageFileName: '图片',
+  type: '类型',
+}
+
+async function openDiff() {
+  diffOpen.value = true
+  diffing.value = true
+  diff.value = null
+  try {
+    diff.value = await store.diffRemote()
+  } catch (e) {
+    store.flash('error', String(e))
+    diffOpen.value = false
+  } finally {
+    diffing.value = false
+  }
+}
+
+async function doMerge() {
+  merging.value = true
+  try {
+    const r = await store.mergeRemote()
+    diffOpen.value = false
+    store.flash(
+      'info',
+      `已合并 · 新增 ${r.added} · 远端更新 ${r.updated} · 删 ${r.removed} · 保留本地标签 ${r.keptLocalTags} 条`
+    )
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    merging.value = false
+  }
+}
+
+/** 以远端为准 = 丢弃本地改动，直接走刷新 */
+async function takeRemote() {
+  diffOpen.value = false
+  await refresh()
+}
 
 /** 本地改过、还没回写的条数（页头的提示用） */
 const dirtyCount = computed(() => store.items.filter((it) => it.editedAt > 0).length)
@@ -146,6 +199,36 @@ async function refreshAnyway() {
   confirmRefresh.value = false
   await refresh()
 }
+
+/** 远端有新版本时（手机端推过），回写会覆盖它——拦住先提醒 */
+const pushRemoteChanged = ref(false)
+const checkingRemote = ref(false)
+
+async function openPush() {
+  confirmPush.value = true
+  pushRemoteChanged.value = false
+  checkingRemote.value = true
+  try {
+    const d = await store.diffRemote()
+    pushRemoteChanged.value = d.remoteChanged
+  } catch {
+    /* 比不出来就不拦：回写本身有确认 */
+  } finally {
+    checkingRemote.value = false
+  }
+}
+
+const pushDetail = computed(() => {
+  const lines = [
+    `仓库：${store.repoLabel || '未配置'}`,
+    `文件：${store.config?.path ?? ''}`,
+  ]
+  if (pushRemoteChanged.value) {
+    lines.push('⚠ 远端有手机端新推的版本：直接回写会丢掉它们，建议先「对比远端」')
+  }
+  lines.push('注意：手机端若还有未推送的新剪藏，会在这之后被覆盖')
+  return lines
+})
 
 async function doPush() {
   pushing.value = true
@@ -274,12 +357,15 @@ const syncLabel = computed(() => {
     >
       <template #actions>
         <button class="btn ghost" type="button" @click="openConfig">仓库</button>
+        <button class="btn ghost" type="button" :disabled="diffing" @click="openDiff">
+          {{ diffing ? '对比中…' : '对比远端' }}
+        </button>
         <button
           class="btn ghost"
           type="button"
           :disabled="pushing || store.items.length === 0"
           :title="dirtyCount ? `有 ${dirtyCount} 条本地改动未回写` : '把本地标签与内容整份写回远端仓库'"
-          @click="confirmPush = true"
+          @click="openPush"
         >
           回写云端
           <span v-if="dirtyCount" class="badge-dot">{{ dirtyCount }}</span>
@@ -527,6 +613,132 @@ const syncLabel = computed(() => {
       </div>
     </Teleport>
 
+    <!-- 对比远端：先看清差在哪，再决定合并还是以远端为准 -->
+    <Teleport to="body">
+      <div v-if="diffOpen" class="scrim" @click.self="diffOpen = false">
+        <div class="diff-dialog">
+          <div class="diff-head">
+            <h2>对比远端</h2>
+            <span class="spacer" />
+            <button class="x" type="button" @click="diffOpen = false">✕</button>
+          </div>
+
+          <div v-if="diffing" class="diff-loading">正在读取远端文件…</div>
+
+          <template v-else-if="diff">
+            <div class="diff-ver">
+              <span>
+                远端版本 <code class="mono">{{ diff.remoteExportedAt || '未知' }}</code>
+              </span>
+              <span v-if="diff.remoteChanged" class="diff-badge new">手机端推过新版本</span>
+              <span v-else class="diff-badge">与上次拉取一致</span>
+            </div>
+
+            <div class="diff-groups">
+              <div class="diff-group">
+                <div class="dg-head"><i class="dg-dot add" />远端新增 <b>{{ diff.counts.remoteOnly }}</b></div>
+                <div v-if="diff.counts.remoteOnly" class="dg-items">
+                  <div v-for="it in diff.remoteOnly.slice(0, 5)" :key="it.id" class="dg-item">
+                    <span class="dg-title">{{ it.title || it.id }}</span>
+                    <span class="dg-note">{{ it.createdAt.slice(0, 10) }}</span>
+                  </div>
+                  <div v-if="diff.counts.remoteOnly > 5" class="dg-more">
+                    还有 {{ diff.counts.remoteOnly - 5 }} 条…
+                  </div>
+                </div>
+                <div v-else class="dg-empty">无</div>
+              </div>
+
+              <div class="diff-group">
+                <div class="dg-head"><i class="dg-dot del" />远端已删 <b>{{ diff.counts.localOnly }}</b></div>
+                <div v-if="diff.counts.localOnly" class="dg-items">
+                  <div v-for="it in diff.localOnly.slice(0, 5)" :key="it.id" class="dg-item">
+                    <span class="dg-title">{{ it.title || it.id }}</span>
+                    <span class="dg-note">本地还在</span>
+                  </div>
+                  <div v-if="diff.counts.localOnly > 5" class="dg-more">
+                    还有 {{ diff.counts.localOnly - 5 }} 条…
+                  </div>
+                </div>
+                <div v-else class="dg-empty">无</div>
+              </div>
+
+              <div class="diff-group">
+                <div class="dg-head"><i class="dg-dot mod" />内容被远端改过 <b>{{ diff.counts.contentChanged }}</b></div>
+                <div v-if="diff.counts.contentChanged" class="dg-items">
+                  <div v-for="it in diff.contentChanged.slice(0, 5)" :key="it.id" class="dg-item">
+                    <span class="dg-title">{{ it.title || it.id }}</span>
+                    <span class="dg-note">
+                      {{ it.fields.map((f) => FIELD_LABEL[f] ?? f).join(' / ') }}
+                    </span>
+                  </div>
+                  <div v-if="diff.counts.contentChanged > 5" class="dg-more">
+                    还有 {{ diff.counts.contentChanged - 5 }} 条…
+                  </div>
+                </div>
+                <div v-else class="dg-empty">无</div>
+              </div>
+
+              <div class="diff-group">
+                <div class="dg-head">
+                  <i class="dg-dot conflict" />标签冲突（本地改过，远端也不同）
+                  <b>{{ diff.counts.tagConflict }}</b>
+                </div>
+                <div v-if="diff.counts.tagConflict" class="dg-items">
+                  <div v-for="it in diff.tagConflict.slice(0, 5)" :key="it.id" class="dg-item col">
+                    <span class="dg-title">{{ it.title || it.id }}</span>
+                    <span class="dg-tags">
+                      本地 <code class="mono">{{ it.localTags.join(' / ') || '（空）' }}</code>
+                      · 远端 <code class="mono">{{ it.remoteTags.join(' / ') || '（空）' }}</code>
+                    </span>
+                  </div>
+                  <div v-if="diff.counts.tagConflict > 5" class="dg-more">
+                    还有 {{ diff.counts.tagConflict - 5 }} 条…
+                  </div>
+                </div>
+                <div v-else class="dg-empty">无</div>
+              </div>
+
+              <div class="diff-group">
+                <div class="dg-head">
+                  <i class="dg-dot remote" />远端改了标签（本地未动，会采用远端）
+                  <b>{{ diff.counts.remoteTagChanged }}</b>
+                </div>
+                <div v-if="diff.counts.remoteTagChanged" class="dg-items">
+                  <div v-for="it in diff.remoteTagChanged.slice(0, 5)" :key="it.id" class="dg-item col">
+                    <span class="dg-title">{{ it.title || it.id }}</span>
+                    <span class="dg-tags">
+                      本地 <code class="mono">{{ it.localTags.join(' / ') || '（空）' }}</code>
+                      → 远端 <code class="mono">{{ it.remoteTags.join(' / ') || '（空）' }}</code>
+                    </span>
+                  </div>
+                  <div v-if="diff.counts.remoteTagChanged > 5" class="dg-more">
+                    还有 {{ diff.counts.remoteTagChanged - 5 }} 条…
+                  </div>
+                </div>
+                <div v-else class="dg-empty">无</div>
+              </div>
+            </div>
+
+            <p class="diff-hint">
+              「智能合并」= 内容以远端为准 + 本地改过的标签保留（这些条会继续标成「未回写」，
+              确认无误后点「回写云端」推给手机端）。
+            </p>
+          </template>
+
+          <div class="diff-actions">
+            <button class="btn ghost" type="button" :disabled="!diff" @click="takeRemote">
+              以远端为准（丢弃本地改动）
+            </button>
+            <button class="btn primary" type="button" :disabled="!diff || merging" @click="doMerge">
+              {{ merging ? '合并中…' : '智能合并（推荐）' }}
+            </button>
+            <button class="btn ghost" type="button" @click="diffOpen = false">取消</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
     <!-- 刷新确认：没回写的改动会被远端整份覆盖掉 -->
     <ConfirmDialog
       :open="confirmRefresh"
@@ -544,11 +756,7 @@ const syncLabel = computed(() => {
       :open="confirmPush"
       title="回写云端？"
       :description="`会把本地 ${store.items.length} 条剪藏（含标签改动）整份写入远端文件，覆盖手机端此前推送的内容。`"
-      :detail="[
-        `仓库：${store.repoLabel || '未配置'}`,
-        `文件：${store.config?.path ?? ''}`,
-        '注意：手机端若还有未推送的新剪藏，会在这之后被覆盖',
-      ]"
+      :detail="pushDetail"
       confirm-text="确认回写"
       danger
       @confirm="doPush"
@@ -558,6 +766,154 @@ const syncLabel = computed(() => {
 </template>
 
 <style scoped>
+/* 对比远端面板 */
+.diff-dialog {
+  width: 640px;
+  max-width: calc(100vw - 80px);
+  max-height: calc(100vh - 120px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px 16px;
+  border-radius: var(--ck-radius-l);
+  background: var(--ck-panel);
+  border: 1px solid var(--ck-line-strong);
+  box-shadow: 0 24px 60px rgba(16, 24, 40, 0.28);
+}
+.diff-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.diff-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ck-on-surface);
+}
+.diff-head .x {
+  border: none;
+  background: transparent;
+  color: var(--ck-on-surface-3);
+  cursor: pointer;
+  font-size: 12px;
+}
+.diff-loading {
+  padding: 24px 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ck-on-surface-3);
+}
+.diff-ver {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+}
+.diff-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
+}
+.diff-badge.new {
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+}
+.diff-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.diff-group {
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-m);
+  padding: 8px 10px;
+}
+.dg-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ck-on-surface-2);
+}
+.dg-head b {
+  margin-left: auto;
+  color: var(--ck-on-surface);
+  font-size: 11px;
+}
+.dg-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 3px;
+  display: inline-block;
+}
+.dg-dot.add {
+  background: var(--ck-success, #2f9e6b);
+}
+.dg-dot.del {
+  background: var(--ck-danger, #d9534f);
+}
+.dg-dot.mod {
+  background: var(--ck-warning, #b6861f);
+}
+.dg-dot.conflict {
+  background: var(--ck-accent);
+}
+.dg-dot.remote {
+  background: var(--ck-on-surface-3);
+}
+.dg-items {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dg-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11px;
+}
+.dg-item.col {
+  flex-direction: column;
+  gap: 2px;
+}
+.dg-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ck-on-surface);
+}
+.dg-note,
+.dg-tags {
+  flex: none;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.dg-more,
+.dg-empty {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.diff-hint {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.7;
+  color: var(--ck-on-surface-3);
+}
+.diff-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  padding-top: 4px;
+}
 .clip-page {
   display: flex;
   flex-direction: column;

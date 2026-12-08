@@ -67,6 +67,39 @@ interface ListPayload {
   lastSync: SyncLog | null
 }
 
+/** 本地 vs 远端的差异（后端 build_diff 的返回） */
+export interface RemoteDiff {
+  repo: string
+  path: string
+  remoteExportedAt: string
+  lastExportedAt: string
+  /** 远端 exportedAt 与上次拉取记录不同 → 手机端推过新版本 */
+  remoteChanged: boolean
+  counts: {
+    remoteOnly: number
+    localOnly: number
+    contentChanged: number
+    tagConflict: number
+    remoteTagChanged: number
+    same: number
+  }
+  remoteOnly: Array<{ id: string; title: string; createdAt: string }>
+  localOnly: Array<{ id: string; title: string }>
+  contentChanged: Array<{ id: string; title: string; fields: string[] }>
+  tagConflict: Array<{ id: string; title: string; localTags: string[]; remoteTags: string[] }>
+  remoteTagChanged: Array<{ id: string; title: string; localTags: string[]; remoteTags: string[] }>
+}
+
+export interface MergeResult {
+  added: number
+  updated: number
+  removed: number
+  total: number
+  keptLocalTags: number
+  exportedAt: string
+  repo: string
+}
+
 export interface RefreshResult {
   added: number
   updated: number
@@ -136,6 +169,21 @@ export const useClippingsStore = defineStore('clippings', {
         'tag_set',
         { id, tags }
       )
+      await this.load()
+      return res
+    },
+
+    /** 只看差异，不改数据 */
+    async diffRemote(): Promise<RemoteDiff> {
+      return await ipc<RemoteDiff>('clippings', 'diff_remote')
+    },
+
+    /**
+     * 智能合并：内容以远端为准 + 本地改过的标签保留。
+     * 这是「既不想丢手机端新剪藏、也不想丢自己刚打的标签」时的默认选择。
+     */
+    async mergeRemote(): Promise<MergeResult> {
+      const res = await ipc<MergeResult>('clippings', 'merge_remote')
       await this.load()
       return res
     },

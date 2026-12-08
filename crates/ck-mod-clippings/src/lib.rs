@@ -223,15 +223,14 @@ impl ClippingsHandle {
         }
     }
 
-    /// 拉远端 → 解析 → 落库。返回 {added, updated, removed, total, exportedAt}
-    fn refresh(&self) -> Result<serde_json::Value, KernelError> {
+    /// 取远端那份 JSON（refresh / diff / merge 共用）
+    fn fetch_remote_body(&self) -> Result<(serde_json::Value, RemoteRepo), KernelError> {
         let repo = self.resolve_repo().ok_or_else(|| {
             KernelError::Module("还没配置云端仓库：设置 → 云端仓库（Gitee / GitHub 通用）".into())
         })?;
         if repo.token.trim().is_empty() {
             return Err(KernelError::Module("还没填访问令牌：设置 → 云端仓库".into()));
         }
-
         // 远端还没有文件是「首次使用」的正常状态，不是错误
         let payload = match repo.fetch() {
             Ok(Some((content, _sha))) => content,
@@ -249,14 +248,20 @@ impl ClippingsHandle {
                 return Err(KernelError::Module(msg));
             }
         };
-
         let body: serde_json::Value = serde_json::from_str(&payload)
             .map_err(|e| KernelError::Module(format!("剪藏文件解析失败：{e}")))?;
+        Ok((body, repo))
+    }
+
+    /// 拉远端 → 解析 → 落库。返回 {added, updated, removed, total, exportedAt}
+    fn refresh(&self) -> Result<serde_json::Value, KernelError> {
+        let (body, _repo) = self.fetch_remote_body()?;
         let stats = self.apply_payload(&body)?;
         let total = stats["total"].as_u64().unwrap_or(0);
         let exported_at = stats["exportedAt"].as_str().unwrap_or("").to_string();
         let added = stats["added"].as_u64().unwrap_or(0);
         let updated = stats["updated"].as_u64().unwrap_or(0);
+        self.set_setting("lastExportAt", &exported_at)?;
         self.log_sync("ok", &exported_at, added, updated, total);
         self.bus.publish(
             "clippings.synced",
@@ -267,6 +272,257 @@ impl ClippingsHandle {
             "removed": stats["removed"].as_u64().unwrap_or(0),
             "total": total, "exportedAt": exported_at,
             "repo": self.config_json()["repoLabel"].clone(),
+        }))
+    }
+
+    /// 本地库 vs 远端文件：分组出「远端独有 / 本地独有 / 内容变更 / 标签冲突」
+    ///
+    /// 说明一个前提：没有「上次拉取时的基线」，所以标签侧只能靠 `edited_at` 判断
+    /// 「本地改过」。本地没改过而远端变了 → 那是远端更新，合并时直接采用远端，不算冲突。
+    fn diff_remote(&self) -> Result<serde_json::Value, KernelError> {
+        let (body, repo) = self.fetch_remote_body()?;
+        let mut out = self.build_diff(&body)?;
+        out["repo"] = serde_json::json!(repo.label());
+        out["path"] = serde_json::json!(repo.path);
+        Ok(out)
+    }
+
+    /// 纯比较：远端 body vs 本地库（不碰网络，单测直接喂 JSON）
+    fn build_diff(&self, body: &serde_json::Value) -> Result<serde_json::Value, KernelError> {
+        let remote_clips = body
+            .get("clips")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let remote_exported = body
+            .get("exportedAt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        // 本地：id → (内容字段, tags, edited_at)
+        let local = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, kind, title, summary, source, url, domain, tags, created_at, image_file, read_count, edited_at
+                     FROM clip_items",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let tags_raw: String = r.get(7)?;
+                    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        serde_json::json!({
+                            "kind": r.get::<_, String>(1)?,
+                            "title": r.get::<_, String>(2)?,
+                            "summary": r.get::<_, String>(3)?,
+                            "source": r.get::<_, String>(4)?,
+                            "url": r.get::<_, String>(5)?,
+                            "domain": r.get::<_, String>(6)?,
+                            "createdAt": r.get::<_, String>(8)?,
+                            "imageFileName": r.get::<_, Option<String>>(9)?,
+                            "readCount": r.get::<_, i64>(10)?,
+                        }),
+                        tags,
+                        r.get::<_, i64>(11)?,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+
+        let mut remote_only = Vec::new();
+        let mut local_only = Vec::new();
+        let mut content_changed = Vec::new();
+        let mut tag_conflict: Vec<serde_json::Value> = Vec::new();
+        let mut remote_tag_changed = Vec::new();
+        let mut same = 0u64;
+
+        let mut seen: Vec<String> = Vec::with_capacity(remote_clips.len());
+        for clip in &remote_clips {
+            let id = clip.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() {
+                continue;
+            }
+            seen.push(id.to_string());
+            let r_tags: Vec<String> = clip
+                .get("tags")
+                .and_then(|t| t.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).map(|s| s.to_string()).collect())
+                .unwrap_or_default();
+
+            let Some((_, l_content, l_tags, l_edited)) =
+                local.iter().find(|(lid, _, _, _)| lid == id)
+            else {
+                remote_only.push(serde_json::json!({
+                    "id": id,
+                    "title": clip.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                    "createdAt": clip.get("createdAt").and_then(|v| v.as_str()).unwrap_or(""),
+                }));
+                continue;
+            };
+
+            // 内容字段差异（本地不改内容，合并时一律采用远端）
+            let mut fields: Vec<&str> = Vec::new();
+            for (key, lkey) in [
+                ("title", "title"),
+                ("summary", "summary"),
+                ("source", "source"),
+                ("url", "url"),
+                ("domain", "domain"),
+                ("createdAt", "createdAt"),
+                ("imageFileName", "imageFileName"),
+                ("readCount", "readCount"),
+                ("type", "kind"),
+            ] {
+                let rv = &clip[key];
+                let lv = &l_content[lkey];
+                if rv != lv && !(rv.is_null() && lv.is_null()) {
+                    fields.push(key);
+                }
+            }
+            if !fields.is_empty() {
+                content_changed.push(serde_json::json!({
+                    "id": id,
+                    "title": clip.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                    "fields": fields,
+                }));
+            }
+
+            if l_tags == &r_tags {
+                if fields.is_empty() {
+                    same += 1;
+                }
+                continue;
+            }
+            let item = serde_json::json!({
+                "id": id,
+                "title": clip.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                "localTags": l_tags,
+                "remoteTags": r_tags,
+            });
+            if *l_edited > 0 {
+                // 本地改过、远端也不一样 → 冲突（合并时保留本地，等你回写）
+                tag_conflict.push(item);
+            } else {
+                // 本地没动过 → 远端换了标签，合并时采用远端
+                remote_tag_changed.push(item);
+            }
+        }
+
+        for (lid, content, l_tags, l_edited) in &local {
+            if seen.contains(lid) {
+                continue;
+            }
+            local_only.push(serde_json::json!({
+                "id": lid,
+                "title": content["title"],
+                "tags": l_tags,
+                "editedAt": l_edited,
+            }));
+        }
+
+        let last_exported = self.setting("lastExportAt").unwrap_or_default();
+        Ok(serde_json::json!({
+            "remoteExportedAt": remote_exported,
+            "lastExportedAt": last_exported,
+            "remoteChanged": !last_exported.is_empty() && last_exported != remote_exported,
+            "counts": {
+                "remoteOnly": remote_only.len(),
+                "localOnly": local_only.len(),
+                "contentChanged": content_changed.len(),
+                "tagConflict": tag_conflict.len(),
+                "remoteTagChanged": remote_tag_changed.len(),
+                "same": same,
+            },
+            "remoteOnly": remote_only,
+            "localOnly": local_only,
+            "contentChanged": content_changed,
+            "tagConflict": tag_conflict,
+            "remoteTagChanged": remote_tag_changed,
+        }))
+    }
+
+    /// 按「推荐策略」合并远端：内容以远端为准，本地改过的标签保留
+    fn merge_remote(&self) -> Result<serde_json::Value, KernelError> {
+        let (body, repo) = self.fetch_remote_body()?;
+        let mut out = self.merge_with(&body)?;
+        out["repo"] = serde_json::json!(repo.label());
+        self.log_sync(
+            "merge",
+            &format!("{}/{}", repo.label(), repo.path),
+            0,
+            out["keptLocalTags"].as_u64().unwrap_or(0),
+            out["total"].as_u64().unwrap_or(0),
+        );
+        Ok(out)
+    }
+
+    /// 纯合并：远端 body + 本地「改过的标签」→ 落库（不碰网络，单测直接喂 JSON）
+    fn merge_with(&self, body: &serde_json::Value) -> Result<serde_json::Value, KernelError> {
+        let mut clips = body
+            .get("clips")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        // 本地改过标签的 id（合并后要保留其标签，并继续标成「未回写」）
+        let keep_local: Vec<(String, Vec<String>)> = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT id, tags FROM clip_items WHERE edited_at > 0")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let raw: String = r.get(1)?;
+                    Ok((r.get::<_, String>(0)?, serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+
+        let mut kept = 0u64;
+        for clip in clips.iter_mut() {
+            let id = clip.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some((_, tags)) = keep_local.iter().find(|(lid, _)| lid == id) {
+                clip["tags"] = serde_json::json!(tags);
+                kept += 1;
+            }
+        }
+
+        let stats = self.apply_payload(&body)?;
+        // apply_payload 会把 tags 按远端重写，刚刚那些被保留的再盖回来 + 继续标未回写
+        for (id, tags) in &keep_local {
+            let json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
+            let _ = self.db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE clip_items SET tags=?1, edited_at=?2 WHERE id=?3",
+                    rusqlite::params![json, now_millis(), id],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+            });
+        }
+
+        let exported_at = stats["exportedAt"].as_str().unwrap_or("").to_string();
+        self.set_setting("lastExportAt", &exported_at)?;
+        let total = stats["total"].as_u64().unwrap_or(0);
+        self.bus.publish(
+            "clippings.synced",
+            &serde_json::json!({ "total": total, "merged": kept }),
+        );
+
+        Ok(serde_json::json!({
+            "added": stats["added"],
+            "updated": stats["updated"],
+            "removed": stats["removed"],
+            "total": total,
+            "keptLocalTags": kept,
+            "exportedAt": exported_at,
         }))
     }
 
@@ -491,6 +747,10 @@ impl ClippingsHandle {
             conn.execute("UPDATE clip_items SET synced_at=?1, edited_at=0", [now_millis()])
                 .map_err(|e| KernelError::Db(e.to_string()))
         });
+        // 远端此刻就等于本地的这份版本，记下来供下次「对比远端」判断有没有新变化
+        if let Some(exported) = body.get("exportedAt").and_then(|v| v.as_str()) {
+            let _ = self.set_setting("lastExportAt", exported);
+        }
 
         Ok(serde_json::json!({
             "repo": repo.label(),
@@ -869,6 +1129,14 @@ impl DomainModule for ClippingsModule {
                 let h = self.handle.clone();
                 move |_| h.push_remote()
             }),
+            wrap("diff_remote", {
+                let h = self.handle.clone();
+                move |_| h.diff_remote()
+            }),
+            wrap("merge_remote", {
+                let h = self.handle.clone();
+                move |_| h.merge_remote()
+            }),
             wrap("export_snapshot", {
                 // 给「回写前预览」和测试用：不碰网络，只看会写出什么
                 let h = self.handle.clone();
@@ -1079,6 +1347,103 @@ mod tests {
     }
 
     /// 首次启动：本地 clippings.json 里的配置会被灌进设置（token 不进 git）
+    fn local_two_clips(h: &ClippingsHandle) {
+        h.apply_payload(&serde_json::json!({
+            "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-07T00:00:00.000Z",
+            "clips": [
+                { "id": "keep", "type": "link", "title": "旧标题", "summary": "旧摘要", "source": "公众号",
+                  "url": "https://a", "domain": "a", "tags": ["GIS"], "createdAt": "2026-12-07T00:00:00.000Z",
+                  "imageFileName": null, "readCount": 1 },
+                { "id": "gone", "type": "text", "title": "远端会删", "summary": "", "source": "手动",
+                  "url": "", "domain": "", "tags": [], "createdAt": "2026-12-06T00:00:00.000Z",
+                  "imageFileName": null, "readCount": 0 }
+            ],
+            "tags": [{ "name": "GIS", "color": 0, "sort": 0 }], "settings": {}, "images": []
+        }))
+        .unwrap();
+    }
+
+    fn remote_v2() -> serde_json::Value {
+        serde_json::json!({
+            "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-08T00:00:00.000Z",
+            "clips": [
+                { "id": "keep", "type": "link", "title": "新标题", "summary": "新摘要", "source": "公众号",
+                  "url": "https://a", "domain": "a", "tags": [], "createdAt": "2026-12-07T00:00:00.000Z",
+                  "imageFileName": null, "readCount": 9 },
+                { "id": "fresh", "type": "link", "title": "远端新增", "summary": "新", "source": "公众号",
+                  "url": "https://b", "domain": "b", "tags": ["GIS"], "createdAt": "2026-12-08T00:00:00.000Z",
+                  "imageFileName": null, "readCount": 0 }
+            ],
+            "tags": [{ "name": "GIS", "color": 0, "sort": 0 }], "settings": {}, "images": []
+        })
+    }
+
+    /// 对比要把四类变化分清楚：远端新增 / 远端删除 / 内容变更 / 标签冲突
+    #[test]
+    fn diff_classifies_remote_changes() {
+        let (_db, module, data, _cfg) = setup();
+        let h = &module.handle;
+        local_two_clips(h);
+        // 本地改了 keep 的标签 → 之后与远端不同时算冲突（不是「远端改了」）
+        h.tag_set(&serde_json::json!({ "id": "keep", "tags": ["GIS", TAG_DONE] })).unwrap();
+
+        let diff = h.build_diff(&remote_v2()).unwrap();
+        let c = &diff["counts"];
+        assert_eq!(c["remoteOnly"], 1, "fresh 是远端新增");
+        assert_eq!(c["localOnly"], 1, "gone 远端已删");
+        assert_eq!(c["contentChanged"], 1, "keep 的标题/摘要/readCount 变了");
+        assert_eq!(c["tagConflict"], 1, "keep 本地改过标签且远端不同");
+        assert_eq!(c["remoteTagChanged"], 0, "fresh 是新增，不算远端改了标签");
+
+        let fields = diff["contentChanged"][0]["fields"].as_array().unwrap();
+        let names: Vec<&str> = fields.iter().filter_map(|f| f.as_str()).collect();
+        assert!(names.contains(&"title") && names.contains(&"summary") && names.contains(&"readCount"));
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 本地没改过标签时，远端换标签属于「远端更新」，不算冲突
+    #[test]
+    fn diff_treats_untouched_tags_as_remote_update() {
+        let (_db, module, data, _cfg) = setup();
+        let h = &module.handle;
+        local_two_clips(h);
+
+        let diff = h.build_diff(&remote_v2()).unwrap();
+        assert_eq!(diff["counts"]["tagConflict"], 0);
+        assert_eq!(diff["counts"]["remoteTagChanged"], 1, "keep 的标签是远端清空的");
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 合并：内容取远端，本地改过的标签保留，并继续标「未回写」
+    #[test]
+    fn merge_takes_remote_content_keeps_local_tags() {
+        let (_db, module, data, _cfg) = setup();
+        let h = &module.handle;
+        local_two_clips(h);
+        h.tag_set(&serde_json::json!({ "id": "keep", "tags": ["GIS", TAG_DONE] })).unwrap();
+
+        let out = h.merge_with(&remote_v2()).unwrap();
+        assert_eq!(out["removed"], 1, "gone 应被删掉（远端没有）");
+        assert_eq!(out["keptLocalTags"], 1, "keep 的标签来自本地");
+
+        let list = h.list(&serde_json::json!({})).unwrap();
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "keep + fresh");
+        let keep = items.iter().find(|i| i["id"] == "keep").unwrap();
+        assert_eq!(keep["title"], "新标题", "内容以远端为准");
+        assert_eq!(keep["readCount"], 9);
+        assert_eq!(keep["tags"][1], TAG_DONE, "本地标签保住了");
+        assert!(keep["editedAt"].as_i64().unwrap() > 0, "仍算未回写");
+
+        let fresh = items.iter().find(|i| i["id"] == "fresh").unwrap();
+        assert_eq!(fresh["title"], "远端新增");
+        assert_eq!(fresh["editedAt"], 0, "远端来的不算本地改动");
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     /// 改标签：去空/去重/截断/限量，并进标签字典，同时打上「本地已改」
     #[test]
     fn tag_set_normalizes_and_marks_edited() {
