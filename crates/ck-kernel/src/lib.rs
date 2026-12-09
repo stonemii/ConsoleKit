@@ -119,6 +119,15 @@ impl ModuleRegistry {
         self.modules.push(module);
     }
 
+    /// 某个域注册了哪些命令（诊断面板与测试用；`stats` 由 call 特判，不在此列）
+    pub fn commands_of(&self, domain: DomainId) -> Vec<CommandEntry> {
+        self.modules
+            .iter()
+            .find(|m| m.id() == domain)
+            .map(|m| m.commands())
+            .unwrap_or_default()
+    }
+
     pub fn ids(&self) -> Vec<DomainId> {
         self.modules.iter().map(|m| m.id()).collect()
     }
@@ -175,9 +184,12 @@ impl ModuleRegistry {
                 return (entry.handler)(args);
             }
         }
+        // 报错带上可用命令：命令名是字符串，拼错时这条提示能省掉一轮猜
+        let available: Vec<String> = module.commands().iter().map(|c| c.name.clone()).collect();
         Err(KernelError::Module(format!(
-            "unknown command \"{cmd}\" for domain \"{}\"",
-            domain.as_str()
+            "unknown command \"{cmd}\" for domain \"{}\"（可用命令：{}）",
+            domain.as_str(),
+            available.join(", ")
         )))
     }
 }

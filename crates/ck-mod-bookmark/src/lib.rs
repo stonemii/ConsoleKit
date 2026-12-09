@@ -1218,6 +1218,12 @@ impl DomainModule for BookmarkModule {
                 let h = self.handle.clone();
                 move |_| h.export_json()
             }),
+            wrap("backup_remote", {
+                let h = self.handle.clone();
+                move |_| h.backup_remote()
+            }),
+            // 旧名兼容：早期只支持 GitHub 时前端调的是 backup_github，
+            // 现在 Gitee/GitHub 共用一套云端仓库配置，保留别名免得外部调用方突然报 unknown command
             wrap("backup_github", {
                 let h = self.handle.clone();
                 move |_| h.backup_remote()
@@ -1626,5 +1632,47 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// 用户报过的错：点「云端备份」报 unknown command "backup_remote"。
+    /// 这里走真实调用路径，确认它不再是「命令不存在」，而是走到「还没配置」这类业务错误。
+    #[test]
+    fn backup_remote_reaches_handler_not_unknown_command() {
+        let (db, _bus, reg, dir, _cfg) = setup();
+        let err = reg
+            .call(&db, DomainId::Bookmark, "backup_remote", serde_json::json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("unknown command"), "命令必须能找到：{err}");
+        assert!(
+            err.contains("云端仓库") || err.contains("快照"),
+            "应停在业务前置检查上：{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 命令名回归：前端调的是 backup_remote，别再退化成只有 backup_github
+    #[test]
+    fn command_names_match_frontend_calls() {
+        let (_db, _bus, reg, dir, _cfg) = setup();
+        let names: Vec<String> = reg
+            .commands_of(DomainId::Bookmark)
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "backup_remote"),
+            "前端调用 backup_remote，必须在注册表里：{names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "backup_github"),
+            "旧名也保留，避免老调用方 unknown command：{names:?}"
+        );
+        // 顺带守住几个前端高频命令
+        for cmd in ["status", "snapshot", "remote_info", "export_json", "export_html"] {
+            assert!(names.iter().any(|n| n == cmd), "缺命令 {cmd}：{names:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
 }

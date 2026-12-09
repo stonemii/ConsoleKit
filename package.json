@@ -8,7 +8,8 @@
     "build": "pnpm --filter @ck/desktop build",
     "typecheck": "pnpm -r --if-present typecheck",
     "lint": "eslint packages apps --ext .ts,.vue",
-    "test": "pnpm --filter @ck/kernel test && node extensions/bookmark-bridge/test.mjs && node extensions/bookmark-bridge/test-firefox.mjs && cargo test --workspace"
+    "test": "pnpm --filter @ck/kernel test && node extensions/bookmark-bridge/test.mjs && node extensions/bookmark-bridge/test-firefox.mjs && cargo test --workspace",
+    "check:commands": "node scripts/check-commands.mjs"
   },
   "devDependencies": {
     "eslint": "^9.18.0",

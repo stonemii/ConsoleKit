@@ -38,6 +38,10 @@ jobs:
       - name: Frontend unit tests (escStack)
         run: pnpm --filter @ck/kernel test
 
+      # 命令名是字符串，写错只能运行时才暴露（曾出现 backup_github / backup_remote 不一致）
+      - name: Frontend/backend command name contract
+        run: node scripts/check-commands.mjs
+
       - name: Extension logic tests (bookmark bridge)
         run: |
           node extensions/bookmark-bridge/test.mjs
