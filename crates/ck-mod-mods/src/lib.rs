@@ -10,6 +10,7 @@
 
 pub mod archive;
 pub mod engine;
+pub mod game;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -111,6 +112,16 @@ const MIGRATIONS: &[(i64, &str)] = &[(
             PRIMARY KEY (profile_id, mod_id)
         );",
     ),
+    (
+        5,
+        // 一套库管多款游戏：MOD 归属到游戏，列表/部署都按当前游戏过滤
+        "ALTER TABLE mods_item ADD COLUMN game_id TEXT NOT NULL DEFAULT 'cyberpunk2077';
+         CREATE INDEX IF NOT EXISTS idx_mods_item_game ON mods_item(game_id);",
+    ),
+    (
+        6,
+        "ALTER TABLE mods_deployed ADD COLUMN game_id TEXT NOT NULL DEFAULT 'cyberpunk2077';",
+    ),
 ];
 
 fn now_millis() -> i64 {
@@ -177,15 +188,39 @@ impl ModsHandle {
 
     // ---------------- 设置 ----------------
 
+    /// 当前游戏（默认赛博朋克 2077）
+    fn active_game(&self) -> &'static game::GameProfile {
+        let id = self
+            .setting("gameId")
+            .unwrap_or_else(|| game::default_id().to_string());
+        game::get(&id).unwrap_or_else(|| game::get(game::default_id()).expect("默认游戏必须存在"))
+    }
+
+    /// 按游戏分键读设置：新键 `gameDir:<id>`，读不到回落旧键（升级兼容）
+    fn game_setting(&self, key: &str) -> Option<String> {
+        let id = self.active_game().id;
+        self.setting(&format!("{key}:{id}"))
+            .or_else(|| self.setting(key))
+    }
+
     fn settings_get(&self) -> Value {
-        let game_dir = self.setting("gameDir").unwrap_or_default();
-        let mods_dir = self.setting("modsDir").unwrap_or_else(|| {
-            self.data_dir.join("modstore").to_string_lossy().to_string()
+        let profile = self.active_game();
+        let game_dir = self.game_setting("gameDir").unwrap_or_default();
+        let mods_dir = self.game_setting("modsDir").unwrap_or_else(|| {
+            // 多游戏时库目录按游戏分开放，staging 不互相打架
+            self.data_dir
+                .join("modstore")
+                .join(profile.id)
+                .to_string_lossy()
+                .to_string()
         });
         json!({
+            "gameId": profile.id,
+            "gameName": profile.name,
+            "loadOrderKind": if profile.load_order == game::LoadOrder::ModlistTxt { "modlist" } else { "none" },
             "gameDir": game_dir,
             "modsDir": mods_dir,
-            "installKind": self.setting("installKind").unwrap_or_else(|| DEPLOY_HARDLINK.into()),
+            "installKind": self.game_setting("installKind").unwrap_or_else(|| DEPLOY_HARDLINK.into()),
             "gameDirExists": !game_dir.is_empty() && Path::new(&game_dir).exists(),
             // 备选区/清单目录由模块自建，不写进用户设置
             "manifestDir": self.data_dir.join("manifest").to_string_lossy(),
@@ -194,6 +229,14 @@ impl ModsHandle {
     }
 
     fn settings_set(&self, args: &Value) -> Result<Value, KernelError> {
+        // 切游戏：只改 gameId；其余设置按游戏分键，切回去还是原来的
+        if let Some(id) = opt_str(args, "gameId").filter(|s| !s.is_empty()) {
+            if game::get(&id).is_none() {
+                return Err(KernelError::Module(format!("没有这款游戏的描述：{id}")));
+            }
+            self.set_setting("gameId", &id)?;
+        }
+        let gid = self.active_game().id;
         for key in ["gameDir", "modsDir", "installKind"] {
             if let Some(v) = opt_str(args, key) {
                 let v = v.trim().to_string();
@@ -202,28 +245,47 @@ impl ModsHandle {
                         "installKind 只能是 {DEPLOY_HARDLINK} 或 {DEPLOY_COPY}"
                     )));
                 }
-                self.set_setting(key, &v)?;
+                self.set_setting(&format!("{key}:{gid}"), &v)?;
             }
         }
         self.changed("settings");
         Ok(self.settings_get())
     }
 
+    /// 游戏列表（设置页的下拉）
+    fn game_list(&self) -> Value {
+        let active = self.active_game().id;
+        json!({
+            "items": game::all().iter().map(|p| json!({
+                "id": p.id,
+                "name": p.name,
+                "active": p.id == active,
+                "loadOrderKind": if p.load_order == game::LoadOrder::ModlistTxt { "modlist" } else { "none" },
+                "notes": p.notes,
+                "frameworkCount": p.frameworks.len(),
+                "roots": p.roots,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
     /// 状态：设置 + 计数 + 跨盘提示（M2 起再加部署统计）
     fn status(&self) -> Result<Value, KernelError> {
         let s = self.settings_get();
+        let gid = self.active_game().id;
         let (mods, enabled, categories, empty) = self.db.with_conn(|conn| {
             let mods: i64 = conn
-                .query_row("SELECT COUNT(*) FROM mods_item", [], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM mods_item WHERE game_id=?1", [gid], |r| r.get(0))
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let enabled: i64 = conn
-                .query_row("SELECT COUNT(*) FROM mods_item WHERE enabled=1", [], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM mods_item WHERE enabled=1 AND game_id=?1", [gid], |r| {
+                    r.get(0)
+                })
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let categories: i64 = conn
                 .query_row("SELECT COUNT(*) FROM mods_category", [], |r| r.get(0))
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let empty: i64 = conn
-                .query_row("SELECT COUNT(*) FROM mods_item WHERE empty=1", [], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM mods_item WHERE empty=1 AND game_id=?1", [gid], |r| r.get(0))
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok((mods, enabled, categories, empty))
         })?;
@@ -238,16 +300,18 @@ impl ModsHandle {
     // ---------------- 分类 ----------------
 
     fn category_list(&self) -> Result<Value, KernelError> {
+        let gid = self.active_game().id;
         let rows = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT c.id, c.name, c.sort, c.color,
-                            (SELECT COUNT(*) FROM mods_item m WHERE m.category_id = c.id) AS n
+                            (SELECT COUNT(*) FROM mods_item m
+                              WHERE m.category_id = c.id AND m.game_id = ?1) AS n
                      FROM mods_category c ORDER BY c.sort, c.name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
-                .query_map([], |r| {
+                .query_map([gid], |r| {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "name": r.get::<_, String>(1)?,
@@ -328,16 +392,17 @@ impl ModsHandle {
     fn mod_list(&self) -> Result<Value, KernelError> {
         // 覆盖计数来自部署计划；游戏目录没设时不算（返回全 0，不报错）
         let counts = self.plan().map(|p| p.mod_counts()).unwrap_or_default();
+        let gid = self.active_game().id;
         let rows = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, name, version, author, source_url, notes, enabled, priority,
                             category_id, empty, install_kind, file_count, bytes
-                     FROM mods_item ORDER BY priority, name",
+                     FROM mods_item WHERE game_id=?1 ORDER BY priority, name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
-                .query_map([], |r| {
+                .query_map([gid], |r| {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "name": r.get::<_, String>(1)?,
@@ -387,15 +452,20 @@ impl ModsHandle {
         let category = opt_str(args, "categoryId").filter(|s| !s.is_empty());
         let id = new_id("mod");
         let now = now_millis();
+        let gid = self.active_game().id;
         self.db.with_conn(|conn| {
             let priority: i64 = conn
-                .query_row("SELECT COALESCE(MAX(priority), 0) + 1 FROM mods_item", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COALESCE(MAX(priority), 0) + 1 FROM mods_item WHERE game_id=?1",
+                    [gid],
+                    |r| r.get(0),
+                )
                 .unwrap_or(1);
             conn.execute(
                 "INSERT INTO mods_item
-                   (id, name, category_id, empty, priority, install_kind, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?6)",
-                params![id, name, category, priority, DEPLOY_HARDLINK, now],
+                   (id, name, category_id, empty, priority, install_kind, created_at, updated_at, game_id)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?6, ?7)",
+                params![id, name, category, priority, DEPLOY_HARDLINK, now, gid],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(())
@@ -513,9 +583,13 @@ impl ModsHandle {
 
     // ---------------- 加载顺序（M4） ----------------
 
-    /// `archive/pc/mod/modlist.txt` 的路径
-    fn modlist_path(game: &Path) -> PathBuf {
-        game.join("archive").join("pc").join("mod").join("modlist.txt")
+    /// `<archiveDir>/modlist.txt` 的路径；没有 archive 概念的游戏返回 None
+    fn modlist_path(profile: &game::GameProfile, game: &Path) -> Option<PathBuf> {
+        let dir = profile.archive_dir?;
+        if profile.load_order != game::LoadOrder::ModlistTxt {
+            return None;
+        }
+        Some(game.join(dir).join("modlist.txt"))
     }
 
     /// 写加载顺序：靠前的先加载（CP2077 里先加载者胜）。
@@ -523,10 +597,19 @@ impl ModsHandle {
     /// 只列**当前真正部署了**的 archive；没有 archive 时删掉 modlist.txt（回到 ASCII 排序）。
     /// 用户若本来就有一份（比如从 MO2 带过来的），先备份，清部署时原样还原。
     fn write_load_order(&self, game: &Path, plan: &engine::Plan) -> Result<Value, KernelError> {
+        let profile = self.active_game();
+        let Some(_) = Self::modlist_path(profile, game) else {
+            // 这款游戏没有可干预的加载顺序（纯文件覆盖型），不做事
+            return Ok(json!({ "written": false, "count": 0, "unsupported": true }));
+        };
+        let archive_prefix = profile
+            .archive_dir
+            .map(|d| format!("{}/", d.to_lowercase()))
+            .unwrap_or_default();
         let mut archives: Vec<(String, i64)> = Vec::new();
         for (rel, w) in plan.winners() {
             let lower = rel.to_lowercase();
-            if lower.starts_with("archive/pc/mod/") && lower.ends_with(".archive") {
+            if lower.starts_with(&archive_prefix) && lower.ends_with(".archive") {
                 let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
                 archives.push((name, w.priority));
             }
@@ -534,7 +617,7 @@ impl ModsHandle {
         // 优先级升序；同优先级按文件名，保证结果稳定可复现
         archives.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
 
-        let target = Self::modlist_path(game);
+        let target = Self::modlist_path(profile, game).expect("上面已确认存在");
         if archives.is_empty() {
             // 我们没部署 archive：如果这份文件是我们写的，删掉；否则不动
             if self.setting("modlistOwned").as_deref() == Some("1") {
@@ -577,7 +660,10 @@ impl ModsHandle {
 
     /// 清部署时还原 modlist.txt（用户原有的那份）
     fn restore_load_order(&self, game: &Path) -> u32 {
-        let target = Self::modlist_path(game);
+        let profile = self.active_game();
+        let Some(target) = Self::modlist_path(profile, game) else {
+            return 0;
+        };
         let bak = self.backup_root().join("_meta").join("modlist.txt");
         if bak.exists() {
             if let Some(parent) = target.parent() {
@@ -599,11 +685,19 @@ impl ModsHandle {
 
     /// 当前加载顺序（给 UI 展示）：archive 段 + REDmod 段
     fn load_order(&self) -> Result<Value, KernelError> {
-        let plan = self.plan()?;
+        // 没设游戏目录时也要能打开部署中心看「前置体检/Profile」，所以这里宽容
+        let plan = self.plan().unwrap_or_else(|_| engine::Plan {
+            targets: BTreeMap::new(),
+        });
+        let profile = self.active_game();
+        let archive_prefix = profile
+            .archive_dir
+            .map(|d| format!("{}/", d.to_lowercase()))
+            .unwrap_or_default();
         let mut archives: Vec<(String, i64, String)> = Vec::new();
         for (rel, w) in plan.winners() {
             let lower = rel.to_lowercase();
-            if lower.starts_with("archive/pc/mod/") && lower.ends_with(".archive") {
+            if lower.starts_with(&archive_prefix) && lower.ends_with(".archive") {
                 archives.push((
                     rel.rsplit('/').next().unwrap_or(rel).to_string(),
                     w.priority,
@@ -641,33 +735,40 @@ impl ModsHandle {
     // ---------------- 前置框架体检（M5） ----------------
 
     fn frameworks(&self) -> Result<Value, KernelError> {
-        let s = self.settings_get();
-        let game = PathBuf::from(s["gameDir"].as_str().unwrap_or(""));
-        let probes: &[(&str, &str, bool)] = &[
-            ("RED4ext", "red4ext/RED4ext.dll", true),
-            ("redscript", "engine/tools/scc.exe", true),
-            ("ArchiveXL", "red4ext/plugins/ArchiveXL/ArchiveXL.dll", false),
-            ("TweakXL", "red4ext/plugins/TweakXL/TweakXL.dll", false),
-            ("Codeware", "red4ext/plugins/Codeware/Codeware.dll", false),
-            ("CET", "bin/x64/plugins/cyber_engine_tweaks.asi", false),
-            ("Input Loader", "r6/input", false),
-            ("REDmod", "tools/redmod/bin/redMod.exe", false),
-        ];
+        let profile = self.active_game();
+        let game = PathBuf::from(self.settings_get()["gameDir"].as_str().unwrap_or(""));
         let mut items = Vec::new();
-        for (name, rel, required) in probes {
-            let present = !game.as_os_str().is_empty() && game.join(rel).exists();
-            items.push(json!({ "name": name, "path": rel, "present": present, "required": required }));
+        for f in profile.frameworks {
+            let present = !game.as_os_str().is_empty() && game.join(f.path).exists();
+            items.push(json!({
+                "name": f.name, "path": f.path, "present": present, "required": f.required
+            }));
         }
-        // 依赖链：缺 RED4ext 时，这三个原生插件全都不会加载
-        let red4ext = items[0]["present"].as_bool().unwrap_or(false);
-        let mut warnings = Vec::new();
-        if !red4ext {
-            warnings.push("缺 RED4ext：ArchiveXL / TweakXL / Codeware 都不会加载（它们依赖它）");
+        // 依赖链：某个框架缺失时，依赖它的那些会静默失效
+        let mut warnings: Vec<String> = Vec::new();
+        for f in profile.frameworks {
+            let present = items
+                .iter()
+                .find(|i| i["name"] == f.name)
+                .and_then(|i| i["present"].as_bool())
+                .unwrap_or(false);
+            if !present && !f.feeds.is_empty() {
+                warnings.push(format!(
+                    "缺 {}：{} 都不会加载（它们依赖它）",
+                    f.name,
+                    f.feeds.join(" / ")
+                ));
+            }
         }
         if items.iter().any(|i| i["present"] == false && i["required"] == true) {
-            warnings.push("还有必需前置没装，装了依赖它的 MOD 会静默失效");
+            warnings.push("还有必需前置没装，依赖它的 MOD 会静默失效".into());
         }
-        Ok(json!({ "items": items, "warnings": warnings }))
+        Ok(json!({
+            "game": profile.name,
+            "items": items,
+            "warnings": warnings,
+            "notes": profile.notes,
+        }))
     }
 
     // ---------------- Profile（M5） ----------------
@@ -765,9 +866,10 @@ impl ModsHandle {
         let s = self.settings_get();
         let game = s["gameDir"].as_str().unwrap_or("").to_string();
         if game.is_empty() {
-            return Err(KernelError::Module(
-                "还没设置游戏目录：MOD 设置里选 Cyberpunk 2077 的根目录".into(),
-            ));
+            return Err(KernelError::Module(format!(
+                "还没设置「{}」的游戏目录：到 MOD 设置里选一下",
+                self.active_game().name
+            )));
         }
         let game = PathBuf::from(game);
         if !game.exists() {
@@ -786,7 +888,8 @@ impl ModsHandle {
     /// 安装预览：只读压缩包，不落盘
     fn install_inspect(&self, args: &Value) -> Result<Value, KernelError> {
         let path = str_arg(args, "path")?;
-        let (files, wrapper) = engine::inspect_zip(Path::new(&path))?;
+        let profile = self.active_game();
+        let (files, wrapper) = engine::inspect_zip(Path::new(&path), profile.roots)?;
         let mut roots: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         for f in &files {
             let root = f.rel.split('/').next().unwrap_or("").to_lowercase();
@@ -800,10 +903,12 @@ impl ModsHandle {
             "wrapper": wrapper,
             "roots": roots.into_iter().map(|(k, (n, b))| json!({ "root": k, "files": n, "bytes": b })).collect::<Vec<_>>(),
             "sample": files.iter().take(12).map(|f| f.rel.clone()).collect::<Vec<_>>(),
+            // 落点不在「这款游戏认得的目录」里 → 装完可能不生效，提前提示
             "unknownRoot": files.iter().any(|f| {
                 let r = f.rel.split('/').next().unwrap_or("").to_lowercase();
-                !engine::KNOWN_ROOTS.contains(&r.as_str())
+                !game::known_roots(profile).contains(&r.as_str())
             }),
+            "knownRoots": game::known_roots(profile),
         }))
     }
 
@@ -811,7 +916,8 @@ impl ModsHandle {
         let path = str_arg(args, "path")?;
         let (game, mods_dir) = self.dirs()?;
         let _ = game;
-        let (files, wrapper) = engine::inspect_zip(Path::new(&path))?;
+        let profile = self.active_game();
+        let (files, wrapper) = engine::inspect_zip(Path::new(&path), profile.roots)?;
         if files.is_empty() {
             return Err(KernelError::Module("压缩包里没有文件".into()));
         }
@@ -867,14 +973,15 @@ impl ModsHandle {
             .unwrap_or(DEPLOY_HARDLINK)
             .to_string();
         let staging_str = staging.to_string_lossy().to_string();
+        let gid_install = self.active_game().id;
         self.db.with_conn(|conn| {
             let priority: i64 = conn
                 .query_row("SELECT COALESCE(MAX(priority), 0) + 1 FROM mods_item", [], |r| r.get(0))
                 .unwrap_or(1);
             conn.execute(
                 "INSERT INTO mods_item (id, name, category_id, empty, priority, install_kind,
-                    staging_dir, file_count, bytes, created_at, updated_at)
-                 VALUES (?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?9)",
+                    staging_dir, file_count, bytes, created_at, updated_at, game_id)
+                 VALUES (?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?9,?10)",
                 params![
                     id,
                     name,
@@ -884,7 +991,8 @@ impl ModsHandle {
                     staging_str,
                     extracted.len() as i64,
                     bytes as i64,
-                    now
+                    now,
+                    gid_install
                 ],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -907,17 +1015,19 @@ impl ModsHandle {
     /// 部署计划（不落盘）：UI 的「覆盖 / 被覆盖」与冲突中心都基于它
     fn plan(&self) -> Result<engine::Plan, KernelError> {
         let (_game, mods_dir) = self.dirs()?;
+        // ⚠ 先在锁外取好游戏 id：active_game() 会读设置（同一把锁），放进 with_conn 里必死锁
+        let gid = self.active_game().id;
         let rows = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT f.rel_path, f.content_hash, f.size, m.id, m.name, m.priority, m.staging_dir
                      FROM mods_file f JOIN mods_item m ON m.id = f.mod_id
-                     WHERE m.enabled = 1
+                     WHERE m.enabled = 1 AND m.game_id = ?1
                      ORDER BY m.priority, f.rel_path",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
-                .query_map([], |r| {
+                .query_map([gid], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -961,12 +1071,13 @@ impl ModsHandle {
     /// 清除部署：删掉清单里所有文件 + 还原被覆盖的原文件
     fn purge(&self) -> Result<Value, KernelError> {
         let (game, _mods) = self.dirs()?;
+        let gid = self.active_game().id;
         let paths = self.db.with_conn(|conn| {
             let mut stmt = conn
-                .prepare("SELECT rel_path FROM mods_deployed")
+                .prepare("SELECT rel_path FROM mods_deployed WHERE game_id=?1")
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map([gid], |r| r.get::<_, String>(0))
                 .map_err(|e| KernelError::Db(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -994,7 +1105,7 @@ impl ModsHandle {
         let restored = self.restore_backups(&game)?;
         let modlist_restored = self.restore_load_order(&game);
         let _ = self.db.with_conn(|conn| {
-            conn.execute("DELETE FROM mods_deployed", [])
+            conn.execute("DELETE FROM mods_deployed WHERE game_id=?1", [gid])
                 .map_err(|e| KernelError::Db(e.to_string()))
         });
         Ok(json!({ "removed": removed, "restored": restored, "modlistRestored": modlist_restored }))
@@ -1100,10 +1211,12 @@ impl ModsHandle {
                     }
                 }
             };
+            let gid = self.active_game().id;
             let _ = self.db.with_conn(|conn| {
                 conn.execute(
-                    "INSERT OR REPLACE INTO mods_deployed (rel_path, mod_id, kind, at) VALUES (?1,?2,?3,?4)",
-                    params![rel, winner.mod_id, kind, now_millis()],
+                    "INSERT OR REPLACE INTO mods_deployed (rel_path, mod_id, kind, at, game_id)
+                     VALUES (?1,?2,?3,?4,?5)",
+                    params![rel, winner.mod_id, kind, now_millis(), gid],
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))
             });
@@ -1415,6 +1528,10 @@ impl DomainModule for ModsModule {
             wrap("settings_set", {
                 let h = self.handle.clone();
                 move |args| h.settings_set(&args)
+            }),
+            wrap("game_list", {
+                let h = self.handle.clone();
+                move |_| Ok(h.game_list())
             }),
             wrap("category_list", {
                 let h = self.handle.clone();
@@ -1974,6 +2091,66 @@ mod tests {
 
         let pl = call(&db, &reg, "profile_list", json!({})).unwrap();
         assert_eq!(pl["items"][0]["enabledCount"], 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 多游戏：切到「通用」后，赛博朋克的 MOD 不该出现在列表里，也不该被部署
+    #[test]
+    fn switching_game_isolates_mods() {
+        let (db, reg, game, base) = setup_with_game("multi");
+
+        // 赛博朋克档：装一个 archive
+        let a = base.join("a.zip");
+        make_zip(&a, &[("archive/pc/mod/aaa.archive", b"AAA")]);
+        call(&db, &reg, "install_zip", json!({ "path": a.to_string_lossy(), "name": "CP 用" })).unwrap();
+        assert_eq!(call(&db, &reg, "mod_list", json!({})).unwrap()["items"].as_array().unwrap().len(), 1);
+
+        // 切到通用游戏
+        let games = call(&db, &reg, "game_list", json!({})).unwrap();
+        assert_eq!(games["items"].as_array().unwrap().len(), 2, "至少赛博朋克 + 通用");
+        let set = call(&db, &reg, "settings_set", json!({ "gameId": "generic" })).unwrap();
+        assert_eq!(set["gameName"], "通用（其他游戏 / 纯文件覆盖）");
+
+        // 列表空、状态计数归零
+        assert_eq!(call(&db, &reg, "mod_list", json!({})).unwrap()["items"].as_array().unwrap().len(), 0);
+        let st = call(&db, &reg, "status", json!({})).unwrap();
+        assert_eq!(st["counts"]["mods"], 0);
+
+        // 通用档没有加载顺序概念（先给它自己的目录，各游戏目录互不共用）
+        call(&db, &reg, "settings_set", json!({ "gameDir": base.join("generic-game").to_string_lossy() }))
+            .unwrap();
+        let lo = call(&db, &reg, "load_order", json!({})).unwrap();
+        assert_eq!(lo["archives"].as_array().unwrap().len(), 0);
+
+        // 切回去：MOD 还在，且赛博朋克的加载顺序仍然能算
+        call(&db, &reg, "settings_set", json!({ "gameId": "cyberpunk2077" })).unwrap();
+        assert_eq!(call(&db, &reg, "mod_list", json!({})).unwrap()["items"].as_array().unwrap().len(), 1);
+        let lo = call(&db, &reg, "load_order", json!({})).unwrap();
+        assert_eq!(lo["archives"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = game;
+    }
+
+    /// 通用游戏：写加载顺序要明确返回「不支持」，而不是默默写个文件
+    #[test]
+    fn generic_game_has_no_load_order() {
+        let (db, reg, game, base) = setup_with_game("generic");
+        call(&db, &reg, "settings_set", json!({ "gameId": "generic" })).unwrap();
+        call(&db, &reg, "settings_set", json!({ "gameDir": game.to_string_lossy() })).unwrap();
+
+        let a = base.join("g.zip");
+        make_zip(&a, &[("data/thing.pak", b"PAK")]);
+        call(&db, &reg, "install_zip", json!({ "path": a.to_string_lossy() })).unwrap();
+        let dep = call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(dep["loadOrder"]["unsupported"], true);
+        assert!(game.join("data/thing.pak").exists(), "文件还是要部署的");
+        assert!(!game.join("archive/pc/mod/modlist.txt").exists());
+
+        // 前置体检对通用档为空
+        let fw = call(&db, &reg, "frameworks", json!({})).unwrap();
+        assert_eq!(fw["items"].as_array().unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 
 use ck_kernel::KernelError;
 
-/// 认得的目标根目录：压缩包内出现的这些顶层目录直接映射到游戏根
+/// 兜底的目标根目录（各游戏的权威列表在 `game.rs` 里，这里只在没传时用）
 pub const KNOWN_ROOTS: &[&str] = &[
-    "archive", "r6", "bin", "red4ext", "mods", "engine", "tools", "user", "red4ext", "mod",
+    "archive", "r6", "bin", "red4ext", "mods", "engine", "tools", "user",
 ];
 
 /// 路径规范化：反斜杠转正斜杠、去掉开头的 `/` 与 `./`、拒绝 `..`
@@ -32,7 +32,7 @@ pub fn sanitize_rel(raw: &str) -> Option<String> {
 
 /// 压缩包里常见「外面套一层 <MOD 名>/」：若所有条目共享同一个顶层目录，
 /// 且这个目录不是已知游戏根，就把这层剥掉。
-pub fn strip_wrapper(paths: &[String]) -> (Vec<String>, Option<String>) {
+pub fn strip_wrapper(paths: &[String], roots: &[&str]) -> (Vec<String>, Option<String>) {
     let Some(first) = paths.first() else {
         return (Vec::new(), None);
     };
@@ -44,7 +44,8 @@ pub fn strip_wrapper(paths: &[String]) -> (Vec<String>, Option<String>) {
         .all(|p| p.split('/').next().map(|t| t == top).unwrap_or(false));
     // 顶层本身就是文件（没有目录层）时不算 wrapper
     let has_dir = paths.iter().any(|p| p.starts_with(&format!("{top}/")));
-    if !all_share || !has_dir || KNOWN_ROOTS.contains(&top.to_lowercase().as_str()) {
+    let known = if roots.is_empty() { KNOWN_ROOTS } else { roots };
+    if !all_share || !has_dir || known.contains(&top.to_lowercase().as_str()) {
         return (paths.to_vec(), None);
     }
     let stripped = paths
@@ -89,7 +90,10 @@ pub struct PlannedFile {
 }
 
 /// 读 zip 目录：返回（规范化后的相对路径, 解压后大小, 被剥掉的 wrapper 目录）
-pub fn inspect_zip(zip_path: &Path) -> Result<(Vec<PlannedFile>, Option<String>), KernelError> {
+pub fn inspect_zip(
+    zip_path: &Path,
+    roots: &[&str],
+) -> Result<(Vec<PlannedFile>, Option<String>), KernelError> {
     let f = std::fs::File::open(zip_path)
         .map_err(|e| KernelError::Module(format!("打开压缩包失败：{e}")))?;
     let mut zip = zip::ZipArchive::new(f)
@@ -110,7 +114,7 @@ pub fn inspect_zip(zip_path: &Path) -> Result<(Vec<PlannedFile>, Option<String>)
             sizes.push(entry.size());
         }
     }
-    let (stripped, wrapper) = strip_wrapper(&names);
+    let (stripped, wrapper) = strip_wrapper(&names, roots);
     let size_map: HashMap<&str, u64> = names
         .iter()
         .zip(sizes.iter())

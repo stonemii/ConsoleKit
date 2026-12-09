@@ -36,7 +36,22 @@ export interface CategoryRow {
   count: number
 }
 
+export interface GameRow {
+  id: string
+  name: string
+  active: boolean
+  loadOrderKind: 'modlist' | 'none'
+  notes: string
+  frameworkCount: number
+  roots: string[]
+}
+
 export interface ModsSettings {
+  /** 当前游戏（描述表里的 id） */
+  gameId: string
+  gameName: string
+  /** 加载顺序是否能被干预 */
+  loadOrderKind: 'modlist' | 'none'
   gameDir: string
   modsDir: string
   installKind: InstallKind
@@ -130,6 +145,7 @@ export const useModsStore = defineStore('mods', {
     settings: null as ModsSettings | null,
     counts: { mods: 0, enabled: 0, categories: 0, empty: 0 },
     sameVolume: true,
+    games: [] as GameRow[],
     loading: false,
     error: '',
     notice: '',
@@ -172,6 +188,10 @@ export const useModsStore = defineStore('mods', {
           ipc<{ items: CategoryRow[] }>('mods', 'category_list'),
         ])
         this.settings = status.settings
+        if (!this.games.length) {
+          const g = await ipc<{ items: GameRow[] }>('mods', 'game_list')
+          this.games = g.items ?? []
+        }
         this.counts = status.counts
         this.sameVolume = status.sameVolume
         this.items = mods.items ?? []
@@ -183,9 +203,16 @@ export const useModsStore = defineStore('mods', {
       }
     },
 
-    async saveSettings(patch: Partial<Pick<ModsSettings, 'gameDir' | 'modsDir' | 'installKind'>>) {
+    async saveSettings(
+      patch: Partial<Pick<ModsSettings, 'gameId' | 'gameDir' | 'modsDir' | 'installKind'>>
+    ) {
       this.settings = await ipc<ModsSettings>('mods', 'settings_set', patch as Record<string, unknown>)
       await this.load()
+    },
+
+    /** 切游戏：各游戏的目录/库/安装方式互不共用 */
+    async setGame(gameId: string) {
+      await this.saveSettings({ gameId })
     },
 
     async saveCategory(payload: { id?: string; name: string; color?: number }) {
@@ -280,8 +307,16 @@ export const useModsStore = defineStore('mods', {
       return await ipc<LoadOrder>('mods', 'load_order')
     },
 
-    async frameworks(): Promise<{ items: FrameworkItem[]; warnings: string[] }> {
-      return await ipc<{ items: FrameworkItem[]; warnings: string[] }>('mods', 'frameworks')
+    async frameworks(): Promise<{
+      game: string
+      items: FrameworkItem[]
+      warnings: string[]
+      notes: string
+    }> {
+      return await ipc<{ game: string; items: FrameworkItem[]; warnings: string[]; notes: string }>(
+        'mods',
+        'frameworks'
+      )
     },
 
     /** 存当前「启用集合 + 优先级」为 Profile */

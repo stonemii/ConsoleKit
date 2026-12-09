@@ -39,7 +39,9 @@ const conflicts = ref<Conflicts | null>(null)
 const conflictsOpen = ref(false)
 const centerOpen = ref(false)
 const loadOrder = ref<LoadOrder | null>(null)
-const frameworks = ref<{ items: FrameworkItem[]; warnings: string[] } | null>(null)
+const frameworks = ref<{ game: string; items: FrameworkItem[]; warnings: string[]; notes: string } | null>(
+  null
+)
 const profiles = ref<ProfileRow[]>([])
 const profDraft = ref('')
 const tree = ref<Array<{ rel: string; size: number }>>([])
@@ -80,6 +82,28 @@ onMounted(async () => {
 watch(selectedId, (id) => {
   if (id) void loadTree(id)
 })
+
+const currentGameNotes = computed(() => {
+  const g = store.games.find((x) => x.id === store.settings?.gameId)
+  return g?.notes ?? ''
+})
+
+/** 切游戏：立刻保存并重新拉这一款的数据，再把表单同步成它的目录 */
+async function switchGame(e: Event) {
+  const id = (e.target as HTMLSelectElement).value
+  try {
+    await store.setGame(id)
+    syncForm()
+    selectedId.value = store.items[0]?.id ?? ''
+    tree.value = []
+    loadOrder.value = null
+    frameworks.value = null
+    drift.value = null
+    store.flash('info', `已切换到 ${store.settings?.gameName}`)
+  } catch (err) {
+    store.flash('error', String(err))
+  }
+}
 
 function syncForm() {
   const s = store.settings
@@ -400,7 +424,7 @@ function kb(n: number): string {
   <div class="mods-page">
     <PageHeader
       title="MOD 管理"
-      :count="`${store.counts.mods} 个 · 启用 ${store.counts.enabled} · 赛博朋克 2077`"
+      :count="`${store.counts.mods} 个 · 启用 ${store.counts.enabled} · ${store.settings?.gameName ?? ''}`"
       back-label="工作台"
       @back="router.push('/')"
     >
@@ -635,12 +659,17 @@ function kb(n: number): string {
             <p v-for="w in frameworks?.warnings ?? []" :key="w" class="warn-line">{{ w }}</p>
           </div>
 
+          <div v-if="frameworks?.notes" class="game-note">{{ frameworks.notes }}</div>
+
           <div class="center-block">
             <div class="block-title">
               archive 加载顺序
               <span class="muted">（靠前 = 先加载 = 胜；写入 archive/pc/mod/modlist.txt）</span>
             </div>
-            <div v-if="!loadOrder?.archives.length" class="tree-more">当前没有部署 archive</div>
+            <div v-if="store.settings?.loadOrderKind === 'none'" class="tree-more">
+              这款游戏没有可干预的加载顺序（纯文件覆盖型），此处不适用。
+            </div>
+            <div v-else-if="!loadOrder?.archives.length" class="tree-more">当前没有部署 archive</div>
             <div class="order-list">
               <div v-for="(a, i) in loadOrder?.archives ?? []" :key="a.file" class="order-row">
                 <span class="order-idx">{{ i + 1 }}</span>
@@ -777,7 +806,14 @@ function kb(n: number): string {
             <button class="x" type="button" @click="settingsOpen = false">✕</button>
           </div>
           <label class="field">
-            <span>游戏目录（Cyberpunk 2077 根目录）</span>
+            <span>游戏（各游戏的目录与 MOD 库分开存）</span>
+            <select :value="store.settings?.gameId ?? 'cyberpunk2077'" @change="switchGame">
+              <option v-for="g in store.games" :key="g.id" :value="g.id">{{ g.name }}</option>
+            </select>
+          </label>
+          <p v-if="currentGameNotes" class="dlg-hint">{{ currentGameNotes }}</p>
+          <label class="field">
+            <span>游戏目录（{{ store.settings?.gameName }} 根目录）</span>
             <input v-model="form.gameDir" type="text" placeholder="D:\Steam\steamapps\common\Cyberpunk 2077" spellcheck="false" />
           </label>
           <label class="field">
@@ -805,6 +841,15 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.game-note {
+  font-size: 10px;
+  line-height: 1.7;
+  color: var(--ck-on-surface-3);
+  padding: 6px 8px;
+  border-radius: var(--ck-radius-m);
+  background: var(--ck-panel-sunken);
+}
+
 .list-search {
   padding: 7px 10px;
   border-bottom: 1px solid var(--ck-line);

@@ -193,5 +193,44 @@ MOD 可在元数据里声明所需前置（v1 手填，v2 从模组页自动识�
 | M4 | 加载顺序 + modlist.txt + REDmod 顺序 | ✅ v0.3.22（modlist 写入/还原；REDmod 只读展示） |
 | M5 | Profile + 前置体检 + 部署中心 UI | ✅ v0.3.22 |
 | M6 | 打磨（归类/拖拽/搜索/卸载确认/冲突可读性）、测试、发布 | ✅ v0.3.23 |
+| M7 | 多游戏抽象（game profile）+ 游戏切换 | ✅ v0.3.24 |
 
 M1/M2/M4 可在没有游戏文件的机器上开发与自测；M3 必须有样本，M6 需要 Windows 实机验证。
+
+## 11. 多游戏抽象（M7）
+
+引擎（安装 / 部署 / 卸载 / 冲突 / 漂移）与游戏无关；一款游戏的全部特殊性集中在
+`crates/ck-mod-mods/src/game.rs` 的一个 `GameProfile` 里：
+
+```rust
+pub struct GameProfile {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub detect: &'static [&'static str],     // 怎么认出这是这款游戏的根目录
+    pub roots: &'static [&'static str],      // 压缩包里这些顶层目录直映游戏根
+    pub archive_dir: Option<&'static str>,   // archive 放哪（加载顺序用）
+    pub load_order: LoadOrder,               // ModlistTxt | None
+    pub frameworks: &'static [Framework],    // 前置体检项 + 谁依赖谁
+    pub notes: &'static str,                 // 给用户看的说明
+}
+```
+
+**加一款新游戏 = 加一条，不动引擎。** 已有两条：`cyberpunk2077` 与 `generic`（纯文件覆盖型，
+用来覆盖「其它游戏只换文件」的场景，也是抽象是否真的解耦的试金石）。
+
+### 隔离规则
+
+| 维度 | 规则 |
+|---|---|
+| MOD 归属 | `mods_item.game_id`，列表 / 部署计划 / 清部署 / 冲突统计全按当前游戏过滤 |
+| 目录与库 | 设置按游戏分键：`gameDir:<id>` / `modsDir:<id>` / `installKind:<id>`；读不到时回落旧键（升级兼容） |
+| 部署记录 | `mods_deployed.game_id`——否则切游戏后清部署会去删另一款游戏的文件 |
+| 加载顺序 | 只对 `load_order = ModlistTxt` 的游戏生成；其它游戏明确返回「不支持」而不是静默写个文件 |
+| 前置体检 | 完全由 `frameworks` 描述驱动；通用档为空 |
+
+### 已知边界
+
+- Profile（启用集合快照）暂未按游戏分区：`mods_profile_item` 靠 mod id 唯一性隐式隔离，
+  切换游戏后同一 Profile 里另一款游戏的条目不会生效（因为 id 对不上），但列表里仍会显示
+  「启用 N」的合计。要彻底分区需要再给 profile 加 game_id（v2）。
+- `generic` 档不做 archive 解析（`.archive` 是 REDengine 的容器），它的资源级冲突恒为 0。
