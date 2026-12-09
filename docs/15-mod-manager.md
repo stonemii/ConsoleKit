@@ -1,0 +1,197 @@
+# MOD 管理域（v1：赛博朋克 2077）设计规格
+
+> 本文是实施前的定稿规格。结论来自对 Vortex / MO2 的调研与 CP2077 实际加载机制的核对，
+> 关键事实附来源。**任何与本文冲突的实现都算 bug。**
+
+## 0. 结论先行：三条与直觉相反的事实
+
+| # | 事实 | 影响 |
+|---|---|---|
+| 1 | CP2077 的 `.archive` 按文件名 ASCII 排序加载，**先加载者胜**（不是 Bethesda 的"后者覆盖"） | 需求②的表述要按引擎改：UI 必须"越靠前越优先" |
+| 2 | `.archive` 的索引里存的是 **FNV1A64 哈希**，不是文件路径 | 冲突能按哈希精确判出，但"显示成人话路径"需要额外数据源 |
+| 3 | REDmod（`mods/<文件夹>`）**严格在所有 archive 之后**加载 | REDmod 与 archive 不存在互相覆盖，只需各自排内部顺序 |
+
+来源：
+- [REDmodding Wiki · Archive files Load Order](https://wiki.redmodding.org/cyberpunk-2077-modding/~/revisions/i2tESnfvLSkCQYz2sa6F/for-mod-users/users-modding-cyberpunk-2077/load-order)（ASCII 排序、先加载者生效、`modlist.txt` 语义、REDmod 排在 archive 之后）
+- [Archive Conflict Checker 作者说明](https://www.nexusmods.com/cyberpunk2077/mods/11126?tab=posts)（"first overriding last"、`modlist.txt` 可不改名调序）
+- [MO2 的 CP2077 插件 PR #132](https://github.com/ModOrganizer2/modorganizer-basic_games/pull/132)（`enforce_archive_load_order` / `reverse_archive_load_order`，以及 `r6/cache/modded/MO_REDmod_load_order.txt`）
+- WolvenKit 解析器源码：`WolvenKit.RED4/Archive/Base/Header.cs`（magic `1380009042`、header 40 / extended `0xAC`）、`Base/Index.cs`（`FileEntries: Dictionary<ulong, FileEntry>`）、`Base/FileEntry.cs`（`NameHash64`）、`IO/ArchiveReader.cs`（header → customData（可含 lxrs footer）→ index）
+
+## 1. v1 范围（已确认）
+
+需求清单 7 条 + 确认追加 3 项：
+
+1. 分类管理（一个 MOD 可属多分类，拖拽归类）
+2. 加载顺序（**靠前优先**，写 `archive/pc/mod/modlist.txt`，不改文件名）
+3. 冲突显示（**两级**：同路径文件级 + archive 内资源级）
+4. 安装：硬链接优先，跨盘自动降级为复制替换；卸载必须无残留
+5. 预览：MOD 文件树 + 每个文件的目标落点
+6. 空 MOD 占位（0 文件，可占优先级挡位）
+7. 设置：游戏目录 / MOD 库目录 / 安装方式 / 跨盘警告 / 备份区
+8. **前置框架体检**（RED4ext / redscript / ArchiveXL / TweakXL / Codeware / CET / REDmod）
+9. **部署漂移检测 + 一键修复**
+10. **Profile 配置档案**（多套组合切换）
+
+明确不做（记入后续）：FOMOD 向导、Nexus 下载集成、tweak 冲突检测（社区无工具，静态数据库无法判）、
+多游戏抽象（v1 把 CP2077 的规则写在 `game` 描述里，为后续抽出来留位置）。
+
+## 2. 数据模型（SQLite，表前缀 `mm_`）
+
+```sql
+mm_mod(          -- 库里的每个 MOD
+  id TEXT PRIMARY KEY,          -- 稳定 id（安装时生成，不随改名变）
+  name TEXT NOT NULL,
+  version TEXT, author TEXT, source_url TEXT, notes TEXT,
+  enabled INTEGER DEFAULT 1,
+  priority INTEGER NOT NULL,    -- 越小越优先（1 = 最高）
+  category_id TEXT,             -- 主分类；多分类见 mm_mod_category
+  empty INTEGER DEFAULT 0,      -- 空占位 MOD
+  staging_dir TEXT NOT NULL,    -- 相对 MOD 库的路径
+  install_kind TEXT,            -- hardlink | copy
+  file_count INTEGER DEFAULT 0, bytes INTEGER DEFAULT 0,
+  created_at INTEGER, updated_at INTEGER
+);
+mm_mod_category(mod_id TEXT, category_id TEXT, PRIMARY KEY(mod_id, category_id));
+mm_category(id TEXT PRIMARY KEY, name TEXT, sort INTEGER, color INTEGER);
+mm_file(         -- 部署清单：一个 MOD 会落地哪些文件
+  mod_id TEXT, rel_path TEXT,   -- 相对游戏根，统一 / 分隔，小写比较
+  hash_sha1 TEXT, size INTEGER,
+  PRIMARY KEY(mod_id, rel_path)
+);
+mm_archive_entry(  -- 解析 .archive 得到的资源哈希（资源级冲突用）
+  mod_id TEXT, archive_rel TEXT, res_hash TEXT,
+  PRIMARY KEY(mod_id, archive_rel, res_hash)
+);
+mm_profile(id TEXT PRIMARY KEY, name TEXT, is_active INTEGER, created_at INTEGER);
+mm_profile_mod(profile_id TEXT, mod_id TEXT, enabled INTEGER, priority INTEGER);
+mm_deploy_log(id INTEGER PK, at INTEGER, kind TEXT, ok INTEGER, detail TEXT);
+```
+
+备份区不进库：`<MOD库>/backups/<相对路径>`，靠存在与否判断。
+
+## 3. 目录布局
+
+```
+<MOD库>/
+  mods/<modId>/            解压后的原始文件（只读，永不改）
+  manifest/<modId>.json    部署清单（与人肉排查兼容，库丢了也能救）
+  backups/<相对路径>        复制替换模式下被覆盖的原游戏文件
+  profiles/<id>.json       Profile 快照（启用集合 + 优先级）
+```
+
+## 4. 部署引擎
+
+### 4.1 赢家判定（先算后写）
+
+```
+targets: Map<rel_path, [{mod, priority, install_kind}]>
+对每个 target：
+  按 priority 升序排序 → winners[0] 部署，其余记为该 MOD 的 "被覆盖"
+同路径文件级冲突 = 该 target 的候选数 > 1
+```
+
+**只给赢家写**，不做"先写后覆盖"——那样无法区分"我们覆盖的"和"用户自己放的"。
+
+### 4.2 两种安装方式
+
+| 方式 | 动作 | 前提 | 卸载 |
+|---|---|---|---|
+| 硬链接 | `fs::hard_link(staging, target)` | 同盘（st_dev 相同） | 删链接即可 |
+| 复制替换 | 先把原文件备份到 `backups/<rel_path>`（若存在），再 `copy` | 无 | 删复制体 + 从 backups 还原 |
+
+硬链接检测：目标盘与库盘不同卷 → **自动降级为复制**并在结果里明说降级了几个。
+跨盘硬链接会返回 `EXDEV`，必须捕获而不是当失败。
+
+### 4.3 卸载（干净的定义）
+
+1. 读 `manifest/<modId>.json`
+2. 逐条：若目标是**我们建的硬链接**（比对 inode / 链接计数）→ 删；若是复制体 → 删并还原 backup
+3. 空目录向上递归清理（只清空目录，遇到非空即停）
+4. 删 staging + manifest
+5. 校验：清单里每个路径都不再存在，或存在但我们认得不是我们的
+
+**不做"按目录整个删"**——用户手放的 MOD 可能在同一目录里。
+
+### 4.4 漂移检测
+
+对比 manifest 与磁盘：链接缺失 / 大小不符 / 被替换成普通文件（Steam 校验的典型结果）。
+输出三类计数，提供"重新部署受影响的 N 个文件"。
+
+## 5. 冲突引擎
+
+### 5.1 文件级（路径）
+
+`mm_file` 按 `rel_path` 聚合，候选 > 1 即冲突。UI 展示覆盖链（左=生效）。
+
+### 5.2 资源级（archive 内部）
+
+读 `.archive`：magic → header（40 / `0xAC`）→ customData（先试 lxrs footer 取明文路径）→ index（`FileEntries` 以 FNV1A64 为键）。
+
+- **冲突判定只用哈希**：两个 archive 的哈希集合求交，非空即资源级冲突。
+  这一步不依赖任何外部数据，是 v1 可以保证交付的部分。
+- **路径显示**有两条来源，按优先级：
+  1. archive 自带 lxrs footer（WolvenKit 打的包通常有）→ 直接用真实路径
+  2. 否则显示 `0x<前 8 位哈希>`，并提示"可加载哈希库显示路径"（哈希库另配，v1 只留接口与本地文件导入）
+
+> 风险与闸门：解析器要用真实 `.archive` 验证。**首个样本验证不通过就不进入 UI 联调**，
+> 避免把整个模块押在一个没跑通的解析器上。版本差异（header `0x28` / `0xAC`）先按 WolvenKit 的分支做，
+> 遇到读不出来的样本记录版本号再补。
+
+### 5.3 明确不做的
+
+tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——社区至今没有工具能做，
+我们也不假装能做；UI 里写清"这类冲突无法自动检测"。
+
+## 6. 加载顺序
+
+| 对象 | 机制 | 实现 |
+|---|---|---|
+| `.archive` | `archive/pc/mod/modlist.txt`，**列在前 = 先加载 = 胜** | 部署时按 priority 升序重写该文件；点"还原默认"则删除它（游戏回落到 ASCII 排序） |
+| REDmod | `mods/<文件夹名>`，ASCII 排序；顺序另有 load order 文件 | 生成 `r6/cache/modded/CK_REDmod_load_order.txt`，不碰社区已有的 `MO_*` 文件 |
+| CET / redscript / red4ext | 无官方顺序概念，按目录扫描 | 只在 UI 里展示扫描顺序，不干预 |
+
+**不采用改名加前缀**作为主手段：污染文件名、卸载要记得改回；改名留给"高级：强制改写文件名"开关。
+
+## 7. 前置框架体检
+
+按标志文件存在与否判断（只读，不猜版本）：
+
+| 框架 | 标志路径 |
+|---|---|
+| RED4ext | `red4ext/RED4ext.dll` |
+| redscript | `engine/tools/scc.exe` |
+| ArchiveXL | `red4ext/plugins/ArchiveXL/ArchiveXL.dll` |
+| TweakXL | `red4ext/plugins/TweakXL/TweakXL.dll` |
+| Codeware | `red4ext/plugins/Codeware/Codeware.dll` |
+| CET | `bin/x64/plugins/cyber_engine_tweaks.asi` |
+| Input Loader | `r6/input` |
+| REDmod | `tools/redmod/bin/redMod.exe` |
+
+依赖链预警：缺 RED4ext → ArchiveXL / TweakXL / Codeware 全部静默失效。
+MOD 可在元数据里声明所需前置（v1 手填，v2 从模组页自动识别）。
+
+## 8. Profile
+
+- 一个 Profile = 启用集合 + 优先级快照 + 名字
+- 切换 = 落库 → 重新部署（只做增量 diff：算出文件集合差异，只删/加变化部分）
+- v1 不做"每个 Profile 独立存档目录"（CP 存档路径固定），只做 MOD 集合隔离
+
+## 9. UI
+
+- **主界面**：左分类 / 中优先级列表（行内显示 `覆盖 N` `被覆盖 M`）/ 右详情（文件树 + 冲突摘要 + 预览/冲突/卸载）
+- **冲突中心**：按目标路径聚合，覆盖链可视化，行内可"交换/置顶"；顶部分开"同路径文件"与"归档内资源"
+- **部署中心**：安装方式、跨盘警告、部署预览（新增/覆盖/冲突/降级计数）、清除部署、备份区占用、漂移修复
+- **设置**：游戏目录、MOD 库、安装方式默认、哈希库路径（可选）
+
+## 10. 里程碑
+
+| 阶段 | 内容 | 依赖 |
+|---|---|---|
+| M1 | 模块骨架 + 表 + 分类 + 列表 UI | 无 |
+| M2 | 安装/卸载/部署/漂移（两种方式） | 无（可用假游戏目录测） |
+| M3 | archive 解析（哈希集合 + lxrs 路径）+ 冲突引擎 | **需要真实 .archive 样本** |
+| M4 | 加载顺序 + modlist.txt + REDmod 顺序 | 无 |
+| M5 | Profile + 前置体检 + 部署中心 UI | M2 |
+| M6 | 打磨、测试、发布 | 全部 |
+
+M1/M2/M4 可在没有游戏文件的机器上开发与自测；M3 必须有样本，M6 需要 Windows 实机验证。
