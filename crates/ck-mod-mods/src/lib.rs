@@ -130,6 +130,25 @@ const MIGRATIONS: &[(i64, &str)] = &[(
     ),
 ];
 
+/// 标准 base64 编码（封面只有一张，够用，不为此引依赖）
+fn base64_encode(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -258,20 +277,106 @@ impl ModsHandle {
         Ok(self.settings_get())
     }
 
-    /// 游戏列表（设置页的下拉）
+    /// 游戏列表（画廊 / 设置页下拉共用）
     fn game_list(&self) -> Value {
         let active = self.active_game().id;
+        let chosen = self.setting("hasChosenGame").as_deref() == Some("1");
+        // 每款游戏的 MOD 数量单独查（画廊卡片要显示）
+        let counts: std::collections::HashMap<String, i64> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT game_id, COUNT(*) FROM mods_item GROUP BY game_id")
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
         json!({
-            "items": game::all().iter().map(|p| json!({
-                "id": p.id,
-                "name": p.name,
-                "active": p.id == active,
-                "loadOrderKind": if p.load_order == game::LoadOrder::ModlistTxt { "modlist" } else { "none" },
-                "notes": p.notes,
-                "frameworkCount": p.frameworks.len(),
-                "roots": p.roots,
-            })).collect::<Vec<_>>(),
+            "chosen": chosen,
+            "activeGameId": active,
+            "items": game::all().iter().map(|p| {
+                let cover = self.setting(&format!("cover:{}", p.id)).filter(|c| !c.is_empty());
+                json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "active": p.id == active,
+                    "loadOrderKind": if p.load_order == game::LoadOrder::ModlistTxt { "modlist" } else { "none" },
+                    "notes": p.notes,
+                    "frameworkCount": p.frameworks.len(),
+                    "roots": p.roots,
+                    "modCount": counts.get(p.id).copied().unwrap_or(0),
+                    "hasCover": cover.is_some(),
+                })
+            }).collect::<Vec<_>>(),
         })
+    }
+
+    /// 从画廊选定游戏：记下「已经选过了」，下次进模块直接进它
+    fn game_choose(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        if game::get(&id).is_none() {
+            return Err(KernelError::Module(format!("没有这款游戏的描述：{id}")));
+        }
+        self.set_setting("gameId", &id)?;
+        self.set_setting("hasChosenGame", "1")?;
+        self.changed("game");
+        Ok(json!({ "gameId": id, "settings": self.settings_get() }))
+    }
+
+    /// 封面：读成 data URL 给前端（避免为一张图开放 asset 协议的作用域）
+    fn game_cover(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let Some(path) = self.setting(&format!("cover:{id}")).filter(|c| !c.is_empty()) else {
+            return Ok(json!({ "dataUrl": Value::Null }));
+        };
+        const MAX: u64 = 3 * 1024 * 1024;
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| KernelError::Module(format!("封面文件读不到：{e}")))?;
+        if meta.len() > MAX {
+            return Err(KernelError::Module(format!(
+                "封面太大（{} MB，上限 3 MB）",
+                meta.len() / 1024 / 1024
+            )));
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|e| KernelError::Module(format!("封面读失败：{e}")))?;
+        let mime = match path.to_lowercase().rsplit('.').next().unwrap_or("") {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => "application/octet-stream",
+        };
+        Ok(json!({
+            "dataUrl": format!("data:{mime};base64,{}", base64_encode(&bytes)),
+            "path": path,
+        }))
+    }
+
+    fn game_set_cover(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        if game::get(&id).is_none() {
+            return Err(KernelError::Module(format!("没有这款游戏的描述：{id}")));
+        }
+        match opt_str(args, "path").filter(|p| !p.trim().is_empty()) {
+            Some(path) => {
+                if !Path::new(&path).is_file() {
+                    return Err(KernelError::Module(format!("文件不存在：{path}")));
+                }
+                self.set_setting(&format!("cover:{id}"), &path)?;
+            }
+            None => self.set_setting(&format!("cover:{id}"), "")?,
+        }
+        self.changed("game");
+        Ok(json!({ "ok": true }))
     }
 
     /// 状态：设置 + 计数 + 跨盘提示（M2 起再加部署统计）
@@ -1710,6 +1815,18 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |_| Ok(h.game_list())
             }),
+            wrap("game_choose", {
+                let h = self.handle.clone();
+                move |args| h.game_choose(&args)
+            }),
+            wrap("game_cover", {
+                let h = self.handle.clone();
+                move |args| h.game_cover(&args)
+            }),
+            wrap("game_set_cover", {
+                let h = self.handle.clone();
+                move |args| h.game_set_cover(&args)
+            }),
             wrap("category_list", {
                 let h = self.handle.clone();
                 move |_| h.category_list()
@@ -2444,6 +2561,72 @@ mod tests {
         let r = call(&db, &reg, "mod_set_enabled", json!({ "id": id, "enabled": false })).unwrap();
         assert_eq!(r["sync"]["synced"], true);
         assert!(game.join("r6/scripts/x.reds").exists(), "别人的文件不该被动");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 画廊：选定游戏后要记住「已经选过」，封面能存取也能清掉
+    #[test]
+    fn gallery_choice_and_cover() {
+        let (db, reg, _game, base) = setup_with_game("gallery");
+
+        // 初始：没选过 → 进模块应停在画廊
+        let g = call(&db, &reg, "game_list", json!({})).unwrap();
+        assert_eq!(g["chosen"], false, "首次进入不该跳过画廊");
+        assert_eq!(g["activeGameId"], "cyberpunk2077");
+
+        // 选定通用游戏
+        call(&db, &reg, "game_choose", json!({ "id": "generic" })).unwrap();
+        let g = call(&db, &reg, "game_list", json!({})).unwrap();
+        assert_eq!(g["chosen"], true);
+        assert_eq!(g["activeGameId"], "generic");
+        let generic = g["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "generic")
+            .unwrap();
+        assert_eq!(generic["active"], true);
+
+        // 不存在的游戏要拒绝
+        assert!(call(&db, &reg, "game_choose", json!({ "id": "nope" })).is_err());
+
+        // 封面：放一张小 png
+        let cover = base.join("cover.png");
+        std::fs::write(&cover, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).unwrap();
+        let none = call(&db, &reg, "game_cover", json!({ "id": "generic" })).unwrap();
+        assert!(none["dataUrl"].is_null(), "还没设封面时返回 null");
+
+        call(&db, &reg, "game_set_cover", json!({ "id": "generic", "path": cover.to_string_lossy() }))
+            .unwrap();
+        let c = call(&db, &reg, "game_cover", json!({ "id": "generic" })).unwrap();
+        assert!(c["dataUrl"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        // PNG 头 base64 固定前缀
+        assert!(c["dataUrl"].as_str().unwrap().contains("iVBORw0KGgo"));
+
+        let g = call(&db, &reg, "game_list", json!({})).unwrap();
+        let generic = g["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "generic")
+            .unwrap();
+        assert_eq!(generic["hasCover"], true);
+
+        // 清空
+        call(&db, &reg, "game_set_cover", json!({ "id": "generic", "path": "" })).unwrap();
+        let c = call(&db, &reg, "game_cover", json!({ "id": "generic" })).unwrap();
+        assert!(c["dataUrl"].is_null());
+
+        // 不存在的文件要报错而不是静默
+        let err = call(
+            &db,
+            &reg,
+            "game_set_cover",
+            json!({ "id": "generic", "path": base.join("nope.png").to_string_lossy() }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("不存在"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

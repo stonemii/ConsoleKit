@@ -6,7 +6,7 @@
  * 安装 → 部署 → 冲突 → 卸载都走同一份「部署计划」，UI 里的覆盖计数与冲突数不是估的。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ConfirmDialog, PageHeader, Skeleton } from '@ck/ui'
 import { ipc, shellPickFile } from '@ck/kernel'
 import {
@@ -21,6 +21,7 @@ import {
 } from '../store'
 
 const router = useRouter()
+const route = useRoute()
 const store = useModsStore()
 
 const activeCat = ref<string>('all')
@@ -74,6 +75,11 @@ const filtered = computed(() => {
 
 onMounted(async () => {
   await store.load()
+  // 路由里带着游戏（/mods/games/<id>）：以它为准，直接进那款
+  const gid = String(route.params.gameId ?? '')
+  if (gid && gid !== store.settings?.gameId && store.games.some((g) => g.id === gid)) {
+    await store.setGame(gid)
+  }
   if (store.items.length) selectedId.value = store.items[0].id
   syncForm()
   if (selectedId.value) void loadTree(selectedId.value)
@@ -93,6 +99,7 @@ async function switchGame(e: Event) {
   const id = (e.target as HTMLSelectElement).value
   try {
     await store.setGame(id)
+    await router.replace(`/mods/games/${id}`)
     syncForm()
     selectedId.value = store.items[0]?.id ?? ''
     tree.value = []
@@ -433,8 +440,8 @@ function kb(n: number): string {
     <PageHeader
       title="MOD 管理"
       :count="`${store.counts.mods} 个 · 启用 ${store.counts.enabled} · ${store.settings?.gameName ?? ''}`"
-      back-label="工作台"
-      @back="router.push('/')"
+      back-label="画廊"
+      @back="router.push('/mods?stay=1')"
     >
       <template #actions>
         <button class="btn ghost" type="button" @click="openSettings">设置</button>

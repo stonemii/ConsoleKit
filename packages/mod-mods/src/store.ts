@@ -46,6 +46,16 @@ export interface GameRow {
   notes: string
   frameworkCount: number
   roots: string[]
+  /** 这款游戏的 MOD 数量（画廊卡片显示） */
+  modCount: number
+  hasCover: boolean
+}
+
+export interface GameListPayload {
+  /** 是否已经选过游戏：没选过就停在画廊 */
+  chosen: boolean
+  activeGameId: string
+  items: GameRow[]
 }
 
 export interface ModsSettings {
@@ -148,6 +158,9 @@ export const useModsStore = defineStore('mods', {
     counts: { mods: 0, enabled: 0, categories: 0, empty: 0 },
     sameVolume: true,
     games: [] as GameRow[],
+    /** 是否已选过游戏（画廊是否自动跳过） */
+    chosen: false,
+    activeGameId: '', 
     loading: false,
     error: '',
     notice: '',
@@ -190,10 +203,10 @@ export const useModsStore = defineStore('mods', {
           ipc<{ items: CategoryRow[] }>('mods', 'category_list'),
         ])
         this.settings = status.settings
-        if (!this.games.length) {
-          const g = await ipc<{ items: GameRow[] }>('mods', 'game_list')
-          this.games = g.items ?? []
-        }
+        const g = await ipc<GameListPayload>('mods', 'game_list')
+        this.games = g.items ?? []
+        this.chosen = g.chosen
+        this.activeGameId = g.activeGameId
         this.counts = status.counts
         this.sameVolume = status.sameVolume
         this.items = mods.items ?? []
@@ -209,6 +222,28 @@ export const useModsStore = defineStore('mods', {
       patch: Partial<Pick<ModsSettings, 'gameId' | 'gameDir' | 'modsDir' | 'installKind'>>
     ) {
       this.settings = await ipc<ModsSettings>('mods', 'settings_set', patch as Record<string, unknown>)
+      await this.load()
+    },
+
+    /** 画廊里点封面：记下选择，下次直接进这款 */
+    async chooseGame(id: string) {
+      await ipc('mods', 'game_choose', { id })
+      await this.load()
+    },
+
+    /** 封面图（后端读成 data URL，避免为一张图开放 asset 协议） */
+    async gameCover(id: string): Promise<string | null> {
+      try {
+        const r = await ipc<{ dataUrl: string | null }>('mods', 'game_cover', { id })
+        return r.dataUrl ?? null
+      } catch {
+        return null
+      }
+    },
+
+    /** 设/清封面（传 null 清空） */
+    async setGameCover(id: string, path: string | null) {
+      await ipc('mods', 'game_set_cover', { id, path: path ?? '' })
       await this.load()
     },
 

@@ -7,7 +7,7 @@
 import { defineComponent, h } from 'vue'
 import { ipc } from '@ck/kernel'
 import type { DomainModule, DomainRoute, DomainStats, PaletteItem } from '@ck/kernel'
-import { ModsPage } from './pages/loader'
+import { GalleryPage, ModsPage } from './pages/loader'
 import { useModsStore, type ModRow } from './store'
 
 const HubCard = defineComponent({
@@ -27,7 +27,11 @@ function syncCache(items: ModRow[]): void {
   cached = items
 }
 
-const routes: DomainRoute[] = [{ name: 'mods-library', path: '', component: ModsPage }]
+const routes: DomainRoute[] = [
+  // 进模块的第一屏是游戏画廊
+  { name: 'mods-gallery', path: '', component: GalleryPage },
+  { name: 'mods-game', path: 'games/:gameId', component: ModsPage },
+]
 
 export const modsModule: DomainModule = {
   id: 'mods',
