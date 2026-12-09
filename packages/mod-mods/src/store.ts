@@ -54,6 +54,8 @@ export interface ResourceConflict {
   hash: string
   count: number
   mods: string | null
+  /** 涉及的 archive 文件名（逗号分隔），来自 mods_archive_entry.archive_rel */
+  archives: string | null
 }
 
 export interface Conflicts {
@@ -205,6 +207,15 @@ export const useModsStore = defineStore('mods', {
       })
       await this.load()
       return r
+    },
+
+    /** 改元信息：名字 / 分类（传空串移回未分类）/ 备注 / 版本 / 来源 */
+    async updateMod(
+      id: string,
+      patch: { name?: string; categoryId?: string; version?: string; notes?: string; sourceUrl?: string }
+    ) {
+      await ipc('mods', 'mod_update', { id, ...patch } as Record<string, unknown>)
+      await this.load()
     },
 
     async setEnabled(id: string, enabled: boolean) {

@@ -404,6 +404,66 @@ impl ModsHandle {
         Ok(json!({ "id": id }))
     }
 
+    /// 改元信息：名字 / 分类 / 备注 / 版本 / 来源。
+    /// 分类传空串 = 移回未分类（写 NULL，不是空串——否则「未分类」筛选会漏）。
+    fn mod_update(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let mut assign: Vec<String> = Vec::new();
+        let mut vals: Vec<String> = Vec::new();
+
+        if let Some(name) = opt_str(args, "name") {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Err(KernelError::Module("名字不能为空".into()));
+            }
+            vals.push(name);
+            assign.push(format!("name=?{}", vals.len()));
+        }
+        if let Some(cat) = opt_str(args, "categoryId") {
+            let cat = cat.trim().to_string();
+            if cat.is_empty() {
+                assign.push("category_id=NULL".to_string());
+            } else {
+                vals.push(cat);
+                assign.push(format!("category_id=?{}", vals.len()));
+            }
+        }
+        for (key, col) in [
+            ("version", "version"),
+            ("notes", "notes"),
+            ("sourceUrl", "source_url"),
+        ] {
+            if let Some(v) = opt_str(args, key) {
+                vals.push(v);
+                assign.push(format!("{col}=?{}", vals.len()));
+            }
+        }
+        if assign.is_empty() {
+            return Ok(json!({ "ok": true, "updated": 0 }));
+        }
+        vals.push(now_millis().to_string());
+        assign.push(format!("updated_at=?{}", vals.len()));
+        vals.push(id.clone());
+        let sql = format!(
+            "UPDATE mods_item SET {} WHERE id=?{}",
+            assign.join(", "),
+            vals.len()
+        );
+
+        self.db.with_conn(|conn| {
+            let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+            for v in &vals {
+                params_vec.push(Box::new(v.clone()));
+            }
+            let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
+            conn.execute(&sql, refs.as_slice())
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        self.changed("mod");
+        Ok(json!({ "ok": true, "updated": assign.len() - 1 }))
+    }
+
     fn mod_set_enabled(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
         let enabled = args
@@ -1162,7 +1222,8 @@ impl ModsHandle {
             let mut stmt = conn
                 .prepare(
                     "SELECT e.res_hash, COUNT(DISTINCT e.mod_id) AS n,
-                            GROUP_CONCAT(DISTINCT m.name) AS names
+                            GROUP_CONCAT(DISTINCT m.name) AS names,
+                            GROUP_CONCAT(DISTINCT e.archive_rel) AS archives
                      FROM mods_archive_entry e JOIN mods_item m ON m.id = e.mod_id
                      GROUP BY e.res_hash HAVING n > 1
                      ORDER BY n DESC LIMIT 200",
@@ -1174,6 +1235,7 @@ impl ModsHandle {
                         "hash": r.get::<_, String>(0)?,
                         "count": r.get::<_, i64>(1)?,
                         "mods": r.get::<_, Option<String>>(2)?,
+                        "archives": r.get::<_, Option<String>>(3)?,
                     }))
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?
@@ -1373,6 +1435,10 @@ impl DomainModule for ModsModule {
             wrap("mod_create_empty", {
                 let h = self.handle.clone();
                 move |args| h.mod_create_empty(&args)
+            }),
+            wrap("mod_update", {
+                let h = self.handle.clone();
+                move |args| h.mod_update(&args)
             }),
             wrap("mod_set_enabled", {
                 let h = self.handle.clone();
@@ -1764,6 +1830,36 @@ mod tests {
         call(&db, &reg, "uninstall", json!({ "id": id })).unwrap();
         assert!(!game.join("archive/pc/mod/ImmersiveDoorOpening.archive").exists());
         assert!(!game.join("r6/tweaks/ImmersiveDoorOpening/ImmersiveDoorOpening.yaml").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 改元信息：能改名、能归类（这是需求①真正落地的地方——之前只能新建分类，没法把 MOD 放进去）
+    #[test]
+    fn mod_update_sets_category_and_name() {
+        let (db, reg, _game, base) = setup_with_game("upd");
+        let c = call(&db, &reg, "category_save", json!({ "name": "人物美化" })).unwrap();
+        let cid = c["id"].as_str().unwrap().to_string();
+        let m = call(&db, &reg, "mod_create_empty", json!({ "name": "旧名" })).unwrap();
+        let id = m["id"].as_str().unwrap().to_string();
+
+        call(&db, &reg, "mod_update", json!({ "id": id, "name": "新名", "categoryId": cid })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert_eq!(list["items"][0]["name"], "新名");
+        assert_eq!(list["items"][0]["categoryId"], cid);
+
+        // 分类计数要跟着变
+        let cats = call(&db, &reg, "category_list", json!({})).unwrap();
+        assert_eq!(cats["items"][0]["count"], 1);
+
+        // 空串 = 移回未分类
+        call(&db, &reg, "mod_update", json!({ "id": id, "categoryId": "" })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert!(list["items"][0]["categoryId"].is_null());
+
+        // 名字不许改成空
+        let err = call(&db, &reg, "mod_update", json!({ "id": id, "name": "   " })).unwrap_err();
+        assert!(err.to_string().contains("名字"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -7,7 +7,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { PageHeader, Skeleton } from '@ck/ui'
+import { ConfirmDialog, PageHeader, Skeleton } from '@ck/ui'
 import { ipc, shellPickFile } from '@ck/kernel'
 import {
   useModsStore,
@@ -44,6 +44,10 @@ const profiles = ref<ProfileRow[]>([])
 const profDraft = ref('')
 const tree = ref<Array<{ rel: string; size: number }>>([])
 const busy = ref('')
+const q = ref('')
+const dragId = ref('')
+const overId = ref('')
+const confirmUninstallOpen = ref(false)
 
 const selected = computed<ModRow | null>(
   () => store.items.find((it) => it.id === selectedId.value) ?? null
@@ -52,16 +56,18 @@ const selected = computed<ModRow | null>(
 /** 模板里在箭头函数内部读 selected 会丢空值收窄，先算好 */
 const selectedFileCount = computed(() => selected.value?.fileCount ?? 0)
 
-const selectedCategoryName = computed(() => {
-  const it = selected.value
-  if (!it) return '未分类'
-  return store.categories.find((c) => c.id === it.categoryId)?.name ?? '未分类'
-})
-
 const filtered = computed(() => {
-  if (activeCat.value === 'all') return store.items
-  if (activeCat.value === '') return store.items.filter((it) => !it.categoryId)
-  return store.items.filter((it) => it.categoryId === activeCat.value)
+  const kw = q.value.trim().toLowerCase()
+  let list = store.items
+  if (activeCat.value === '') list = list.filter((it) => !it.categoryId)
+  else if (activeCat.value !== 'all') list = list.filter((it) => it.categoryId === activeCat.value)
+  if (!kw) return list
+  return list.filter(
+    (it) =>
+      it.name.toLowerCase().includes(kw) ||
+      it.author.toLowerCase().includes(kw) ||
+      it.notes.toLowerCase().includes(kw)
+  )
 })
 
 onMounted(async () => {
@@ -133,7 +139,47 @@ async function removeCategory(id: string) {
   }
 }
 
-/** 上移/下移：改的是全局优先级（跨分类也生效），拖拽在 M2 补 */
+/** 拖拽排序：拖到某一行 → 插到它的位置（全局优先级，跨分类也生效） */
+function onDragStart(id: string) {
+  dragId.value = id
+}
+
+function onDragOver(id: string, e: DragEvent) {
+  e.preventDefault()
+  overId.value = id
+}
+
+async function onDrop(id: string) {
+  const from = dragId.value
+  dragId.value = ''
+  overId.value = ''
+  if (!from || from === id) return
+  const ids = store.items.map((it) => it.id)
+  const fi = ids.indexOf(from)
+  const ti = ids.indexOf(id)
+  if (fi < 0 || ti < 0) return
+  ids.splice(fi, 1)
+  ids.splice(ti, 0, from)
+  try {
+    await store.reorder(ids)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+/** 归类：空串 = 未分类 */
+async function changeCategory(e: Event) {
+  const it = selected.value
+  if (!it) return
+  const val = (e.target as HTMLSelectElement).value
+  try {
+    await store.updateMod(it.id, { categoryId: val })
+  } catch (err) {
+    store.flash('error', String(err))
+  }
+}
+
+/** 上移/下移：改的是全局优先级（跨分类也生效） */
 async function move(id: string, dir: -1 | 1) {
   const ids = store.items.map((it) => it.id)
   const i = ids.indexOf(id)
@@ -317,9 +363,14 @@ async function loadTree(id: string) {
   }
 }
 
+function askUninstall() {
+  if (selected.value) confirmUninstallOpen.value = true
+}
+
 async function uninstallSelected() {
   const it = selected.value
   if (!it) return
+  confirmUninstallOpen.value = false
   busy.value = 'uninstall'
   try {
     await store.uninstall(it.id)
@@ -435,6 +486,9 @@ function kb(n: number): string {
 
       <!-- 中：列表 -->
       <section class="list-pane">
+        <div class="list-search">
+          <input v-model="q" type="search" placeholder="搜索名字 / 作者 / 备注" spellcheck="false" />
+        </div>
         <div class="list-head">
           <span class="col-pri">#</span>
           <span class="col-name">MOD</span>
@@ -452,9 +506,14 @@ function kb(n: number): string {
           v-for="it in filtered"
           :key="it.id"
           class="row"
-          :class="{ on: it.id === selectedId, off: !it.enabled }"
+          :class="{ on: it.id === selectedId, off: !it.enabled, over: overId === it.id }"
           type="button"
+          draggable="true"
           @click="selectedId = it.id"
+          @dragstart="onDragStart(it.id)"
+          @dragover="onDragOver(it.id, $event)"
+          @dragleave="overId = ''"
+          @drop.prevent="onDrop(it.id)"
         >
           <span class="col-pri">{{ it.priority }}</span>
           <span class="col-name">
@@ -492,9 +551,10 @@ function kb(n: number): string {
           </div>
           <div class="d-row">
             <span class="k">分类</span>
-            <span class="v">
-              {{ selectedCategoryName }}
-            </span>
+            <select class="d-select" :value="selected.categoryId ?? ''" @change="changeCategory">
+              <option value="">未分类</option>
+              <option v-for="c in store.categories" :key="c.id" :value="c.id">{{ c.name }}</option>
+            </select>
           </div>
           <template v-if="selected.empty">
             <div class="d-hint">空占位：不部署任何文件，用来占住优先级挡位或给手改文件留容器。</div>
@@ -514,7 +574,7 @@ function kb(n: number): string {
             <button v-if="selected.empty" class="mini wide" type="button" @click="selected && remove(selected)">
               删除
             </button>
-            <button v-else class="mini wide danger" type="button" :disabled="busy === 'uninstall'" @click="uninstallSelected">
+            <button v-else class="mini wide danger" type="button" :disabled="busy === 'uninstall'" @click="askUninstall">
               {{ busy === 'uninstall' ? '卸载中…' : '卸载' }}
             </button>
           </div>
@@ -533,6 +593,17 @@ function kb(n: number): string {
         </div>
       </aside>
     </div>
+
+    <ConfirmDialog
+      :open="confirmUninstallOpen"
+      title="卸载这个 MOD？"
+      :description="`会删除它部署到游戏目录的 ${selectedFileCount} 个文件，并还原被它覆盖的原文件；其他 MOD 会自动重新接管。`"
+      :detail="['MOD 库里的 staging 目录也会删除', '建议先用「检查漂移」确认当前部署状态']"
+      confirm-text="卸载"
+      danger
+      @confirm="uninstallSelected"
+      @cancel="confirmUninstallOpen = false"
+    />
 
     <!-- 部署中心：加载顺序 / 前置体检 / Profile -->
     <Teleport to="body">
@@ -680,7 +751,10 @@ function kb(n: number): string {
             <div v-if="!conflicts?.resourceLevel.items.length" class="tree-more">没有此类冲突</div>
             <div v-for="r in conflicts?.resourceLevel.items ?? []" :key="r.hash" class="conf-row">
               <code class="mono conf-rel">0x{{ r.hash.slice(0, 12) }}…</code>
-              <span class="muted">{{ r.mods }}</span>
+              <span class="conf-mods">
+                <span class="muted">{{ r.mods }}</span>
+                <span v-if="r.archives" class="conf-arch mono">{{ r.archives }}</span>
+              </span>
             </div>
             <p class="dlg-hint">
               archive 索引里只存 64 位哈希、不存路径，所以这里显示哈希；同一哈希即同一资源。
@@ -731,6 +805,50 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.list-search {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--ck-line);
+}
+.list-search input {
+  width: 100%;
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  outline: none;
+}
+.row.over {
+  box-shadow: inset 0 2px 0 var(--ck-accent);
+}
+.d-select {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  outline: none;
+}
+.conf-mods {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  max-width: 46%;
+}
+.conf-arch {
+  font-size: 9px;
+  color: var(--ck-on-surface-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
 .center-actions {
   display: flex;
   align-items: center;
