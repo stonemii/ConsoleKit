@@ -66,6 +66,14 @@ fn build_registry(
             data_dir.to_path_buf(),
         )) as Arc<dyn DomainModule>);
     }
+    #[cfg(feature = "mods")]
+    {
+        registry.register(Arc::new(ck_mod_mods::ModsModule::new(
+            db.clone(),
+            bus.clone(),
+            data_dir.join("modmanager"),
+        )) as Arc<dyn DomainModule>);
+    }
     #[cfg(feature = "mod-bookmark")]
     {
         let bm_data = data_dir.join("bookmark");
@@ -95,6 +103,7 @@ fn domain_call(
         "command" => DomainId::Command,
         "bookmark" => DomainId::Bookmark,
         "clippings" => DomainId::Clippings,
+        "mods" => DomainId::Mods,
         other => return Err(format!("unknown domain: {other}")),
     };
     let registry = state.registry.read();

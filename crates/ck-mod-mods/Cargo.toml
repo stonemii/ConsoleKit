@@ -1,0 +1,10 @@
+[package]
+name = "ck-mod-mods"
+version = "0.3.19"
+edition = "2021"
+
+[dependencies]
+ck-kernel = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rusqlite = { workspace = true }

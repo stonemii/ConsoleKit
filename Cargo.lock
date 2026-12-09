@@ -493,6 +493,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ck-mod-mods"
+version = "0.3.19"
+dependencies = [
+ "ck-kernel",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ck-mod-skill"
 version = "0.3.19"
 dependencies = [
@@ -523,6 +533,7 @@ dependencies = [
  "ck-mod-bookmark",
  "ck-mod-clippings",
  "ck-mod-command",
+ "ck-mod-mods",
  "ck-mod-skill",
  "parking_lot",
  "serde",
