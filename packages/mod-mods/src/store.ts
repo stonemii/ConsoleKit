@@ -45,6 +45,49 @@ export interface ModsSettings {
   backupDir: string
 }
 
+export interface ConflictItem {
+  rel: string
+  chain: Array<{ modId: string; name: string; priority: number }>
+}
+
+export interface ResourceConflict {
+  hash: string
+  count: number
+  mods: string | null
+}
+
+export interface Conflicts {
+  pathLevel: { total: number; items: ConflictItem[] }
+  resourceLevel: { total: number; items: ResourceConflict[] }
+}
+
+export interface DriftResult {
+  ok: number
+  missing: number
+  modified: number
+  drifted: number
+  samples: Array<{ rel: string; state: string }>
+}
+
+export interface DeployResult {
+  linked: number
+  copied: number
+  downgraded: number
+  backedUp: number
+  conflicts: number
+  failed: number
+  purged?: { removed: number; restored: number }
+}
+
+export interface InstallPreview {
+  files: number
+  bytes: number
+  wrapper: string | null
+  roots: Array<{ root: string; files: number; bytes: number }>
+  sample: string[]
+  unknownRoot: boolean
+}
+
 export interface ModsStatus {
   settings: ModsSettings
   counts: { mods: number; enabled: number; categories: number; empty: number }
@@ -149,6 +192,56 @@ export const useModsStore = defineStore('mods', {
     async reorder(ids: string[]) {
       await ipc('mods', 'mod_reorder', { ids })
       await this.load()
+    },
+
+    /** 安装前预览：只看压缩包结构，不落盘 */
+    async inspectZip(path: string): Promise<InstallPreview> {
+      return await ipc<InstallPreview>('mods', 'install_inspect', { path })
+    },
+
+    async installZip(path: string, name?: string, categoryId?: string | null) {
+      const r = await ipc<{ id: string; files: number; archives: number; resources: number }>(
+        'mods',
+        'install_zip',
+        { path, name, categoryId: categoryId ?? undefined }
+      )
+      await this.load()
+      return r
+    },
+
+    async deploy(): Promise<DeployResult> {
+      const r = await ipc<DeployResult>('mods', 'deploy')
+      await this.load()
+      return r
+    },
+
+    async undeploy() {
+      const r = await ipc<{ removed: number; restored: number }>('mods', 'undeploy')
+      await this.load()
+      return r
+    },
+
+    async uninstall(id: string) {
+      const r = await ipc<{ purged: { removed: number; restored: number }; redeploy: DeployResult }>(
+        'mods',
+        'uninstall',
+        { id }
+      )
+      await this.load()
+      return r
+    },
+
+    async drift(): Promise<DriftResult> {
+      return await ipc<DriftResult>('mods', 'drift')
+    },
+
+    async conflicts(): Promise<Conflicts> {
+      return await ipc<Conflicts>('mods', 'conflicts')
+    },
+
+    async fileTree(id: string): Promise<Array<{ rel: string; size: number }>> {
+      const r = await ipc<{ items: Array<{ rel: string; size: number }> }>('mods', 'file_tree', { id })
+      return r.items ?? []
     },
 
     async remove(id: string) {

@@ -1,16 +1,21 @@
 <script setup lang="ts">
 /**
- * M-01 MOD 管理（v1 首版：赛博朋克 2077，M1 里程碑）。
- *
- * 本屏只做「分类 / 顺序 / 空占位 / 设置」。装文件、部署、冲突、archive 解析在后续里程碑，
- * 所以列表里的「覆盖 / 被覆盖」暂时是 0，UI 结构先按最终形态摆好。
+ * M-01 MOD 管理（v1 首版：赛博朋克 2077）。
  *
  * 优先级语义与引擎一致：**数字小 = 靠前 = 优先**（CP2077 先加载者胜）。
+ * 安装 → 部署 → 冲突 → 卸载都走同一份「部署计划」，UI 里的覆盖计数与冲突数不是估的。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { PageHeader, Skeleton } from '@ck/ui'
-import { useModsStore, type ModRow } from '../store'
+import { shellPickFile } from '@ck/kernel'
+import {
+  useModsStore,
+  type Conflicts,
+  type DriftResult,
+  type InstallPreview,
+  type ModRow,
+} from '../store'
 
 const router = useRouter()
 const store = useModsStore()
@@ -22,11 +27,23 @@ const form = ref({ gameDir: '', modsDir: '', installKind: 'hardlink' as 'hardlin
 const newEmptyName = ref('')
 const catDraft = ref('')
 
+/** 安装流程：先预览再确认 */
+const pendingZip = ref<{ path: string; preview: InstallPreview } | null>(null)
+const installing = ref(false)
+const deploying = ref(false)
+const drift = ref<DriftResult | null>(null)
+const conflicts = ref<Conflicts | null>(null)
+const conflictsOpen = ref(false)
+const tree = ref<Array<{ rel: string; size: number }>>([])
+const busy = ref('')
+
 const selected = computed<ModRow | null>(
   () => store.items.find((it) => it.id === selectedId.value) ?? null
 )
 
 /** 模板里在箭头函数内部读 selected 会丢空值收窄，先算好 */
+const selectedFileCount = computed(() => selected.value?.fileCount ?? 0)
+
 const selectedCategoryName = computed(() => {
   const it = selected.value
   if (!it) return '未分类'
@@ -43,6 +60,11 @@ onMounted(async () => {
   await store.load()
   if (store.items.length) selectedId.value = store.items[0].id
   syncForm()
+  if (selectedId.value) void loadTree(selectedId.value)
+})
+
+watch(selectedId, (id) => {
+  if (id) void loadTree(id)
 })
 
 function syncForm() {
@@ -137,6 +159,124 @@ async function remove(it: ModRow | null) {
   }
 }
 
+/** 选压缩包 → 只读预览（文件数、落点、是否剥一层壳）→ 用户确认后才落盘 */
+async function pickZip() {
+  if (!store.settings?.gameDir) {
+    store.flash('error', '先到「设置」里填游戏目录')
+    openSettings()
+    return
+  }
+  const path = await shellPickFile('MOD 压缩包', 'zip')
+  if (!path) return
+  busy.value = 'inspect'
+  try {
+    const preview = await store.inspectZip(path)
+    pendingZip.value = { path, preview }
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function confirmInstall() {
+  if (!pendingZip.value) return
+  installing.value = true
+  try {
+    const r = await store.installZip(
+      pendingZip.value.path,
+      undefined,
+      activeCat.value === 'all' ? null : activeCat.value
+    )
+    pendingZip.value = null
+    selectedId.value = r.id
+    store.flash(
+      'info',
+      `已安装 ${r.files} 个文件${r.archives ? ` · ${r.archives} 个 archive / ${r.resources} 个资源` : ''}，记得点「部署」`
+    )
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    installing.value = false
+  }
+}
+
+async function doDeploy() {
+  deploying.value = true
+  try {
+    const r = await store.deploy()
+    drift.value = null
+    store.flash(
+      'info',
+      `已部署 · 链接 ${r.linked} · 复制 ${r.copied}${
+        r.downgraded ? `（其中 ${r.downgraded} 个跨盘降级）` : ''
+      } · 备份 ${r.backedUp}${r.failed ? ` · 失败 ${r.failed}` : ''}`
+    )
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    deploying.value = false
+  }
+}
+
+async function doUndeploy() {
+  try {
+    const r = await store.undeploy()
+    drift.value = null
+    store.flash('info', `已清除部署 · 删 ${r.removed} · 还原 ${r.restored}`)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function checkDrift() {
+  try {
+    drift.value = await store.drift()
+    if (!drift.value.drifted) store.flash('info', '部署状态正常，没有漂移')
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function openConflicts() {
+  conflictsOpen.value = true
+  try {
+    conflicts.value = await store.conflicts()
+  } catch (e) {
+    store.flash('error', String(e))
+    conflictsOpen.value = false
+  }
+}
+
+async function loadTree(id: string) {
+  tree.value = []
+  try {
+    tree.value = await store.fileTree(id)
+  } catch {
+    /* 详情区的文件树失败不该打断主流程 */
+  }
+}
+
+async function uninstallSelected() {
+  const it = selected.value
+  if (!it) return
+  busy.value = 'uninstall'
+  try {
+    await store.uninstall(it.id)
+    selectedId.value = store.items[0]?.id ?? ''
+    driftsClear()
+    store.flash('info', '已卸载，其他 MOD 已重新接管')
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    busy.value = ''
+  }
+}
+
+function driftsClear() {
+  drift.value = null
+}
+
 function kb(n: number): string {
   if (!n) return '0'
   if (n < 1024) return `${Math.round(n)} B`
@@ -155,7 +295,18 @@ function kb(n: number): string {
     >
       <template #actions>
         <button class="btn ghost" type="button" @click="openSettings">设置</button>
-        <button class="btn primary" type="button" disabled title="部署在 M2 提供">部署</button>
+        <button class="btn ghost" type="button" @click="checkDrift">检查漂移</button>
+        <button class="btn ghost" type="button" @click="openConflicts">
+          冲突
+          <span v-if="conflicts?.pathLevel.total" class="badge-dot">{{ conflicts.pathLevel.total }}</span>
+        </button>
+        <button class="btn ghost" type="button" :disabled="busy === 'inspect'" @click="pickZip">
+          {{ busy === 'inspect' ? '读取中…' : '安装 MOD' }}
+        </button>
+        <button class="btn ghost" type="button" :disabled="deploying" @click="doUndeploy">清除部署</button>
+        <button class="btn primary" type="button" :disabled="deploying" @click="doDeploy">
+          {{ deploying ? '部署中…' : '部署' }}
+        </button>
       </template>
     </PageHeader>
 
@@ -177,6 +328,11 @@ function kb(n: number): string {
         <span class="note" :class="store.noticeTone">{{ store.notice }}</span>
         <button class="bar-x" type="button" @click="store.clearNotice()">✕</button>
       </template>
+    </div>
+
+    <div v-if="drift && drift.drifted" class="drift-bar">
+      部署有 {{ drift.drifted }} 处漂移（缺 {{ drift.missing }} / 改动 {{ drift.modified }}）——
+      常见于 Steam 校验完整性后链接被删。点「部署」重建即可。
     </div>
 
     <Skeleton v-if="store.loading && !store.items.length" :rows="6" />
@@ -281,11 +437,27 @@ function kb(n: number): string {
               {{ selectedCategoryName }}
             </span>
           </div>
-          <div class="d-hint">
-            文件结构、冲突项、安装来源在 M2 / M3 补齐。当前这一条{{ selected.empty ? '是空占位，不部署任何文件' : '还没有文件记录' }}。
-          </div>
+          <template v-if="selected.empty">
+            <div class="d-hint">空占位：不部署任何文件，用来占住优先级挡位或给手改文件留容器。</div>
+          </template>
+          <template v-else>
+            <div class="d-sub">文件 · {{ selectedFileCount }}</div>
+            <div class="tree mono">
+              <div v-for="f in tree.slice(0, 60)" :key="f.rel" class="tree-row">
+                <span class="tree-rel">{{ f.rel }}</span>
+                <span class="tree-size">{{ kb(f.size) }}</span>
+              </div>
+              <div v-if="tree.length > 60" class="tree-more">… 其余 {{ tree.length - 60 }} 个文件</div>
+              <div v-if="!tree.length" class="tree-more">（正在读取…）</div>
+            </div>
+          </template>
           <div class="d-foot">
-            <button class="mini wide" type="button" @click="selected && remove(selected)">删除</button>
+            <button v-if="selected.empty" class="mini wide" type="button" @click="selected && remove(selected)">
+              删除
+            </button>
+            <button v-else class="mini wide danger" type="button" :disabled="busy === 'uninstall'" @click="uninstallSelected">
+              {{ busy === 'uninstall' ? '卸载中…' : '卸载' }}
+            </button>
           </div>
         </template>
         <div v-else class="d-empty">选一个 MOD 看详情</div>
@@ -302,6 +474,89 @@ function kb(n: number): string {
         </div>
       </aside>
     </div>
+
+    <!-- 安装确认：先看清落点再决定 -->
+    <Teleport to="body">
+      <div v-if="pendingZip" class="scrim" @click.self="pendingZip = null">
+        <div class="dlg wide">
+          <div class="dlg-head">
+            <h2>安装这个 MOD？</h2>
+            <button class="x" type="button" @click="pendingZip = null">✕</button>
+          </div>
+          <div class="install-sum">
+            <span><b>{{ pendingZip.preview.files }}</b> 个文件</span>
+            <span class="muted">{{ kb(pendingZip.preview.bytes) }}</span>
+            <span v-if="pendingZip.preview.wrapper" class="pill">
+              外层目录 {{ pendingZip.preview.wrapper }}/ 会被剥掉
+            </span>
+          </div>
+          <div class="roots">
+            <div v-for="r in pendingZip.preview.roots" :key="r.root" class="root-row">
+              <code class="mono">{{ r.root }}/</code>
+              <span class="muted">{{ r.files }} 文件 · {{ kb(r.bytes) }}</span>
+            </div>
+          </div>
+          <p v-if="pendingZip.preview.unknownRoot" class="warn-line">
+            有文件不在已知落点（archive / r6 / bin / red4ext / mods）里，装完可能不生效——先确认 MOD 说明。
+          </p>
+          <p class="dlg-hint">安装只解压到 MOD 库，不碰游戏目录；点「部署」才会落盘。</p>
+          <div class="dlg-foot">
+            <button class="btn ghost" type="button" @click="pendingZip = null">取消</button>
+            <button class="btn primary" type="button" :disabled="installing" @click="confirmInstall">
+              {{ installing ? '安装中…' : '安装' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- 冲突中心：路径级 + 资源级 -->
+    <Teleport to="body">
+      <div v-if="conflictsOpen" class="scrim" @click.self="conflictsOpen = false">
+        <div class="dlg wide">
+          <div class="dlg-head">
+            <h2>冲突</h2>
+            <button class="x" type="button" @click="conflictsOpen = false">✕</button>
+          </div>
+          <div class="conf-tabs">
+            <span class="pill">同路径文件 {{ conflicts?.pathLevel.total ?? 0 }}</span>
+            <span class="pill">归档内资源 {{ conflicts?.resourceLevel.total ?? 0 }}</span>
+          </div>
+
+          <div class="conf-list">
+            <div class="conf-title">同路径文件（两边都部署到同一路径，靠前的胜）</div>
+            <div v-if="!conflicts?.pathLevel.items.length" class="tree-more">没有此类冲突</div>
+            <div v-for="c in conflicts?.pathLevel.items ?? []" :key="c.rel" class="conf-row">
+              <code class="mono conf-rel">{{ c.rel }}</code>
+              <span class="chain">
+                <template v-for="(m, i) in c.chain" :key="m.modId">
+                  <span v-if="i" class="arrow">→</span>
+                  <span class="pill" :class="{ win: i === 0 }">{{ m.name }}</span>
+                </template>
+              </span>
+            </div>
+          </div>
+
+          <div class="conf-list">
+            <div class="conf-title">
+              归档内资源（同一资源哈希被多个 MOD 修改；CP2077 里是「先加载者生效」）
+            </div>
+            <div v-if="!conflicts?.resourceLevel.items.length" class="tree-more">没有此类冲突</div>
+            <div v-for="r in conflicts?.resourceLevel.items ?? []" :key="r.hash" class="conf-row">
+              <code class="mono conf-rel">0x{{ r.hash.slice(0, 12) }}…</code>
+              <span class="muted">{{ r.mods }}</span>
+            </div>
+            <p class="dlg-hint">
+              archive 索引里只存 64 位哈希、不存路径，所以这里显示哈希；同一哈希即同一资源。
+            </p>
+          </div>
+
+          <div class="dlg-foot">
+            <button class="btn ghost" type="button" @click="conflictsOpen = false">关闭</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
 
     <!-- 设置抽屉 -->
     <Teleport to="body">
@@ -340,6 +595,151 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.drift-bar {
+  padding: 8px 12px;
+  border-radius: var(--ck-radius-m);
+  background: color-mix(in srgb, var(--ck-warning, #b6861f) 14%, transparent);
+  color: var(--ck-warning, #b6861f);
+  font-size: 11px;
+  line-height: 1.6;
+}
+.dlg.wide {
+  width: 560px;
+}
+.install-sum {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+.roots {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow-y: auto;
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-m);
+  padding: 8px 10px;
+}
+.root-row {
+  display: flex;
+  gap: 10px;
+  font-size: 11px;
+}
+.root-row code {
+  min-width: 84px;
+  color: var(--ck-on-surface);
+}
+.warn-line {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--ck-warning, #b6861f);
+}
+.conf-tabs {
+  display: flex;
+  gap: 8px;
+}
+.conf-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.conf-title {
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+}
+.conf-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+}
+.conf-rel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ck-on-surface);
+}
+.chain {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 55%;
+}
+.chain .pill {
+  font-size: 10px;
+}
+.chain .pill.win {
+  background: color-mix(in srgb, var(--ck-success, #2f9e6b) 18%, transparent);
+  color: var(--ck-success, #2f9e6b);
+}
+.arrow {
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
+}
+.d-sub {
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+  margin-top: 2px;
+}
+.tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 200px;
+  overflow-y: auto;
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-m);
+  padding: 6px 8px;
+  font-size: 10px;
+}
+.tree-row {
+  display: flex;
+  gap: 8px;
+}
+.tree-rel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ck-on-surface);
+  user-select: text;
+}
+.tree-size {
+  color: var(--ck-on-surface-3);
+  flex: none;
+}
+.tree-more {
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
+}
+.badge-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  margin-left: 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ck-warning, #b6861f) 18%, transparent);
+  color: var(--ck-warning, #b6861f);
+  font-size: 9px;
+  font-weight: 600;
+}
+.mini.danger {
+  color: var(--ck-danger);
+  border-color: color-mix(in srgb, var(--ck-danger) 40%, transparent);
+}
 .mods-page {
   display: flex;
   flex-direction: column;

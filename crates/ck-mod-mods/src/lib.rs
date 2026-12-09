@@ -8,6 +8,10 @@
 //!    不做「先写后覆盖」——那样分不清「我们覆盖的」和「用户自己放的文件」，卸载就会误删。
 //! 3. **硬链接要求同卷**，跨盘（EXDEV）自动降级为复制，并在结果里明说降级了几个。
 
+pub mod archive;
+pub mod engine;
+
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -80,7 +84,23 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         detail TEXT NOT NULL DEFAULT ''
     );
     "#,
-)];
+    ),
+    (
+        2,
+        // v1 里这列叫 hash_sha1，但实际存的是 FNV-1a 64 指纹（只用于漂移检测），改名对得上
+        "ALTER TABLE mods_file RENAME COLUMN hash_sha1 TO content_hash;",
+    ),
+    (
+        3,
+        // 部署记录：清场时只能删「我们部署过的」，否则首次部署会把游戏原文件删掉（踩过）
+        "CREATE TABLE IF NOT EXISTS mods_deployed (
+            rel_path TEXT PRIMARY KEY,
+            mod_id   TEXT NOT NULL,
+            kind     TEXT NOT NULL DEFAULT '',
+            at       INTEGER NOT NULL DEFAULT 0
+        );",
+    ),
+];
 
 fn now_millis() -> i64 {
     std::time::SystemTime::now()
@@ -295,6 +315,8 @@ impl ModsHandle {
     // ---------------- MOD 列表 ----------------
 
     fn mod_list(&self) -> Result<Value, KernelError> {
+        // 覆盖计数来自部署计划；游戏目录没设时不算（返回全 0，不报错）
+        let counts = self.plan().map(|p| p.mod_counts()).unwrap_or_default();
         let rows = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -319,7 +341,7 @@ impl ModsHandle {
                         "installKind": r.get::<_, String>(10)?,
                         "fileCount": r.get::<_, i64>(11)?,
                         "bytes": r.get::<_, i64>(12)?,
-                        // 冲突计数在 M2 的部署引擎里算；先给 0 让 UI 契约稳定
+                        // 覆盖/被覆盖：来自部署计划（同一路径上的候选数）
                         "overwrites": 0,
                         "overwrittenBy": 0,
                     }))
@@ -329,7 +351,20 @@ impl ModsHandle {
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(rows)
         })?;
-        Ok(json!({ "items": rows }))
+
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(|mut it| {
+                if let Some(id) = it["id"].as_str() {
+                    if let Some((over, by)) = counts.get(id) {
+                        it["overwrites"] = json!(over);
+                        it["overwrittenBy"] = json!(by);
+                    }
+                }
+                it
+            })
+            .collect();
+        Ok(json!({ "items": items }))
     }
 
     /// 空 MOD 占位：给手改文件留容器，或占住优先级挡位
@@ -403,6 +438,523 @@ impl ModsHandle {
         })?;
         self.changed("reorder");
         Ok(json!({ "ok": true, "count": ids.len() }))
+    }
+
+    // ---------------- 安装 / 部署 / 卸载 ----------------
+
+    fn dirs(&self) -> Result<(PathBuf, PathBuf), KernelError> {
+        let s = self.settings_get();
+        let game = s["gameDir"].as_str().unwrap_or("").to_string();
+        if game.is_empty() {
+            return Err(KernelError::Module(
+                "还没设置游戏目录：MOD 设置里选 Cyberpunk 2077 的根目录".into(),
+            ));
+        }
+        let game = PathBuf::from(game);
+        if !game.exists() {
+            return Err(KernelError::Module(format!("游戏目录不存在：{}", game.display())));
+        }
+        let mods = PathBuf::from(s["modsDir"].as_str().unwrap_or(""));
+        std::fs::create_dir_all(&mods)
+            .map_err(|e| KernelError::Module(format!("创建 MOD 库失败：{e}")))?;
+        Ok((game, mods))
+    }
+
+    fn backup_root(&self) -> PathBuf {
+        self.data_dir.join("backups")
+    }
+
+    /// 安装预览：只读压缩包，不落盘
+    fn install_inspect(&self, args: &Value) -> Result<Value, KernelError> {
+        let path = str_arg(args, "path")?;
+        let (files, wrapper) = engine::inspect_zip(Path::new(&path))?;
+        let mut roots: BTreeMap<String, (u32, u64)> = BTreeMap::new();
+        for f in &files {
+            let root = f.rel.split('/').next().unwrap_or("").to_lowercase();
+            let e = roots.entry(root).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += f.size;
+        }
+        Ok(json!({
+            "files": files.len(),
+            "bytes": files.iter().map(|f| f.size).sum::<u64>(),
+            "wrapper": wrapper,
+            "roots": roots.into_iter().map(|(k, (n, b))| json!({ "root": k, "files": n, "bytes": b })).collect::<Vec<_>>(),
+            "sample": files.iter().take(12).map(|f| f.rel.clone()).collect::<Vec<_>>(),
+            "unknownRoot": files.iter().any(|f| {
+                let r = f.rel.split('/').next().unwrap_or("").to_lowercase();
+                !engine::KNOWN_ROOTS.contains(&r.as_str())
+            }),
+        }))
+    }
+
+    fn install_zip(&self, args: &Value) -> Result<Value, KernelError> {
+        let path = str_arg(args, "path")?;
+        let (game, mods_dir) = self.dirs()?;
+        let _ = game;
+        let (files, wrapper) = engine::inspect_zip(Path::new(&path))?;
+        if files.is_empty() {
+            return Err(KernelError::Module("压缩包里没有文件".into()));
+        }
+        let id = new_id("mod");
+        let name = opt_str(args, "name")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                Path::new(&path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "未命名 MOD".into())
+            });
+        let category = opt_str(args, "categoryId").filter(|s| !s.is_empty());
+        let staging = mods_dir.join("mods").join(&id);
+        let extracted = engine::extract_zip(Path::new(&path), &staging, wrapper.as_deref())?;
+        let bytes: u64 = extracted.iter().map(|f| f.size).sum();
+
+        // 解析包内 .archive 的资源哈希（资源级冲突要靠它）
+        let mut resources = 0usize;
+        let mut archives = 0usize;
+        for f in &extracted {
+            let lower = f.rel.to_lowercase();
+            if !lower.ends_with(".archive") {
+                continue;
+            }
+            match archive::read_info(&staging.join(&f.rel)) {
+                Ok(info) => {
+                    archives += 1;
+                    resources += info.hashes.len();
+                    self.db.with_conn(|conn| {
+                        for h in &info.hashes {
+                            conn.execute(
+                                "INSERT OR IGNORE INTO mods_archive_entry (mod_id, archive_rel, res_hash) VALUES (?1,?2,?3)",
+                                params![id, f.rel, h],
+                            )
+                            .map_err(|e| KernelError::Db(e.to_string()))?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                Err(e) => {
+                    // 解析不了不能挡住安装，但要让用户知道这一条不会参与资源级冲突
+                    self.log_deploy("install-warn", false, &format!("{}: {e}", f.rel));
+                }
+            }
+        }
+
+        let now = now_millis();
+        // ⚠ 不能在 with_conn 闭包里再调 settings_get()：它要拿同一把锁，会死锁（这里踩过）
+        let install_kind = self.settings_get()["installKind"]
+            .as_str()
+            .unwrap_or(DEPLOY_HARDLINK)
+            .to_string();
+        let staging_str = staging.to_string_lossy().to_string();
+        self.db.with_conn(|conn| {
+            let priority: i64 = conn
+                .query_row("SELECT COALESCE(MAX(priority), 0) + 1 FROM mods_item", [], |r| r.get(0))
+                .unwrap_or(1);
+            conn.execute(
+                "INSERT INTO mods_item (id, name, category_id, empty, priority, install_kind,
+                    staging_dir, file_count, bytes, created_at, updated_at)
+                 VALUES (?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?9)",
+                params![
+                    id,
+                    name,
+                    category,
+                    priority,
+                    install_kind,
+                    staging_str,
+                    extracted.len() as i64,
+                    bytes as i64,
+                    now
+                ],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            for f in &extracted {
+                conn.execute(
+                    "INSERT OR REPLACE INTO mods_file (mod_id, rel_path, content_hash, size) VALUES (?1,?2,?3,?4)",
+                    params![id, f.rel, f.hash, f.size as i64],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            Ok(())
+        })?;
+        self.changed("install");
+        Ok(json!({
+            "id": id, "name": name, "files": extracted.len(), "bytes": bytes,
+            "archives": archives, "resources": resources, "wrapper": wrapper,
+        }))
+    }
+
+    /// 部署计划（不落盘）：UI 的「覆盖 / 被覆盖」与冲突中心都基于它
+    fn plan(&self) -> Result<engine::Plan, KernelError> {
+        let (_game, mods_dir) = self.dirs()?;
+        let rows = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT f.rel_path, f.content_hash, f.size, m.id, m.name, m.priority, m.staging_dir
+                     FROM mods_file f JOIN mods_item m ON m.id = f.mod_id
+                     WHERE m.enabled = 1
+                     ORDER BY m.priority, f.rel_path",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+
+        let mut plan = engine::Plan {
+            targets: BTreeMap::new(),
+        };
+        for (rel, hash, size, mod_id, mod_name, priority, staging) in rows {
+            let src = if staging.is_empty() {
+                mods_dir.join("mods").join(&mod_id).join(&rel)
+            } else {
+                PathBuf::from(staging).join(&rel)
+            };
+            plan.targets.entry(rel).or_default().push(engine::Candidate {
+                mod_id,
+                mod_name,
+                priority,
+                src,
+                size: size as u64,
+                hash,
+            });
+        }
+        for cands in plan.targets.values_mut() {
+            cands.sort_by_key(|c| c.priority);
+        }
+        Ok(plan)
+    }
+
+    /// 清除部署：删掉清单里所有文件 + 还原被覆盖的原文件
+    fn purge(&self) -> Result<Value, KernelError> {
+        let (game, _mods) = self.dirs()?;
+        let paths = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT rel_path FROM mods_deployed")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+
+        let mut removed = 0u32;
+        for rel in &paths {
+            let target = game.join(rel);
+            if target.is_file() {
+                if std::fs::remove_file(&target).is_ok() {
+                    removed += 1;
+                }
+                // 顺手清掉可能留下的空目录（遇到非空即停）
+                let mut dir = target.parent().map(|p| p.to_path_buf());
+                while let Some(d) = dir {
+                    if d == game || std::fs::remove_dir(&d).is_err() {
+                        break;
+                    }
+                    dir = d.parent().map(|p| p.to_path_buf());
+                }
+            }
+        }
+
+        let restored = self.restore_backups(&game)?;
+        let _ = self.db.with_conn(|conn| {
+            conn.execute("DELETE FROM mods_deployed", [])
+                .map_err(|e| KernelError::Db(e.to_string()))
+        });
+        Ok(json!({ "removed": removed, "restored": restored }))
+    }
+
+    fn restore_backups(&self, game: &Path) -> Result<u32, KernelError> {
+        let root = self.backup_root();
+        if !root.exists() {
+            return Ok(0);
+        }
+        let mut restored = 0u32;
+        let mut stack = vec![root.clone()];
+        let mut files = Vec::new();
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    files.push(p);
+                }
+            }
+        }
+        for f in files {
+            let Ok(rel) = f.strip_prefix(&root) else { continue };
+            let target = game.join(rel);
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&f, &target).is_ok() {
+                let _ = std::fs::remove_file(&f);
+                restored += 1;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(restored)
+    }
+
+    /// 部署：先 purge（保证从干净状态开始），再只给赢家落盘
+    fn deploy(&self) -> Result<Value, KernelError> {
+        let (game, _mods) = self.dirs()?;
+        let purged = self.purge()?;
+        let plan = self.plan()?;
+
+        let mut linked = 0u32;
+        let mut copied = 0u32;
+        let mut downgraded = 0u32;
+        let mut backed_up = 0u32;
+        let mut failed = 0u32;
+
+        for (rel, winner) in plan.winners() {
+            let target = game.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| KernelError::Module(format!("创建目录失败：{e}")))?;
+            }
+            // 目标已存在（游戏原文件或别的来源）→ 先备份再覆盖
+            if target.exists() {
+                let backup = self.backup_root().join(rel);
+                if !backup.exists() {
+                    if let Some(parent) = backup.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::copy(&target, &backup).is_ok() {
+                        backed_up += 1;
+                    }
+                }
+                let _ = std::fs::remove_file(&target);
+            }
+            let kind = match std::fs::hard_link(&winner.src, &target) {
+                Ok(_) => {
+                    linked += 1;
+                    "hardlink"
+                }
+                Err(_) => {
+                    // 跨盘（EXDEV）或文件系统不支持硬链接 → 降级复制
+                    if std::fs::copy(&winner.src, &target).is_ok() {
+                        copied += 1;
+                        downgraded += 1;
+                        "copy"
+                    } else {
+                        failed += 1;
+                        continue;
+                    }
+                }
+            };
+            let _ = self.db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO mods_deployed (rel_path, mod_id, kind, at) VALUES (?1,?2,?3,?4)",
+                    params![rel, winner.mod_id, kind, now_millis()],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+            });
+        }
+
+        let conflicts = plan.conflicts().count() as u32;
+        let detail = format!(
+            "linked={linked} copied={copied} downgraded={downgraded} backup={backed_up} conflicts={conflicts} failed={failed}"
+        );
+        self.log_deploy("deploy", failed == 0, &detail);
+        self.changed("deploy");
+        Ok(json!({
+            "linked": linked, "copied": copied, "downgraded": downgraded,
+            "backedUp": backed_up, "conflicts": conflicts, "failed": failed,
+            "purged": purged,
+        }))
+    }
+
+    fn undeploy(&self) -> Result<Value, KernelError> {
+        let out = self.purge()?;
+        self.log_deploy("undeploy", true, &out.to_string());
+        self.changed("undeploy");
+        Ok(out)
+    }
+
+    /// 卸载：删文件 → 删清单 → 删 staging → 重新部署（让别的 MOD 接回它覆盖的路径）
+    fn uninstall(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let (_game, _mods) = self.dirs()?;
+        let staging: Option<String> = self.db.with_conn(|conn| {
+            let s = conn
+                .query_row("SELECT staging_dir FROM mods_item WHERE id=?1", params![id], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(s)
+        })?;
+
+        // 先把整个部署清掉（保证不留残渣），再删这一条的记录，最后重部署剩下的
+        let purged = self.purge()?;
+        self.db.with_conn(|conn| {
+            conn.execute("DELETE FROM mods_file WHERE mod_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_archive_entry WHERE mod_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_item WHERE id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        if let Some(dir) = staging.filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(dir);
+            // 只删 MOD 库里自己的目录，别误删用户别处的东西
+            if p.exists() && p.to_string_lossy().contains("mods") {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+        let redeploy = self.deploy()?;
+        self.changed("uninstall");
+        Ok(json!({ "purged": purged, "redeploy": redeploy }))
+    }
+
+    /// 漂移：清单里应该是我们的文件，现在还在不在、内容对不对
+    fn drift(&self) -> Result<Value, KernelError> {
+        let (game, _mods) = self.dirs()?;
+        let plan = self.plan()?;
+        let mut missing = 0u32;
+        let mut changed = 0u32;
+        let mut samples = Vec::new();
+        let mut ok = 0u32;
+        for (rel, w) in plan.winners() {
+            let target = game.join(rel);
+            if !target.exists() {
+                missing += 1;
+                if samples.len() < 8 {
+                    samples.push(json!({ "rel": rel, "state": "missing" }));
+                }
+                continue;
+            }
+            let size_ok = std::fs::metadata(&target).map(|m| m.len() == w.size).unwrap_or(false);
+            let hash_ok = size_ok
+                && engine::fnv_file(&target).map(|h| format!("{h:016x}") == w.hash).unwrap_or(false);
+            if hash_ok {
+                ok += 1;
+            } else {
+                changed += 1;
+                if samples.len() < 8 {
+                    samples.push(json!({ "rel": rel, "state": "modified" }));
+                }
+            }
+        }
+        Ok(json!({
+            "ok": ok, "missing": missing, "modified": changed,
+            "drifted": missing + changed, "samples": samples,
+        }))
+    }
+
+    /// 冲突：路径级（两个 MOD 落到同一路径）+ 资源级（archive 里同一资源哈希）
+    fn conflicts(&self) -> Result<Value, KernelError> {
+        let plan = self.plan()?;
+        let path_side: Vec<Value> = plan
+            .conflicts()
+            .take(200)
+            .map(|(rel, cands)| {
+                json!({
+                    "rel": rel,
+                    "chain": cands.iter().map(|c| json!({
+                        "modId": c.mod_id, "name": c.mod_name, "priority": c.priority
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let path_total = plan.conflicts().count();
+
+        let res_rows = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e.res_hash, COUNT(DISTINCT e.mod_id) AS n,
+                            GROUP_CONCAT(DISTINCT m.name) AS names
+                     FROM mods_archive_entry e JOIN mods_item m ON m.id = e.mod_id
+                     GROUP BY e.res_hash HAVING n > 1
+                     ORDER BY n DESC LIMIT 200",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "hash": r.get::<_, String>(0)?,
+                        "count": r.get::<_, i64>(1)?,
+                        "mods": r.get::<_, Option<String>>(2)?,
+                    }))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        let res_total: i64 = self
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM (SELECT res_hash FROM mods_archive_entry
+                       GROUP BY res_hash HAVING COUNT(DISTINCT mod_id) > 1)",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+            })
+            .unwrap_or(0);
+
+        Ok(json!({
+            "pathLevel": { "total": path_total, "items": path_side },
+            "resourceLevel": { "total": res_total, "items": res_rows },
+        }))
+    }
+
+    /// 文件树：详情区预览用
+    fn file_tree(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let rows = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT rel_path, size FROM mods_file WHERE mod_id=?1 ORDER BY rel_path")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    Ok(json!({ "rel": r.get::<_, String>(0)?, "size": r.get::<_, i64>(1)? }))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        Ok(json!({ "items": rows }))
+    }
+
+    fn log_deploy(&self, kind: &str, ok: bool, detail: &str) {
+        let detail: String = detail.chars().take(500).collect();
+        let _ = self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mods_deploy_log (at, kind, ok, detail) VALUES (?1,?2,?3,?4)",
+                params![now_millis(), kind, i64::from(ok), detail],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM mods_deploy_log WHERE id NOT IN (SELECT id FROM mods_deploy_log ORDER BY id DESC LIMIT 50)",
+                [],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        });
     }
 
     /// 删除：M1 只允许删空 MOD（有文件的要走 M2 的卸载流程，否则会留残渣）
@@ -555,6 +1107,38 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.mod_remove(&args)
             }),
+            wrap("install_inspect", {
+                let h = self.handle.clone();
+                move |args| h.install_inspect(&args)
+            }),
+            wrap("install_zip", {
+                let h = self.handle.clone();
+                move |args| h.install_zip(&args)
+            }),
+            wrap("deploy", {
+                let h = self.handle.clone();
+                move |_| h.deploy()
+            }),
+            wrap("undeploy", {
+                let h = self.handle.clone();
+                move |_| h.undeploy()
+            }),
+            wrap("uninstall", {
+                let h = self.handle.clone();
+                move |args| h.uninstall(&args)
+            }),
+            wrap("drift", {
+                let h = self.handle.clone();
+                move |_| h.drift()
+            }),
+            wrap("conflicts", {
+                let h = self.handle.clone();
+                move |_| h.conflicts()
+            }),
+            wrap("file_tree", {
+                let h = self.handle.clone();
+                move |args| h.file_tree(&args)
+            }),
         ]
     }
 }
@@ -651,6 +1235,234 @@ mod tests {
         assert!(list["items"][0]["categoryId"].is_null());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 造一个最小的真 archive（字段顺序与 WolvenKit 一致），供安装流程解析
+    fn write_synth_archive(path: &std::path::Path, hashes: &[u64]) {
+        const MAGIC: u32 = 0x5241_4452;
+        const ENTRY: usize = 56;
+        let n = hashes.len() as u32;
+        let idx_size = 28 + hashes.len() * ENTRY;
+        let mut b = Vec::new();
+        b.extend_from_slice(&MAGIC.to_le_bytes());
+        b.extend_from_slice(&12u32.to_le_bytes());
+        b.extend_from_slice(&40u64.to_le_bytes());
+        b.extend_from_slice(&(idx_size as u32).to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&((idx_size - 8) as u32).to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&n.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        for h in hashes {
+            b.extend_from_slice(&h.to_le_bytes());
+            b.extend_from_slice(&0i64.to_le_bytes());
+            for _ in 0..5 {
+                b.extend_from_slice(&0u32.to_le_bytes());
+            }
+            b.extend_from_slice(&[0u8; 20]);
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// 造一个 MOD 压缩包：files = [(zip 内路径, 内容)]
+    fn make_zip(path: &std::path::Path, files: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let f = std::fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts: zip::write::FileOptions<()> =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, body) in files {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(body).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    fn setup_with_game(tag: &str) -> (Arc<KernelDb>, ModuleRegistry, PathBuf, PathBuf) {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("ck-mods-game-{tag}-{}-{n}", std::process::id()));
+        let game = base.join("game");
+        let store = base.join("store");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(base.join("data")).unwrap();
+
+        let db = Arc::new(KernelDb::open_in_memory().unwrap());
+        let bus = Arc::new(EventBus::new());
+        let mut registry = ModuleRegistry::new();
+        registry.register(Arc::new(ModsModule::new(db.clone(), bus, base.join("data"))));
+        registry.migrate_all(&db).unwrap();
+        call(
+            &db,
+            &registry,
+            "settings_set",
+            json!({ "gameDir": game.to_string_lossy(), "modsDir": store.to_string_lossy() }),
+        )
+        .unwrap();
+        (db, registry, game, base)
+    }
+
+    /// 端到端：装 → 部署（含覆盖备份）→ 冲突 → 漂移 → 卸载（原文件还原）
+    #[test]
+    fn install_deploy_conflict_drift_uninstall() {
+        let (db, reg, game, base) = setup_with_game("e2e");
+
+        // 游戏里已有一个原文件，稍后会被 MOD 覆盖，卸载后必须还原
+        std::fs::create_dir_all(game.join("r6/scripts")).unwrap();
+        std::fs::write(game.join("r6/scripts/vanilla.reds"), b"ORIGINAL").unwrap();
+
+        // 两个 MOD 都提供 r6/scripts/shared.reds → 路径级冲突
+        let zip_a = base.join("a.zip");
+        make_zip(
+            &zip_a,
+            &[
+                ("r6/scripts/shared.reds", b"FROM-A"),
+                ("r6/scripts/vanilla.reds", b"OVERRIDDEN-BY-A"),
+                ("r6/tweaks/a.yaml", b"a: 1"),
+            ],
+        );
+        let zip_b = base.join("b.zip");
+        make_zip(&zip_b, &[("r6/scripts/shared.reds", b"FROM-B")]);
+
+        // 预览：应识别出 3 个文件、无 wrapper
+        let insp = call(&db, &reg, "install_inspect", json!({ "path": zip_a.to_string_lossy() }))
+            .unwrap();
+        assert_eq!(insp["files"], 3);
+        assert!(insp["wrapper"].is_null());
+        assert_eq!(insp["unknownRoot"], false, "r6 是已知根");
+
+        let a = call(&db, &reg, "install_zip", json!({ "path": zip_a.to_string_lossy(), "name": "A" }))
+            .unwrap();
+        let b = call(&db, &reg, "install_zip", json!({ "path": zip_b.to_string_lossy(), "name": "B" }))
+            .unwrap();
+        assert_eq!(a["files"], 3);
+        assert_eq!(b["files"], 1);
+
+        // 部署：A 的 priority 更小（先装）→ A 赢 shared.reds
+        let dep = call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(dep["failed"], 0);
+        assert!(dep["conflicts"].as_u64().unwrap() >= 1, "应报出路径级冲突");
+        assert!(
+            std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap() == "FROM-A",
+            "优先级高的 MOD 胜出"
+        );
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/vanilla.reds")).unwrap(),
+            "OVERRIDDEN-BY-A"
+        );
+        assert!(dep["backedUp"].as_u64().unwrap() >= 1, "覆盖原文件必须备份");
+
+        // 漂移：刚部署完应无漂移
+        let d0 = call(&db, &reg, "drift", json!({})).unwrap();
+        assert_eq!(d0["drifted"], 0, "{d0}");
+
+        // 人为破坏一个文件（模拟 Steam 校验/手改）→ 漂移能发现
+        std::fs::write(game.join("r6/scripts/shared.reds"), b"TAMPERED").unwrap();
+        let d1 = call(&db, &reg, "drift", json!({})).unwrap();
+        assert_eq!(d1["modified"], 1, "{d1}");
+
+        // 冲突：路径级 + 资源级接口都要有结构
+        let c = call(&db, &reg, "conflicts", json!({})).unwrap();
+        assert!(c["pathLevel"]["total"].as_u64().unwrap() >= 1);
+        assert!(c["resourceLevel"]["items"].is_array());
+
+        // 卸载 A（胜者）→ B 接管 shared.reds，vanilla.reds 还原成 ORIGINAL
+        let ida = a["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "uninstall", json!({ "id": ida })).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
+            "FROM-B",
+            "胜者卸载后应由次优接回"
+        );
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/vanilla.reds")).unwrap(),
+            "ORIGINAL",
+            "被覆盖的原文件必须还原"
+        );
+        assert!(!game.join("r6/tweaks/a.yaml").exists(), "A 独有的文件应被清掉");
+
+        // 全部卸载 → 部署清空，游戏目录回到原样
+        let idb = b["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "uninstall", json!({ "id": idb })).unwrap();
+        assert!(!game.join("r6/scripts/shared.reds").exists());
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/vanilla.reds")).unwrap(),
+            "ORIGINAL"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 包内 .archive 的资源哈希要入库，资源级冲突才有数据可用
+    #[test]
+    fn install_records_archive_resources() {
+        let (db, reg, _game, base) = setup_with_game("arch");
+        let arc = base.join("x.archive");
+        write_synth_archive(&arc, &[0xaaaa, 0xbbbb]);
+        let zip_path = base.join("m.zip");
+        let arc_bytes = std::fs::read(&arc).unwrap();
+        make_zip(&zip_path, &[("archive/pc/mod/x.archive", arc_bytes.as_slice())]);
+
+        let out = call(&db, &reg, "install_zip", json!({ "path": zip_path.to_string_lossy() }))
+            .unwrap();
+        assert_eq!(out["archives"], 1);
+        assert_eq!(out["resources"], 2);
+
+        // 第二个 MOD 带同一个资源哈希 → 资源级冲突
+        let zip2 = base.join("m2.zip");
+        make_zip(&zip2, &[("archive/pc/mod/y.archive", arc_bytes.as_slice())]);
+        call(&db, &reg, "install_zip", json!({ "path": zip2.to_string_lossy() })).unwrap();
+
+        let c = call(&db, &reg, "conflicts", json!({})).unwrap();
+        assert_eq!(c["resourceLevel"]["total"], 2, "两个资源都撞上了：{c}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 真实 MOD 包走一遍安装→部署→卸载（CI 上没有样本时自动跳过）
+    /// 运行：CK_MOD_ZIP=/path/to/mod.zip cargo test -p ck-mod-mods real_mod -- --nocapture
+    #[test]
+    fn real_mod_roundtrip_if_present() {
+        let Ok(zip_path) = std::env::var("CK_MOD_ZIP") else {
+            return;
+        };
+        let (db, reg, game, base) = setup_with_game("real");
+
+        let insp = call(&db, &reg, "install_inspect", json!({ "path": zip_path })).unwrap();
+        println!("预览：{} 个文件 · wrapper={:?} · roots={}", insp["files"], insp["wrapper"], insp["roots"]);
+        assert!(insp["files"].as_u64().unwrap() > 0);
+
+        let out = call(&db, &reg, "install_zip", json!({ "path": zip_path })).unwrap();
+        println!(
+            "安装：files={} archives={} resources={}",
+            out["files"], out["archives"], out["resources"]
+        );
+        assert_eq!(out["archives"], 1, "真实包里有 1 个 .archive");
+        assert!(out["resources"].as_u64().unwrap() >= 1, "应解析出资源哈希");
+
+        let dep = call(&db, &reg, "deploy", json!({})).unwrap();
+        println!("部署：{dep}");
+        assert_eq!(dep["failed"], 0);
+        assert!(
+            game.join("archive/pc/mod/ImmersiveDoorOpening.archive").exists(),
+            "archive 应被部署到游戏目录"
+        );
+
+        let d = call(&db, &reg, "drift", json!({})).unwrap();
+        assert_eq!(d["drifted"], 0, "{d}");
+
+        // 卸载后游戏目录不该留任何 MOD 文件
+        let id = out["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "uninstall", json!({ "id": id })).unwrap();
+        assert!(!game.join("archive/pc/mod/ImmersiveDoorOpening.archive").exists());
+        assert!(!game.join("r6/tweaks/ImmersiveDoorOpening/ImmersiveDoorOpening.yaml").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
