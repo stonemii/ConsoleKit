@@ -684,7 +684,10 @@ function kb(n: number): string {
           </div>
 
           <div class="center-block">
-            <div class="block-title">Profile（启用集合 + 优先级快照）</div>
+            <div class="block-title">
+              Profile（启用集合 + 优先级快照）
+              <span class="muted">· 仅 {{ store.settings?.gameName }}，各游戏分开存</span>
+            </div>
             <div class="prof-row">
               <input
                 v-model="profDraft"

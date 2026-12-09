@@ -228,9 +228,8 @@ pub struct GameProfile {
 | 加载顺序 | 只对 `load_order = ModlistTxt` 的游戏生成；其它游戏明确返回「不支持」而不是静默写个文件 |
 | 前置体检 | 完全由 `frameworks` 描述驱动；通用档为空 |
 
+| Profile | `mods_profile.game_id`：列表只显示当前游戏的；跨游戏应用会被拒绝（否则会把 A 游戏的启用状态套到 B 上）；存快照时只收录当前游戏的 MOD |
+
 ### 已知边界
 
-- Profile（启用集合快照）暂未按游戏分区：`mods_profile_item` 靠 mod id 唯一性隐式隔离，
-  切换游戏后同一 Profile 里另一款游戏的条目不会生效（因为 id 对不上），但列表里仍会显示
-  「启用 N」的合计。要彻底分区需要再给 profile 加 game_id（v2）。
 - `generic` 档不做 archive 解析（`.archive` 是 REDengine 的容器），它的资源级冲突恒为 0。

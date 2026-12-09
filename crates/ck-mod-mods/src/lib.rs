@@ -122,6 +122,12 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         6,
         "ALTER TABLE mods_deployed ADD COLUMN game_id TEXT NOT NULL DEFAULT 'cyberpunk2077';",
     ),
+    (
+        7,
+        // Profile 按游戏分区：一款游戏的「画质档」不该出现在另一款游戏的列表里
+        "ALTER TABLE mods_profile ADD COLUMN game_id TEXT NOT NULL DEFAULT 'cyberpunk2077';
+         CREATE INDEX IF NOT EXISTS idx_mods_profile_game ON mods_profile(game_id);",
+    ),
 ];
 
 fn now_millis() -> i64 {
@@ -774,16 +780,17 @@ impl ModsHandle {
     // ---------------- Profile（M5） ----------------
 
     fn profile_list(&self) -> Result<Value, KernelError> {
+        let gid = self.active_game().id;
         let rows = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT p.id, p.name, p.created_at,
                             (SELECT COUNT(*) FROM mods_profile_item i WHERE i.profile_id = p.id AND i.enabled = 1) AS n
-                     FROM mods_profile p ORDER BY p.created_at",
+                     FROM mods_profile p WHERE p.game_id = ?1 ORDER BY p.created_at",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
-                .query_map([], |r| {
+                .query_map([gid], |r| {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "name": r.get::<_, String>(1)?,
@@ -806,16 +813,18 @@ impl ModsHandle {
             return Err(KernelError::Module("Profile 名不能为空".into()));
         }
         let id = new_id("prof");
+        let gid = self.active_game().id;
         self.db.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO mods_profile (id, name, created_at) VALUES (?1,?2,?3)",
-                params![id, name, now_millis()],
+                "INSERT INTO mods_profile (id, name, created_at, game_id) VALUES (?1,?2,?3,?4)",
+                params![id, name, now_millis(), gid],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
+            // 只快照当前游戏的 MOD，免得别的游戏的条目混进来
             conn.execute(
                 "INSERT OR REPLACE INTO mods_profile_item (profile_id, mod_id, enabled, priority)
-                 SELECT ?1, id, enabled, priority FROM mods_item",
-                params![id],
+                 SELECT ?1, id, enabled, priority FROM mods_item WHERE game_id = ?2",
+                params![id, gid],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(())
@@ -827,6 +836,24 @@ impl ModsHandle {
     /// 应用 Profile：覆盖当前启用集合与优先级
     fn profile_apply(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
+        let gid = self.active_game().id;
+        // 跨游戏应用 Profile 会串味：先确认它属于当前游戏
+        let owned: i64 = self
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM mods_profile WHERE id=?1 AND game_id=?2",
+                    params![id, gid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+            })
+            .unwrap_or(0);
+        if owned == 0 {
+            return Err(KernelError::Module(
+                "这个 Profile 属于另一款游戏，切换游戏后再应用".into(),
+            ));
+        }
         let n = self.db.with_conn(|conn| {
             conn.execute("BEGIN IMMEDIATE", [])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -835,8 +862,9 @@ impl ModsHandle {
                     "UPDATE mods_item SET
                        enabled = COALESCE((SELECT enabled FROM mods_profile_item WHERE profile_id=?1 AND mod_id=mods_item.id), 0),
                        priority = COALESCE((SELECT priority FROM mods_profile_item WHERE profile_id=?1 AND mod_id=mods_item.id), mods_item.priority)
-                     WHERE EXISTS (SELECT 1 FROM mods_profile_item WHERE profile_id=?1 AND mod_id=mods_item.id)",
-                    params![id],
+                     WHERE game_id = ?2
+                       AND EXISTS (SELECT 1 FROM mods_profile_item WHERE profile_id=?1 AND mod_id=mods_item.id)",
+                    params![id, gid],
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             conn.execute("COMMIT", [])
@@ -2153,6 +2181,57 @@ mod tests {
         assert_eq!(fw["items"].as_array().unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Profile 按游戏分区：别的游戏的 Profile 不该出现，也不该能应用
+    #[test]
+    fn profiles_are_scoped_per_game() {
+        let (db, reg, game, base) = setup_with_game("prof-game");
+        // 赛博朋克：建两条 MOD 和一个 Profile
+        let a = call(&db, &reg, "mod_create_empty", json!({ "name": "CP 的 A" })).unwrap();
+        let p = call(&db, &reg, "profile_save", json!({ "name": "CP 画质档" })).unwrap();
+        let pid = p["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            call(&db, &reg, "profile_list", json!({})).unwrap()["items"].as_array().unwrap().len(),
+            1
+        );
+
+        // 切到通用游戏：Profile 列表应为空
+        call(&db, &reg, "settings_set", json!({ "gameId": "generic" })).unwrap();
+        call(&db, &reg, "settings_set", json!({ "gameDir": game.to_string_lossy() })).unwrap();
+        assert_eq!(
+            call(&db, &reg, "profile_list", json!({})).unwrap()["items"].as_array().unwrap().len(),
+            0,
+            "另一款游戏看不到 CP 的 Profile"
+        );
+
+        // 尝试跨游戏应用 → 必须拒绝，而不是把 CP 的启用状态套到通用游戏上
+        let err = call(&db, &reg, "profile_apply", json!({ "id": pid })).unwrap_err();
+        assert!(err.to_string().contains("另一款游戏"), "{err}");
+
+        // 通用游戏里自己存一个 Profile
+        call(&db, &reg, "mod_create_empty", json!({ "name": "通用游戏的 X" })).unwrap();
+        call(&db, &reg, "profile_save", json!({ "name": "通用档" })).unwrap();
+        assert_eq!(
+            call(&db, &reg, "profile_list", json!({})).unwrap()["items"].as_array().unwrap().len(),
+            1
+        );
+
+        // 切回赛博朋克：只有它自己的那个，且条目数仍是 1（没被通用档污染）
+        call(&db, &reg, "settings_set", json!({ "gameId": "cyberpunk2077" })).unwrap();
+        let pl = call(&db, &reg, "profile_list", json!({})).unwrap();
+        let items = pl["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["name"], "CP 画质档");
+        assert_eq!(items[0]["enabledCount"], 1);
+
+        // 应用自己的 Profile 仍然没问题
+        call(&db, &reg, "profile_apply", json!({ "id": pid })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert_eq!(list["items"][0]["name"], "CP 的 A");
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = a;
     }
 
     #[test]
