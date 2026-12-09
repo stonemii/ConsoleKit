@@ -94,12 +94,13 @@ fn boots_with_any_two_modules() {
         assert_eq!(stats.len(), 2);
 
         // 被拔掉的域迁移从未执行：直接查它的表必须失败
-        let excluded_table = match excluded {
-            DomainId::App => "app_items",
-            DomainId::Skill => "skill_items",
-            DomainId::Command => "cmd_items",
-            DomainId::Bookmark => "bm_items",
-            DomainId::Clippings => "clip_items",
+        let excluded_table = match excluded.as_str() {
+            "app" => "app_items",
+            "skill" => "skill_items",
+            "command" => "cmd_items",
+            "bookmark" => "bm_items",
+            "mods" => "mods_item",
+            _ => "clip_items",
         };
         let missing = db.with_conn(|conn| {
             conn.prepare(&format!("SELECT 1 FROM {excluded_table}"))
