@@ -10,14 +10,17 @@
  * - `stats` 由内核特判（`ModuleRegistry::call` 里直接走 `module.stats()`），白名单放行
  * - 后端多注册的命令不报错（可能给命令面板 / 其它模块用），只打印提示
  */
-import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const ROOT = new URL('..', import.meta.url).pathname
+// ⚠ 不能用 URL.pathname：Windows 上会得到 /D:/a/... ，再 join 就成了 D:\D:\a\...
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const KERNEL_SPECIAL = new Set(['stats'])
 
 /** 递归收集某后缀的文件 */
 function walk(dir, exts, out = []) {
+  if (!existsSync(dir)) return out
   for (const name of readdirSync(dir)) {
     if (name === 'node_modules' || name.startsWith('.')) continue
     const p = join(dir, name)
