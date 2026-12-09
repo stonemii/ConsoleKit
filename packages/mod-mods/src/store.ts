@@ -26,6 +26,8 @@ export interface ModRow {
   bytes: number
   overwrites: number
   overwrittenBy: number
+  /** 真正落到游戏目录的文件数（开关生效的可见结果） */
+  deployedFiles: number
 }
 
 export interface CategoryRow {
@@ -245,11 +247,19 @@ export const useModsStore = defineStore('mods', {
       await this.load()
     },
 
+    /** 开关：后端会顺手做增量部署，所以这里必须重新 load 才能看到 deployedFiles 变化 */
     async setEnabled(id: string, enabled: boolean) {
-      await ipc('mods', 'mod_set_enabled', { id, enabled })
-      const it = this.items.find((x) => x.id === id)
-      if (it) it.enabled = enabled
-      this.counts.enabled = this.items.filter((i) => i.enabled).length
+      const r = await ipc<{
+        id: string
+        enabled: boolean
+        sync: {
+          synced: boolean
+          error?: string
+          detail?: { added: number; removed: number; copied: number }
+        }
+      }>('mods', 'mod_set_enabled', { id, enabled })
+      await this.load()
+      return r
     },
 
     /** 拖拽结束调一次，整份顺序写回 */

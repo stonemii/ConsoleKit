@@ -434,14 +434,38 @@ impl ModsHandle {
             Ok(rows)
         })?;
 
+        // 已部署文件数：让「开关是否真的生效」在列表里看得见
+        let gid = self.active_game().id;
+        let deployed: std::collections::HashMap<String, i64> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT mod_id, COUNT(*) FROM mods_deployed WHERE game_id=?1 GROUP BY mod_id",
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
         let items: Vec<Value> = rows
             .into_iter()
             .map(|mut it| {
-                if let Some(id) = it["id"].as_str() {
-                    if let Some((over, by)) = counts.get(id) {
+                // 先拷一份 id 再改 it（否则同时可变/不可变借用）
+                let id = it["id"].as_str().unwrap_or("").to_string();
+                if !id.is_empty() {
+                    if let Some((over, by)) = counts.get(&id) {
                         it["overwrites"] = json!(over);
                         it["overwrittenBy"] = json!(by);
                     }
+                    it["deployedFiles"] = json!(deployed.get(&id).copied().unwrap_or(0));
                 }
                 it
             })
@@ -540,6 +564,10 @@ impl ModsHandle {
         Ok(json!({ "ok": true, "updated": assign.len() - 1 }))
     }
 
+    /// 开关：改状态 **并立刻增量同步部署**。
+    ///
+    /// 只改数据库的话，用户拨了开关游戏里毫无变化——「生效」必须落到文件上。
+    /// 没设游戏目录时只改状态（还没法部署），并在返回里说明。
     fn mod_set_enabled(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
         let enabled = args
@@ -555,7 +583,12 @@ impl ModsHandle {
             Ok(())
         })?;
         self.changed("mod");
-        Ok(json!({ "id": id, "enabled": enabled }))
+
+        let sync = match self.sync_deploy(if enabled { "enable" } else { "disable" }) {
+            Ok(v) => json!({ "synced": true, "detail": v }),
+            Err(e) => json!({ "synced": false, "error": e.to_string() }),
+        };
+        Ok(json!({ "id": id, "enabled": enabled, "sync": sync }))
     }
 
     /// 重排：整份 id 顺序写回（拖拽结束调一次，比逐条 exchange 稳定）
@@ -1094,6 +1127,122 @@ impl ModsHandle {
             cands.sort_by_key(|c| c.priority);
         }
         Ok(plan)
+    }
+
+    /// 增量同步部署：只处理「该有的和现有的」差异。
+    ///
+    /// 与 `deploy()` 的区别：`deploy()` 是全量重建（先清后写），这里只动变化的文件——
+    /// 单条 MOD 开关一次只影响它自己那几十个文件，不必把整个游戏目录重写一遍。
+    fn sync_deploy(&self, reason: &str) -> Result<Value, KernelError> {
+        let (game, _mods) = self.dirs()?;
+        let gid = self.active_game().id;
+        let plan = self.plan()?;
+
+        // 现状：我们部署过哪些路径、归属谁
+        let current = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT rel_path, mod_id FROM mods_deployed WHERE game_id=?1")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        let current: std::collections::HashMap<String, String> = current.into_iter().collect();
+
+        // 期望：每个路径的胜者
+        let desired: Vec<(String, engine::Candidate)> =
+            plan.winners().map(|(rel, w)| (rel.clone(), w.clone())).collect();
+
+        let mut removed = 0u32;
+        let mut added = 0u32;
+        let mut copied = 0u32;
+        let mut failed = 0u32;
+
+        // 1) 先删：不再需要，或换了主人（换主人要重新落盘）
+        for (rel, owner) in &current {
+            let keep = desired
+                .iter()
+                .find(|(r, _)| r == rel)
+                .map(|(_, w)| &w.mod_id == owner)
+                .unwrap_or(false);
+            if keep {
+                continue;
+            }
+            let target = game.join(rel);
+            if target.is_file() && std::fs::remove_file(&target).is_ok() {
+                removed += 1;
+            }
+            let mut dir = target.parent().map(|p| p.to_path_buf());
+            while let Some(d) = dir {
+                if d == game || std::fs::remove_dir(&d).is_err() {
+                    break;
+                }
+                dir = d.parent().map(|p| p.to_path_buf());
+            }
+            let _ = self.db.with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM mods_deployed WHERE rel_path=?1 AND game_id=?2",
+                    params![rel, gid],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+            });
+        }
+
+        // 2) 再补：期望里有、现状没有的
+        for (rel, w) in &desired {
+            if current.get(rel) == Some(&w.mod_id) {
+                continue;
+            }
+            let target = game.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| KernelError::Module(format!("创建目录失败：{e}")))?;
+            }
+            if target.exists() {
+                // 游戏原文件（第一次被覆盖）→ 备份
+                let backup = self.backup_root().join(rel);
+                if !backup.exists() {
+                    if let Some(parent) = backup.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::copy(&target, &backup);
+                }
+                let _ = std::fs::remove_file(&target);
+            }
+            let kind = match std::fs::hard_link(&w.src, &target) {
+                Ok(_) => "hardlink",
+                Err(_) => {
+                    if std::fs::copy(&w.src, &target).is_ok() {
+                        copied += 1;
+                        "copy"
+                    } else {
+                        failed += 1;
+                        continue;
+                    }
+                }
+            };
+            added += 1;
+            let _ = self.db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO mods_deployed (rel_path, mod_id, kind, at, game_id)
+                     VALUES (?1,?2,?3,?4,?5)",
+                    params![rel, w.mod_id, kind, now_millis(), gid],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+            });
+        }
+
+        let load_order = self.write_load_order(&game, &plan)?;
+        let detail = format!("{reason}: +{added} -{removed} copy={copied} failed={failed}");
+        self.log_deploy("sync", failed == 0, &detail);
+        self.changed("deploy");
+        Ok(json!({
+            "added": added, "removed": removed, "copied": copied,
+            "failed": failed, "loadOrder": load_order, "reason": reason,
+        }))
     }
 
     /// 清除部署：删掉清单里所有文件 + 还原被覆盖的原文件
@@ -2232,6 +2381,71 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = a;
+    }
+
+    /// 开关必须真的动文件：停用 → 文件从游戏目录消失且次优接管；启用 → 文件回来
+    #[test]
+    fn toggle_takes_effect_on_disk() {
+        let (db, reg, game, base) = setup_with_game("toggle");
+        let a = base.join("a.zip");
+        make_zip(&a, &[("r6/scripts/shared.reds", b"FROM-A"), ("r6/scripts/only_a.reds", b"A")]);
+        let b = base.join("b.zip");
+        make_zip(&b, &[("r6/scripts/shared.reds", b"FROM-B")]);
+        let ia = call(&db, &reg, "install_zip", json!({ "path": a.to_string_lossy(), "name": "A" }))
+            .unwrap();
+        let ib = call(&db, &reg, "install_zip", json!({ "path": b.to_string_lossy(), "name": "B" }))
+            .unwrap();
+        let ida = ia["id"].as_str().unwrap().to_string();
+        let idb = ib["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(), "FROM-A");
+        assert!(game.join("r6/scripts/only_a.reds").exists());
+
+        // 列表里能看到「已部署几个文件」
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let row_a = list["items"].as_array().unwrap().iter().find(|i| i["id"] == ida.as_str()).unwrap();
+        assert_eq!(row_a["deployedFiles"], 2, "A 的两个文件都赢了（shared 归 A + 它独有的）");
+        let row_b = list["items"].as_array().unwrap().iter().find(|i| i["id"] == idb.as_str()).unwrap();
+        assert_eq!(row_b["deployedFiles"], 0, "B 的 shared 被 A 压住，没有落盘文件");
+
+        // 停用 A → 它的文件全部消失，B 接管 shared
+        let r = call(&db, &reg, "mod_set_enabled", json!({ "id": ida, "enabled": false })).unwrap();
+        assert_eq!(r["sync"]["synced"], true, "{r}");
+        assert!(!game.join("r6/scripts/only_a.reds").exists(), "A 独有的文件应被移除");
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
+            "FROM-B",
+            "停用 A 后应由 B 接管"
+        );
+
+        // 再启用 A → 文件回来
+        call(&db, &reg, "mod_set_enabled", json!({ "id": ida, "enabled": true })).unwrap();
+        assert!(game.join("r6/scripts/only_a.reds").exists());
+        assert_eq!(std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(), "FROM-A");
+
+        let d = call(&db, &reg, "drift", json!({})).unwrap();
+        assert_eq!(d["drifted"], 0, "开关来回拨之后不该有漂移：{d}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 空占位没有文件：拨开关不该报错，也不该影响别人
+    #[test]
+    fn toggle_empty_mod_is_noop() {
+        let (db, reg, game, base) = setup_with_game("toggle-empty");
+        let a = base.join("a.zip");
+        make_zip(&a, &[("r6/scripts/x.reds", b"X")]);
+        call(&db, &reg, "install_zip", json!({ "path": a.to_string_lossy() })).unwrap();
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        assert!(game.join("r6/scripts/x.reds").exists());
+
+        let e = call(&db, &reg, "mod_create_empty", json!({ "name": "占位" })).unwrap();
+        let id = e["id"].as_str().unwrap().to_string();
+        let r = call(&db, &reg, "mod_set_enabled", json!({ "id": id, "enabled": false })).unwrap();
+        assert_eq!(r["sync"]["synced"], true);
+        assert!(game.join("r6/scripts/x.reds").exists(), "别人的文件不该被动");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

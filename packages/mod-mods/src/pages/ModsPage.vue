@@ -219,8 +219,16 @@ async function move(id: string, dir: -1 | 1) {
 }
 
 async function toggle(it: ModRow) {
+  const next = !it.enabled
   try {
-    await store.setEnabled(it.id, !it.enabled)
+    const r = await store.setEnabled(it.id, next)
+    if (!r.sync.synced) {
+      store.flash('error', `状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
+      return
+    }
+    const d = r.sync.detail
+    const delta = d ? `（+${d.added} / -${d.removed} 个文件）` : ''
+    store.flash('info', next ? `已启用并写入游戏目录${delta}` : `已停用并从游戏目录移除${delta}`)
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -552,6 +560,15 @@ function kb(n: number): string {
             <span v-if="it.overwrites" class="pill warn">覆盖 {{ it.overwrites }}</span>
             <span v-if="it.overwrittenBy" class="pill danger">被覆盖 {{ it.overwrittenBy }}</span>
             <span v-if="!it.overwrites && !it.overwrittenBy" class="muted">—</span>
+            <span
+              v-if="
+                it.enabled && !it.empty && it.fileCount > 0 && it.deployedFiles === 0 && !it.overwrittenBy
+              "
+              class="pill"
+              title="文件全部被更高优先级的 MOD 覆盖，实际不生效"
+            >
+              全被覆盖
+            </span>
           </span>
           <span class="col-act">
             <button class="mini" type="button" title="上移（更优先）" @click.stop="move(it.id, -1)">↑</button>
@@ -569,6 +586,16 @@ function kb(n: number): string {
             <span class="pill">{{ selected.empty ? '空占位' : '已装文件' }}</span>
             <span class="muted">{{ selected.installKind === 'hardlink' ? '硬链接' : '复制替换' }}</span>
             <span v-if="selected.fileCount" class="muted">{{ selected.fileCount }} 文件 · {{ kb(selected.bytes) }}</span>
+          </div>
+          <div class="d-row">
+            <span class="k">生效</span>
+            <span class="v">
+              <span class="switch" :class="{ on: selected.enabled }" @click="toggle(selected)" />
+              <span class="sw-label">{{ selected.enabled ? '已启用' : '已停用' }}</span>
+              <span class="muted nowrap">
+                · 游戏目录 {{ selected.deployedFiles }} / {{ selected.fileCount }}
+              </span>
+            </span>
           </div>
           <div class="d-row">
             <span class="k">优先级</span><span class="v">{{ selected.priority }}（越小越优先）</span>
@@ -844,6 +871,21 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.d-row .v .nowrap {
+  white-space: nowrap;
+}
+
+.sw-label {
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--ck-on-surface-2);
+}
+.d-row .v {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .game-note {
   font-size: 10px;
   line-height: 1.7;
