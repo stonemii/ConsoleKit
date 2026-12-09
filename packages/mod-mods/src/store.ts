@@ -88,6 +88,32 @@ export interface InstallPreview {
   unknownRoot: boolean
 }
 
+export interface LoadOrderItem {
+  file: string
+  priority: number
+  mod: string
+}
+
+export interface LoadOrder {
+  archives: LoadOrderItem[]
+  redmods: Array<{ folder: string; mod: string }>
+  modlistWritten: boolean
+}
+
+export interface FrameworkItem {
+  name: string
+  path: string
+  present: boolean
+  required: boolean
+}
+
+export interface ProfileRow {
+  id: string
+  name: string
+  createdAt: number
+  enabledCount: number
+}
+
 export interface ModsStatus {
   settings: ModsSettings
   counts: { mods: number; enabled: number; categories: number; empty: number }
@@ -237,6 +263,30 @@ export const useModsStore = defineStore('mods', {
 
     async conflicts(): Promise<Conflicts> {
       return await ipc<Conflicts>('mods', 'conflicts')
+    },
+
+    async loadOrder(): Promise<LoadOrder> {
+      return await ipc<LoadOrder>('mods', 'load_order')
+    },
+
+    async frameworks(): Promise<{ items: FrameworkItem[]; warnings: string[] }> {
+      return await ipc<{ items: FrameworkItem[]; warnings: string[] }>('mods', 'frameworks')
+    },
+
+    /** 存当前「启用集合 + 优先级」为 Profile */
+    async profileSave(name: string) {
+      const r = await ipc<{ id: string }>('mods', 'profile_save', { name })
+      return r
+    },
+
+    async profileApply(id: string) {
+      const r = await ipc<{ applied: number }>('mods', 'profile_apply', { id })
+      await this.load()
+      return r
+    },
+
+    async profileRemove(id: string) {
+      await ipc('mods', 'profile_remove', { id })
     },
 
     async fileTree(id: string): Promise<Array<{ rel: string; size: number }>> {

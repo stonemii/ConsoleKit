@@ -100,6 +100,17 @@ const MIGRATIONS: &[(i64, &str)] = &[(
             at       INTEGER NOT NULL DEFAULT 0
         );",
     ),
+    (
+        4,
+        // Profile 明细：启用集合 + 优先级快照（切换 Profile 就是拿它覆盖当前状态）
+        "CREATE TABLE IF NOT EXISTS mods_profile_item (
+            profile_id TEXT NOT NULL,
+            mod_id     TEXT NOT NULL,
+            enabled    INTEGER NOT NULL DEFAULT 1,
+            priority   INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (profile_id, mod_id)
+        );",
+    ),
 ];
 
 fn now_millis() -> i64 {
@@ -440,6 +451,254 @@ impl ModsHandle {
         Ok(json!({ "ok": true, "count": ids.len() }))
     }
 
+    // ---------------- 加载顺序（M4） ----------------
+
+    /// `archive/pc/mod/modlist.txt` 的路径
+    fn modlist_path(game: &Path) -> PathBuf {
+        game.join("archive").join("pc").join("mod").join("modlist.txt")
+    }
+
+    /// 写加载顺序：靠前的先加载（CP2077 里先加载者胜）。
+    ///
+    /// 只列**当前真正部署了**的 archive；没有 archive 时删掉 modlist.txt（回到 ASCII 排序）。
+    /// 用户若本来就有一份（比如从 MO2 带过来的），先备份，清部署时原样还原。
+    fn write_load_order(&self, game: &Path, plan: &engine::Plan) -> Result<Value, KernelError> {
+        let mut archives: Vec<(String, i64)> = Vec::new();
+        for (rel, w) in plan.winners() {
+            let lower = rel.to_lowercase();
+            if lower.starts_with("archive/pc/mod/") && lower.ends_with(".archive") {
+                let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
+                archives.push((name, w.priority));
+            }
+        }
+        // 优先级升序；同优先级按文件名，保证结果稳定可复现
+        archives.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+
+        let target = Self::modlist_path(game);
+        if archives.is_empty() {
+            // 我们没部署 archive：如果这份文件是我们写的，删掉；否则不动
+            if self.setting("modlistOwned").as_deref() == Some("1") {
+                let _ = std::fs::remove_file(&target);
+                let _ = self.set_setting("modlistOwned", "0");
+            }
+            return Ok(json!({ "written": false, "count": 0 }));
+        }
+
+        // 第一次写之前把用户原有的 modlist.txt 备份起来（只备份一次）
+        if self.setting("modlistBackedUp").as_deref() != Some("1") {
+            if target.exists() {
+                let bak = self.backup_root().join("_meta").join("modlist.txt");
+                if let Some(parent) = bak.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::copy(&target, &bak);
+            }
+            self.set_setting("modlistBackedUp", "1")?;
+        }
+
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| KernelError::Module(format!("创建 archive/pc/mod 失败：{e}")))?;
+        }
+        let body = archives
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&target, format!("{body}\n"))
+            .map_err(|e| KernelError::Module(format!("写 modlist.txt 失败：{e}")))?;
+        self.set_setting("modlistOwned", "1")?;
+        Ok(json!({
+            "written": true,
+            "count": archives.len(),
+            "order": archives.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// 清部署时还原 modlist.txt（用户原有的那份）
+    fn restore_load_order(&self, game: &Path) -> u32 {
+        let target = Self::modlist_path(game);
+        let bak = self.backup_root().join("_meta").join("modlist.txt");
+        if bak.exists() {
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let ok = std::fs::copy(&bak, &target).is_ok();
+            let _ = std::fs::remove_file(&bak);
+            let _ = self.set_setting("modlistBackedUp", "0");
+            if ok {
+                return 1;
+            }
+        } else if self.setting("modlistOwned").as_deref() == Some("1") {
+            // 我们自己写的，且用户原本没有 → 删掉
+            let _ = std::fs::remove_file(&target);
+        }
+        let _ = self.set_setting("modlistOwned", "0");
+        0
+    }
+
+    /// 当前加载顺序（给 UI 展示）：archive 段 + REDmod 段
+    fn load_order(&self) -> Result<Value, KernelError> {
+        let plan = self.plan()?;
+        let mut archives: Vec<(String, i64, String)> = Vec::new();
+        for (rel, w) in plan.winners() {
+            let lower = rel.to_lowercase();
+            if lower.starts_with("archive/pc/mod/") && lower.ends_with(".archive") {
+                archives.push((
+                    rel.rsplit('/').next().unwrap_or(rel).to_string(),
+                    w.priority,
+                    w.mod_name.clone(),
+                ));
+            }
+        }
+        archives.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+
+        // REDmod：mods/<文件夹> 由游戏按文件夹名 ASCII 排序，且严格排在所有 archive 之后
+        let mut redmods: Vec<(String, String)> = Vec::new();
+        for (rel, w) in plan.winners() {
+            let lower = rel.to_lowercase();
+            if let Some(rest) = lower.strip_prefix("mods/") {
+                if let Some(folder) = rel.split('/').nth(1) {
+                    if rest.contains('/') && !redmods.iter().any(|(f, _)| f == folder) {
+                        redmods.push((folder.to_string(), w.mod_name.clone()));
+                    }
+                }
+            }
+        }
+        redmods.sort_by(|a, b| a.0.cmp(&b.0));
+
+        Ok(json!({
+            "archives": archives.iter().map(|(name, pri, mod_name)| json!({
+                "file": name, "priority": pri, "mod": mod_name
+            })).collect::<Vec<_>>(),
+            "redmods": redmods.iter().map(|(folder, mod_name)| json!({
+                "folder": folder, "mod": mod_name
+            })).collect::<Vec<_>>(),
+            "modlistWritten": self.setting("modlistOwned").as_deref() == Some("1"),
+        }))
+    }
+
+    // ---------------- 前置框架体检（M5） ----------------
+
+    fn frameworks(&self) -> Result<Value, KernelError> {
+        let s = self.settings_get();
+        let game = PathBuf::from(s["gameDir"].as_str().unwrap_or(""));
+        let probes: &[(&str, &str, bool)] = &[
+            ("RED4ext", "red4ext/RED4ext.dll", true),
+            ("redscript", "engine/tools/scc.exe", true),
+            ("ArchiveXL", "red4ext/plugins/ArchiveXL/ArchiveXL.dll", false),
+            ("TweakXL", "red4ext/plugins/TweakXL/TweakXL.dll", false),
+            ("Codeware", "red4ext/plugins/Codeware/Codeware.dll", false),
+            ("CET", "bin/x64/plugins/cyber_engine_tweaks.asi", false),
+            ("Input Loader", "r6/input", false),
+            ("REDmod", "tools/redmod/bin/redMod.exe", false),
+        ];
+        let mut items = Vec::new();
+        for (name, rel, required) in probes {
+            let present = !game.as_os_str().is_empty() && game.join(rel).exists();
+            items.push(json!({ "name": name, "path": rel, "present": present, "required": required }));
+        }
+        // 依赖链：缺 RED4ext 时，这三个原生插件全都不会加载
+        let red4ext = items[0]["present"].as_bool().unwrap_or(false);
+        let mut warnings = Vec::new();
+        if !red4ext {
+            warnings.push("缺 RED4ext：ArchiveXL / TweakXL / Codeware 都不会加载（它们依赖它）");
+        }
+        if items.iter().any(|i| i["present"] == false && i["required"] == true) {
+            warnings.push("还有必需前置没装，装了依赖它的 MOD 会静默失效");
+        }
+        Ok(json!({ "items": items, "warnings": warnings }))
+    }
+
+    // ---------------- Profile（M5） ----------------
+
+    fn profile_list(&self) -> Result<Value, KernelError> {
+        let rows = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT p.id, p.name, p.created_at,
+                            (SELECT COUNT(*) FROM mods_profile_item i WHERE i.profile_id = p.id AND i.enabled = 1) AS n
+                     FROM mods_profile p ORDER BY p.created_at",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "createdAt": r.get::<_, i64>(2)?,
+                        "enabledCount": r.get::<_, i64>(3)?,
+                    }))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        Ok(json!({ "items": rows }))
+    }
+
+    /// 存 Profile = 把当前「启用集合 + 优先级」拍下来
+    fn profile_save(&self, args: &Value) -> Result<Value, KernelError> {
+        let name = str_arg(args, "name")?.trim().to_string();
+        if name.is_empty() {
+            return Err(KernelError::Module("Profile 名不能为空".into()));
+        }
+        let id = new_id("prof");
+        self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mods_profile (id, name, created_at) VALUES (?1,?2,?3)",
+                params![id, name, now_millis()],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO mods_profile_item (profile_id, mod_id, enabled, priority)
+                 SELECT ?1, id, enabled, priority FROM mods_item",
+                params![id],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        self.changed("profile");
+        Ok(json!({ "id": id }))
+    }
+
+    /// 应用 Profile：覆盖当前启用集合与优先级
+    fn profile_apply(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let n = self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let n = conn
+                .execute(
+                    "UPDATE mods_item SET
+                       enabled = COALESCE((SELECT enabled FROM mods_profile_item WHERE profile_id=?1 AND mod_id=mods_item.id), 0),
+                       priority = COALESCE((SELECT priority FROM mods_profile_item WHERE profile_id=?1 AND mod_id=mods_item.id), mods_item.priority)
+                     WHERE EXISTS (SELECT 1 FROM mods_profile_item WHERE profile_id=?1 AND mod_id=mods_item.id)",
+                    params![id],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("COMMIT", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(n)
+        })?;
+        self.changed("profile");
+        Ok(json!({ "applied": n }))
+    }
+
+    fn profile_remove(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        self.db.with_conn(|conn| {
+            conn.execute("DELETE FROM mods_profile_item WHERE profile_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_profile WHERE id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        self.changed("profile");
+        Ok(json!({ "ok": true }))
+    }
+
     // ---------------- 安装 / 部署 / 卸载 ----------------
 
     fn dirs(&self) -> Result<(PathBuf, PathBuf), KernelError> {
@@ -673,11 +932,12 @@ impl ModsHandle {
         }
 
         let restored = self.restore_backups(&game)?;
+        let modlist_restored = self.restore_load_order(&game);
         let _ = self.db.with_conn(|conn| {
             conn.execute("DELETE FROM mods_deployed", [])
                 .map_err(|e| KernelError::Db(e.to_string()))
         });
-        Ok(json!({ "removed": removed, "restored": restored }))
+        Ok(json!({ "removed": removed, "restored": restored, "modlistRestored": modlist_restored }))
     }
 
     fn restore_backups(&self, game: &Path) -> Result<u32, KernelError> {
@@ -701,6 +961,10 @@ impl ModsHandle {
         }
         for f in files {
             let Ok(rel) = f.strip_prefix(&root) else { continue };
+            // `_meta/` 是模块自己的元数据（modlist.txt 备份等），不是游戏文件，别还原进游戏目录
+            if rel.to_string_lossy().starts_with("_meta") {
+                continue;
+            }
             let target = game.join(rel);
             if let Some(parent) = target.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -710,7 +974,21 @@ impl ModsHandle {
                 restored += 1;
             }
         }
-        let _ = std::fs::remove_dir_all(&root);
+        // 清掉还原过的空目录，但保留 `_meta/`（modlist.txt 备份还在里面，等 restore_load_order 处理）
+        fn prune(dir: &Path, keep: &str) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() && p.file_name().map(|n| n != keep).unwrap_or(false) {
+                    prune(&p, keep);
+                    let _ = std::fs::remove_dir(&p);
+                }
+            }
+        }
+        prune(&root, "_meta");
+        if !root.join("_meta").exists() {
+            let _ = std::fs::remove_dir_all(&root);
+        }
         Ok(restored)
     }
 
@@ -771,6 +1049,7 @@ impl ModsHandle {
             });
         }
 
+        let load_order = self.write_load_order(&game, &plan)?;
         let conflicts = plan.conflicts().count() as u32;
         let detail = format!(
             "linked={linked} copied={copied} downgraded={downgraded} backup={backed_up} conflicts={conflicts} failed={failed}"
@@ -780,7 +1059,7 @@ impl ModsHandle {
         Ok(json!({
             "linked": linked, "copied": copied, "downgraded": downgraded,
             "backedUp": backed_up, "conflicts": conflicts, "failed": failed,
-            "purged": purged,
+            "purged": purged, "loadOrder": load_order,
         }))
     }
 
@@ -1139,6 +1418,30 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.file_tree(&args)
             }),
+            wrap("load_order", {
+                let h = self.handle.clone();
+                move |_| h.load_order()
+            }),
+            wrap("frameworks", {
+                let h = self.handle.clone();
+                move |_| h.frameworks()
+            }),
+            wrap("profile_list", {
+                let h = self.handle.clone();
+                move |_| h.profile_list()
+            }),
+            wrap("profile_save", {
+                let h = self.handle.clone();
+                move |args| h.profile_save(&args)
+            }),
+            wrap("profile_apply", {
+                let h = self.handle.clone();
+                move |args| h.profile_apply(&args)
+            }),
+            wrap("profile_remove", {
+                let h = self.handle.clone();
+                move |args| h.profile_remove(&args)
+            }),
         ]
     }
 }
@@ -1461,6 +1764,120 @@ mod tests {
         call(&db, &reg, "uninstall", json!({ "id": id })).unwrap();
         assert!(!game.join("archive/pc/mod/ImmersiveDoorOpening.archive").exists());
         assert!(!game.join("r6/tweaks/ImmersiveDoorOpening/ImmersiveDoorOpening.yaml").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 加载顺序：靠前的写在 modlist.txt 前面；清部署后要还原成原来的
+    #[test]
+    fn load_order_written_and_restored() {
+        let (db, reg, game, base) = setup_with_game("order");
+
+        // 用户原本有一份 modlist.txt（比如从 MO2 带过来的）
+        std::fs::create_dir_all(game.join("archive/pc/mod")).unwrap();
+        std::fs::write(game.join("archive/pc/mod/modlist.txt"), "user_own.archive\n").unwrap();
+
+        let a = base.join("a.zip");
+        make_zip(&a, &[("archive/pc/mod/aaa.archive", b"AAA")]);
+        let b = base.join("b.zip");
+        make_zip(&b, &[("archive/pc/mod/bbb.archive", b"BBB")]);
+        let ia = call(&db, &reg, "install_zip", json!({ "path": a.to_string_lossy(), "name": "A" }))
+            .unwrap();
+        call(&db, &reg, "install_zip", json!({ "path": b.to_string_lossy(), "name": "B" })).unwrap();
+
+        // 把 B 提到最前（优先级 1）
+        let ib = db
+            .with_conn(|conn| {
+                let id: String = conn
+                    .query_row("SELECT id FROM mods_item WHERE name='B'", [], |r| r.get(0))
+                    .unwrap();
+                Ok(id)
+            })
+            .unwrap();
+        let ia_id = ia["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "mod_reorder", json!({ "ids": [ib, ia_id] })).unwrap();
+
+        let dep = call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(dep["loadOrder"]["written"], true);
+        assert_eq!(dep["loadOrder"]["count"], 2);
+
+        let txt = std::fs::read_to_string(game.join("archive/pc/mod/modlist.txt")).unwrap();
+        let lines: Vec<&str> = txt.lines().collect();
+        assert_eq!(lines[0], "bbb.archive", "优先级高的排在前面（先加载=胜）");
+        assert_eq!(lines[1], "aaa.archive");
+
+        // 清部署 → 用户原来那份要回来
+        call(&db, &reg, "undeploy", json!({})).unwrap();
+        let txt = std::fs::read_to_string(game.join("archive/pc/mod/modlist.txt")).unwrap();
+        assert_eq!(txt, "user_own.archive\n", "应还原用户原有的 modlist.txt");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 没有 archive 时不该留下 modlist.txt（否则游戏读到空表）
+    #[test]
+    fn load_order_removed_when_no_archives() {
+        let (db, reg, game, base) = setup_with_game("order-empty");
+        let a = base.join("a.zip");
+        make_zip(&a, &[("r6/scripts/x.reds", b"X")]);
+        call(&db, &reg, "install_zip", json!({ "path": a.to_string_lossy() })).unwrap();
+        let dep = call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(dep["loadOrder"]["written"], false);
+        assert!(!game.join("archive/pc/mod/modlist.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 前置体检：缺 RED4ext 要给出联动警告
+    #[test]
+    fn frameworks_report_missing_prereqs() {
+        let (db, reg, game, base) = setup_with_game("fw");
+        let f = call(&db, &reg, "frameworks", json!({})).unwrap();
+        assert!(f["items"].as_array().unwrap().len() >= 7);
+        assert!(
+            f["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("RED4ext")),
+            "缺 RED4ext 应给警告"
+        );
+
+        // 放上 RED4ext 标志文件后再查
+        std::fs::create_dir_all(game.join("red4ext")).unwrap();
+        std::fs::write(game.join("red4ext/RED4ext.dll"), b"x").unwrap();
+        let f2 = call(&db, &reg, "frameworks", json!({})).unwrap();
+        let red4ext = f2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "RED4ext")
+            .unwrap();
+        assert_eq!(red4ext["present"], true);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Profile：存当前状态 → 改动 → 应用 Profile 恢复
+    #[test]
+    fn profile_save_and_apply() {
+        let (db, reg, _game, base) = setup_with_game("prof");
+        let a = call(&db, &reg, "mod_create_empty", json!({ "name": "A" })).unwrap();
+        let b = call(&db, &reg, "mod_create_empty", json!({ "name": "B" })).unwrap();
+        let ia = a["id"].as_str().unwrap().to_string();
+        let ib = b["id"].as_str().unwrap().to_string();
+
+        let p = call(&db, &reg, "profile_save", json!({ "name": "画质档" })).unwrap();
+        let pid = p["id"].as_str().unwrap().to_string();
+
+        // 改状态：停用 A、把 B 提前
+        call(&db, &reg, "mod_set_enabled", json!({ "id": ia, "enabled": false })).unwrap();
+        call(&db, &reg, "mod_reorder", json!({ "ids": [ib, ia] })).unwrap();
+
+        // 应用 Profile → 回到「都启用、A 在前」
+        call(&db, &reg, "profile_apply", json!({ "id": pid })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items[0]["name"], "A", "Profile 应恢复优先级顺序");
+        assert_eq!(items[0]["enabled"], true);
+
+        let pl = call(&db, &reg, "profile_list", json!({})).unwrap();
+        assert_eq!(pl["items"][0]["enabledCount"], 2);
 
         let _ = std::fs::remove_dir_all(&base);
     }

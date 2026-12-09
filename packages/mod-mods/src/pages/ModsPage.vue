@@ -8,13 +8,16 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { PageHeader, Skeleton } from '@ck/ui'
-import { shellPickFile } from '@ck/kernel'
+import { ipc, shellPickFile } from '@ck/kernel'
 import {
   useModsStore,
   type Conflicts,
   type DriftResult,
+  type FrameworkItem,
   type InstallPreview,
+  type LoadOrder,
   type ModRow,
+  type ProfileRow,
 } from '../store'
 
 const router = useRouter()
@@ -34,6 +37,11 @@ const deploying = ref(false)
 const drift = ref<DriftResult | null>(null)
 const conflicts = ref<Conflicts | null>(null)
 const conflictsOpen = ref(false)
+const centerOpen = ref(false)
+const loadOrder = ref<LoadOrder | null>(null)
+const frameworks = ref<{ items: FrameworkItem[]; warnings: string[] } | null>(null)
+const profiles = ref<ProfileRow[]>([])
+const profDraft = ref('')
 const tree = ref<Array<{ rel: string; size: number }>>([])
 const busy = ref('')
 
@@ -238,6 +246,58 @@ async function checkDrift() {
   }
 }
 
+async function openCenter() {
+  centerOpen.value = true
+  await Promise.all([refreshCenter(), checkDrift()])
+}
+
+async function refreshCenter() {
+  try {
+    const [lo, fw, pl] = await Promise.all([
+      store.loadOrder(),
+      store.frameworks(),
+      ipc<{ items: ProfileRow[] }>('mods', 'profile_list'),
+    ])
+    loadOrder.value = lo
+    frameworks.value = fw
+    profiles.value = pl.items ?? []
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function saveProfile() {
+  const name = profDraft.value.trim()
+  if (!name) return
+  try {
+    await store.profileSave(name)
+    profDraft.value = ''
+    await refreshCenter()
+    store.flash('info', `已保存 Profile：${name}`)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function applyProfile(id: string) {
+  try {
+    await store.profileApply(id)
+    await refreshCenter()
+    store.flash('info', '已切换 Profile，记得重新部署')
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function removeProfile(id: string) {
+  try {
+    await store.profileRemove(id)
+    await refreshCenter()
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
 async function openConflicts() {
   conflictsOpen.value = true
   try {
@@ -295,7 +355,7 @@ function kb(n: number): string {
     >
       <template #actions>
         <button class="btn ghost" type="button" @click="openSettings">设置</button>
-        <button class="btn ghost" type="button" @click="checkDrift">检查漂移</button>
+        <button class="btn ghost" type="button" @click="openCenter">部署中心</button>
         <button class="btn ghost" type="button" @click="openConflicts">
           冲突
           <span v-if="conflicts?.pathLevel.total" class="badge-dot">{{ conflicts.pathLevel.total }}</span>
@@ -303,7 +363,6 @@ function kb(n: number): string {
         <button class="btn ghost" type="button" :disabled="busy === 'inspect'" @click="pickZip">
           {{ busy === 'inspect' ? '读取中…' : '安装 MOD' }}
         </button>
-        <button class="btn ghost" type="button" :disabled="deploying" @click="doUndeploy">清除部署</button>
         <button class="btn primary" type="button" :disabled="deploying" @click="doDeploy">
           {{ deploying ? '部署中…' : '部署' }}
         </button>
@@ -475,6 +534,83 @@ function kb(n: number): string {
       </aside>
     </div>
 
+    <!-- 部署中心：加载顺序 / 前置体检 / Profile -->
+    <Teleport to="body">
+      <div v-if="centerOpen" class="scrim" @click.self="centerOpen = false">
+        <div class="dlg wide">
+          <div class="dlg-head">
+            <h2>部署中心</h2>
+            <button class="x" type="button" @click="centerOpen = false">✕</button>
+          </div>
+
+          <div class="center-actions">
+            <button class="btn ghost sm" type="button" :disabled="deploying" @click="doDeploy">重新部署</button>
+            <button class="btn ghost sm" type="button" @click="doUndeploy">清除部署</button>
+            <button class="btn ghost sm" type="button" @click="checkDrift">检查漂移</button>
+            <span class="muted" v-if="drift">
+              {{ drift.drifted ? `漂移 ${drift.drifted}` : '无漂移' }} · 正常 {{ drift.ok }}
+            </span>
+          </div>
+
+          <div class="center-block">
+            <div class="block-title">前置框架</div>
+            <div class="fw-grid">
+              <div v-for="f in frameworks?.items ?? []" :key="f.name" class="fw-row">
+                <span class="fw-dot" :class="{ ok: f.present }" />
+                <span class="fw-name">{{ f.name }}</span>
+                <span class="fw-path mono">{{ f.path }}</span>
+              </div>
+            </div>
+            <p v-for="w in frameworks?.warnings ?? []" :key="w" class="warn-line">{{ w }}</p>
+          </div>
+
+          <div class="center-block">
+            <div class="block-title">
+              archive 加载顺序
+              <span class="muted">（靠前 = 先加载 = 胜；写入 archive/pc/mod/modlist.txt）</span>
+            </div>
+            <div v-if="!loadOrder?.archives.length" class="tree-more">当前没有部署 archive</div>
+            <div class="order-list">
+              <div v-for="(a, i) in loadOrder?.archives ?? []" :key="a.file" class="order-row">
+                <span class="order-idx">{{ i + 1 }}</span>
+                <span class="order-file mono">{{ a.file }}</span>
+                <span class="pill">{{ a.mod }}</span>
+              </div>
+            </div>
+            <div v-if="loadOrder?.redmods.length" class="redmod-note">
+              REDmod（{{ loadOrder.redmods.map((r) => r.folder).join(' / ') }}）由游戏按文件夹名 ASCII 排序，
+              且严格排在所有 archive 之后——这里的顺序无法用 modlist.txt 干预。
+            </div>
+          </div>
+
+          <div class="center-block">
+            <div class="block-title">Profile（启用集合 + 优先级快照）</div>
+            <div class="prof-row">
+              <input
+                v-model="profDraft"
+                class="cat-input"
+                type="text"
+                placeholder="新 Profile 名，回车保存当前状态"
+                spellcheck="false"
+                @keydown.enter.prevent="saveProfile"
+              />
+            </div>
+            <div v-for="p in profiles" :key="p.id" class="prof-item">
+              <span class="prof-name">{{ p.name }}</span>
+              <span class="muted">{{ p.enabledCount }} 启用</span>
+              <button class="mini" type="button" @click="applyProfile(p.id)">应用</button>
+              <button class="mini danger" type="button" @click="removeProfile(p.id)">删除</button>
+            </div>
+            <div v-if="!profiles.length" class="tree-more">还没有 Profile</div>
+          </div>
+
+          <div class="dlg-foot">
+            <button class="btn ghost" type="button" @click="centerOpen = false">关闭</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
     <!-- 安装确认：先看清落点再决定 -->
     <Teleport to="body">
       <div v-if="pendingZip" class="scrim" @click.self="pendingZip = null">
@@ -595,6 +731,116 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.center-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.center-actions .btn.sm {
+  height: 24px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+.center-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--ck-line);
+  padding-top: 10px;
+}
+.block-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ck-on-surface);
+}
+.block-title .muted {
+  font-weight: 400;
+  margin-left: 4px;
+}
+.fw-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px 14px;
+}
+.fw-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+.fw-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ck-line-strong);
+  flex: none;
+}
+.fw-dot.ok {
+  background: var(--ck-success, #2f9e6b);
+}
+.fw-name {
+  color: var(--ck-on-surface);
+  min-width: 74px;
+}
+.fw-path {
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.order-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 132px;
+  overflow-y: auto;
+}
+.order-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+.order-idx {
+  width: 16px;
+  color: var(--ck-on-surface-3);
+  font-variant-numeric: tabular-nums;
+}
+.order-file {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.redmod-note {
+  font-size: 10px;
+  line-height: 1.7;
+  color: var(--ck-on-surface-3);
+}
+.prof-row {
+  display: flex;
+  gap: 8px;
+}
+.prof-row .cat-input {
+  flex: 1;
+  margin-top: 0;
+}
+.prof-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+.prof-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .drift-bar {
   padding: 8px 12px;
   border-radius: var(--ck-radius-m);

@@ -147,7 +147,7 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
 | 对象 | 机制 | 实现 |
 |---|---|---|
 | `.archive` | `archive/pc/mod/modlist.txt`，**列在前 = 先加载 = 胜** | 部署时按 priority 升序重写该文件；点"还原默认"则删除它（游戏回落到 ASCII 排序） |
-| REDmod | `mods/<文件夹名>`，ASCII 排序；顺序另有 load order 文件 | 生成 `r6/cache/modded/CK_REDmod_load_order.txt`，不碰社区已有的 `MO_*` 文件 |
+| REDmod | `mods/<文件夹名>`，ASCII 排序；且严格排在所有 archive 之后 | **v1 只读展示**。那份 load order 文件是启动器传给 `redMod.exe` 的参数，我们不启动游戏就无法生效；改名排序风险大于收益，明确不做 |
 | CET / redscript / red4ext | 无官方顺序概念，按目录扫描 | 只在 UI 里展示扫描顺序，不干预 |
 
 **不采用改名加前缀**作为主手段：污染文件名、卸载要记得改回；改名留给"高级：强制改写文件名"开关。
@@ -190,8 +190,8 @@ MOD 可在元数据里声明所需前置（v1 手填，v2 从模组页自动识�
 | M1 | 模块骨架 + 表 + 分类 + 列表 UI | ✅ v0.3.20 |
 | M2 | 安装/卸载/部署/漂移（两种方式） | ✅ v0.3.21（真实包验证通过） |
 | M3 | archive 解析（哈希集合）+ 冲突引擎 | ✅ v0.3.21（样本 `ImmersiveDoorOpening.archive` 解析出 17 个资源） |
-| M4 | 加载顺序 + modlist.txt + REDmod 顺序 | 无 |
-| M5 | Profile + 前置体检 + 部署中心 UI | M2 |
+| M4 | 加载顺序 + modlist.txt + REDmod 顺序 | ✅ v0.3.22（modlist 写入/还原；REDmod 只读展示） |
+| M5 | Profile + 前置体检 + 部署中心 UI | ✅ v0.3.22 |
 | M6 | 打磨、测试、发布 | 全部 |
 
 M1/M2/M4 可在没有游戏文件的机器上开发与自测；M3 必须有样本，M6 需要 Windows 实机验证。
