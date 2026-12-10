@@ -271,20 +271,30 @@ async function onPointerUp() {
   }
 }
 
-/** 包总开关：整组生效/失效，不动成员各自的开关 */
-async function switchBundle(t: { id: string; name: string; enabled: boolean }) {
-  const turnOn = !t.enabled
+/**
+ * 组的"开关"是按成员状态**推算**出来的：全开 / 全关 / 部分。
+ * 点一下：全开就全关，否则全开（部分状态视为"补齐到全开"）。
+ */
+function groupState(t: { count: number; enabledCount: number }): 'on' | 'off' | 'mixed' {
+  if (t.count === 0) return 'off'
+  if (t.enabledCount === 0) return 'off'
+  if (t.enabledCount === t.count) return 'on'
+  return 'mixed'
+}
+
+async function switchGroup(t: { id: string; name: string; count: number; enabledCount: number }) {
+  const turnOn = groupState(t) !== 'on'
   try {
-    const r = await store.bundleSetEnabled(t.id, turnOn)
+    const r = await store.groupSetEnabled(t.id, turnOn)
     if (!r.sync.synced) {
-      store.flash('error', `包状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
+      store.flash('error', `组状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
       return
     }
     const d = r.sync.detail
     store.flash(
       'info',
-      `包「${t.name}」${turnOn ? '已启用（整组生效）' : '已停用（整组不生效）'}${
-        d ? `（+${d.added} / -${d.removed} 个文件）` : ''
+      `MOD组「${t.name}」已${turnOn ? '全部启用' : '全部停用'}（${r.affected} 个 MOD）${
+        d ? ` +${d.added} / -${d.removed} 个文件` : ''
       }`
     )
   } catch (e) {
@@ -692,22 +702,26 @@ function kb(n: number): string {
           才能拖动调整。
         </div>
         <div v-if="store.tags.length" class="tag-bar">
-          <span class="tag-bar-label">包</span>
+          <span class="tag-bar-label">MOD组</span>
           <div
             v-for="t in store.tags"
             :key="t.id"
-            class="bundle"
-            :class="{ off: !t.enabled, on: tagFilter === t.id }"
+            class="group"
+            :class="{ mixed: groupState(t) === 'mixed', on: tagFilter === t.id }"
           >
-            <button class="bundle-name" type="button" @click="tagFilter = tagFilter === t.id ? '' : t.id">
+            <button class="group-name" type="button" @click="tagFilter = tagFilter === t.id ? '' : t.id">
               {{ t.name }}
-              <span class="tag-count">{{ t.count }}</span>
+              <span class="tag-count">{{ t.enabledCount }}/{{ t.count }}</span>
             </button>
             <span
               class="switch sm"
-              :class="{ on: t.enabled }"
-              :title="t.enabled ? `停用「${t.name}」（整组不生效）` : `启用「${t.name}」（整组生效）`"
-              @click.stop="switchBundle(t)"
+              :class="{ on: groupState(t) === 'on', mixed: groupState(t) === 'mixed' }"
+              :title="
+                groupState(t) === 'on'
+                  ? `全部停用「${t.name}」里的 ${t.count} 个 MOD`
+                  : `全部启用「${t.name}」里的 ${t.count} 个 MOD`
+              "
+              @click.stop="switchGroup(t)"
             />
           </div>
         </div>
@@ -720,6 +734,7 @@ function kb(n: number): string {
           >
             加载位
           </span>
+          <span class="col-state">状态</span>
           <span class="col-name">MOD</span>
           <span class="col-cat">分类</span>
           <span class="col-conf">冲突</span>
@@ -741,7 +756,6 @@ function kb(n: number): string {
             off: !it.enabled,
             dragging: dragging && dragFrom === idx,
             'drop-at': dragging && dragTo === idx && dragFrom !== idx,
-            blocked: it.bundleBlocked,
           }"
           @click="selectedId = it.id"
         >
@@ -773,18 +787,16 @@ function kb(n: number): string {
               {{ it.priority }}
             </button>
           </span>
+          <span class="col-state">
+            <span class="state" :class="it.enabled ? 'on' : 'off'">
+              {{ it.enabled ? '启用' : '停用' }}
+            </span>
+          </span>
           <span class="col-name">
             <span class="nm">{{ it.name }}</span>
             <span v-if="it.empty" class="tag-empty">空占位</span>
             <span v-if="it.version" class="ver">{{ it.version }}</span>
             <span v-for="t in it.tags" :key="t.id" class="tag-chip">{{ t.name }}</span>
-            <span
-              v-if="it.bundleBlocked"
-              class="pill warn"
-              title="所属包被停用，这条即使开着也不生效"
-            >
-              包已停用
-            </span>
           </span>
           <span class="col-cat">
             {{ store.categories.find((c) => c.id === it.categoryId)?.name ?? '未分类' }}
@@ -862,7 +874,7 @@ function kb(n: number): string {
             </select>
           </div>
           <div class="d-row vtop">
-            <span class="k">所属包</span>
+            <span class="k">所属MOD组</span>
             <span class="v wrap">
               <button
                 v-for="t in store.tags"
@@ -878,15 +890,13 @@ function kb(n: number): string {
                 v-model="tagDraft"
                 class="tag-input"
                 type="text"
-                placeholder="新建包，回车"
+                placeholder="新建 MOD组，回车"
                 spellcheck="false"
                 @keydown.enter.prevent="createTag"
               />
             </span>
           </div>
-          <p v-if="selected.bundleBlocked" class="d-hint warn-hint">
-            所属包已停用：这条现在不生效，点包上的开关整组启用。
-          </p>
+
 
           <template v-if="selected.empty">
             <div class="d-hint">空占位：不部署任何文件，用来占住优先级挡位或给手改文件留容器。</div>
@@ -1152,6 +1162,38 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+/* 状态列：停用要一眼看出来，别靠"没开关"去猜 */
+.col-state {
+  font-size: 10px;
+  white-space: nowrap;
+}
+.state {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+.state.on {
+  color: var(--ck-success, #2f9e6b);
+  background: color-mix(in srgb, var(--ck-success, #2f9e6b) 14%, transparent);
+}
+.state.off {
+  color: var(--ck-on-surface-3);
+  background: var(--ck-panel-sunken);
+  border-color: var(--ck-line);
+}
+/* 组开关的"部分启用"：半实半虚 */
+.switch.sm.mixed {
+  background: linear-gradient(
+    90deg,
+    var(--ck-accent) 0 50%,
+    var(--ck-line-strong) 50% 100%
+  );
+}
+.switch.sm.mixed::after {
+  left: 7px;
+}
+
 .sort-pick {
   display: inline-flex;
   align-items: center;
@@ -1241,7 +1283,7 @@ function kb(n: number): string {
   white-space: nowrap;
 }
 
-.bundle {
+.group {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1249,14 +1291,14 @@ function kb(n: number): string {
   border: 1px solid var(--ck-line);
   border-radius: 999px;
 }
-.bundle.on {
+.group.on {
   border-color: var(--ck-accent);
   background: var(--ck-accent-soft);
 }
-.bundle.off {
+.group.mixed {
   opacity: 0.62;
 }
-.bundle-name {
+.group-name {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1267,7 +1309,7 @@ function kb(n: number): string {
   padding: 2px 4px 2px 8px;
   cursor: pointer;
 }
-.bundle.on .bundle-name {
+.bundle.on .group-name {
   color: var(--ck-accent);
 }
 .switch.sm {
@@ -1867,8 +1909,8 @@ function kb(n: number): string {
 .list-head,
 .row {
   display: grid;
-  /* 把手 14 | 加载位 46 | 名称 1fr | 分类 76 | 冲突 108 | 上下移 54 | 开关 34 */
-  grid-template-columns: 14px 46px minmax(0, 1fr) 76px 108px 54px 34px;
+  /* 把手 14 | 加载位 46 | 状态 44 | 名称 1fr | 分类 76 | 冲突 108 | 上下移 54 | 开关 34 */
+  grid-template-columns: 14px 46px 44px minmax(0, 1fr) 76px 108px 54px 34px;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;

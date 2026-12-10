@@ -153,6 +153,13 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         // 标记的语义是「包」：包有自己的总闸，停用时组内 MOD 一律不生效（不管各自开关）
         "ALTER TABLE mods_tag ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;",
     ),
+    (
+        10,
+        // v9 曾把组做成"外层总闸"（组停用→成员一律不生效，但不改成员开关）。
+        // 用户要的是：停用组 = 把组员各自设成停用。所以这一列不再是门控，
+        // 统一置 1（否则历史上被关过的组会静默失效）。
+        "UPDATE mods_tag SET enabled = 1;",
+    ),
 ];
 
 /// 标准 base64 编码（封面只有一张，够用，不为此引依赖）
@@ -628,23 +635,6 @@ impl ModsHandle {
             .into_iter()
             .collect();
 
-        let off_bundles: std::collections::HashSet<String> = self
-            .db
-            .with_conn(|conn| {
-                let mut stmt = conn
-                    .prepare("SELECT id FROM mods_tag WHERE game_id=?1 AND enabled=0")
-                    .map_err(|e| KernelError::Db(e.to_string()))?;
-                let rows = stmt
-                    .query_map([gid], |r| r.get::<_, String>(0))
-                    .map_err(|e| KernelError::Db(e.to_string()))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| KernelError::Db(e.to_string()))?;
-                Ok(rows)
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-
         let items: Vec<Value> = rows
             .into_iter()
             .map(|mut it| {
@@ -656,13 +646,7 @@ impl ModsHandle {
                         it["overwrittenBy"] = json!(by);
                     }
                     it["deployedFiles"] = json!(deployed.get(&id).copied().unwrap_or(0));
-                    let tags = mod_tags.get(&id).cloned().unwrap_or_default();
-                    // 所属包只要有一个被停用，这条就不生效（包是外层总闸）
-                    let blocked = tags
-                        .iter()
-                        .any(|t| t["id"].as_str().map(|x| off_bundles.contains(x)).unwrap_or(false));
-                    it["bundleBlocked"] = json!(blocked);
-                    it["tags"] = json!(tags);
+                    it["tags"] = json!(mod_tags.get(&id).cloned().unwrap_or_default());
                 }
                 it
             })
@@ -1180,7 +1164,7 @@ impl ModsHandle {
         let rows = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT t.id, t.name, t.color, t.enabled,
+                    "SELECT t.id, t.name, t.color,
                             (SELECT COUNT(*) FROM mods_item_tag it
                                JOIN mods_item m ON m.id = it.mod_id
                               WHERE it.tag_id = t.id AND m.game_id = ?1) AS n,
@@ -1196,9 +1180,8 @@ impl ModsHandle {
                         "id": r.get::<_, String>(0)?,
                         "name": r.get::<_, String>(1)?,
                         "color": r.get::<_, i64>(2)?,
-                        "enabled": r.get::<_, i64>(3)? == 1,
-                        "count": r.get::<_, i64>(4)?,
-                        "enabledCount": r.get::<_, i64>(5)?,
+                        "count": r.get::<_, i64>(3)?,
+                        "enabledCount": r.get::<_, i64>(4)?,
                     }))
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?
@@ -1308,8 +1291,12 @@ impl ModsHandle {
         Ok(json!({ "id": id, "count": tags.len() }))
     }
 
-    /// 包总闸：整组生效 / 整组失效（不动成员各自的 enabled，包是外层开关）
-    fn tag_set_bundle_enabled(&self, args: &Value) -> Result<Value, KernelError> {
+    /// 停用/启用一个 MOD 组 = 把组员各自设成停用/启用。
+    ///
+    /// 组**没有自己的开关**：界面上的"组开关"是按成员状态推算出来的
+    /// （全开/全关/部分）。停用组之后，组员各自就是停用状态——这是唯一真相，
+    /// 所以不会出现"组关着但某个成员还开着"的中间态。
+    fn group_set_enabled(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
         let enabled = args
             .get("enabled")
@@ -1319,15 +1306,16 @@ impl ModsHandle {
         let n = self.db.with_conn(|conn| {
             let n = conn
                 .execute(
-                    "UPDATE mods_tag SET enabled=?1 WHERE id=?2 AND game_id=?3",
-                    params![i64::from(enabled), id, gid],
+                    "UPDATE mods_item SET enabled=?1, updated_at=?2
+                     WHERE game_id=?3 AND id IN (SELECT mod_id FROM mods_item_tag WHERE tag_id=?4)",
+                    params![i64::from(enabled), now_millis(), gid, id],
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(n)
         })?;
-        self.changed("tag");
-        // 包是外层开关，变更后整组文件的增减要立刻落盘
-        let sync = match self.sync_deploy(if enabled { "bundle-on" } else { "bundle-off" }) {
+        self.changed("mod");
+        // 组成员状态变了，整组文件增减要立刻落盘（一次同步，不是每个成员一次）
+        let sync = match self.sync_deploy(if enabled { "group-on" } else { "group-off" }) {
             Ok(v) => json!({ "synced": true, "detail": v }),
             Err(e) => json!({ "synced": false, "error": e.to_string() }),
         };
@@ -1494,14 +1482,10 @@ impl ModsHandle {
         let rows = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
+                    // 生效只看成员自己的 enabled：停用组 = 把组员逐个设成 0，不是另一层闸门
                     "SELECT f.rel_path, f.content_hash, f.size, m.id, m.name, m.priority, m.staging_dir
                      FROM mods_file f JOIN mods_item m ON m.id = f.mod_id
                      WHERE m.enabled = 1 AND m.game_id = ?1
-                       -- 包（标记）停用时，组内 MOD 一律不生效：包是外层总闸
-                       AND NOT EXISTS (
-                            SELECT 1 FROM mods_item_tag it JOIN mods_tag t ON t.id = it.tag_id
-                             WHERE it.mod_id = m.id AND t.enabled = 0
-                       )
                      ORDER BY m.priority, f.rel_path",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -2164,9 +2148,9 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.mod_set_tags(&args)
             }),
-            wrap("tag_set_bundle_enabled", {
+            wrap("group_set_enabled", {
                 let h = self.handle.clone();
-                move |args| h.tag_set_bundle_enabled(&args)
+                move |args| h.group_set_enabled(&args)
             }),
             wrap("category_remove", {
                 let h = self.handle.clone();
@@ -3009,16 +2993,15 @@ mod tests {
             .unwrap();
         assert_eq!(row["tags"][0]["name"], "画质");
 
-        // 包停用：组内文件消失（包是外层总闸）
-        let off = call(&db, &reg, "tag_set_bundle_enabled", json!({ "id": tid, "enabled": false }))
-            .unwrap();
-        assert_eq!(off["affected"], 1, "只改了这一个包的总闸");
+        // 停用组：组员各自变成停用
+        let off = call(&db, &reg, "group_set_enabled", json!({ "id": tid, "enabled": false })).unwrap();
+        assert_eq!(off["affected"], 2, "组内两个 MOD 都该被停用");
         assert_eq!(off["sync"]["synced"], true);
         assert!(!game.join("r6/scripts/a.reds").exists());
         assert!(!game.join("r6/scripts/b.reds").exists());
 
-        // 包启用：回来
-        call(&db, &reg, "tag_set_bundle_enabled", json!({ "id": tid, "enabled": true })).unwrap();
+        // 启用组：回来
+        call(&db, &reg, "group_set_enabled", json!({ "id": tid, "enabled": true })).unwrap();
         assert!(game.join("r6/scripts/a.reds").exists());
 
         // 删标记：MOD 还在，只是没标记了
@@ -3066,10 +3049,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 包（标记）是外层总闸：包停用 → 组内 MOD 一律不落盘；包启用 → 回来。
-    /// 关键点：包停用**不改成员各自的 enabled**，成员的独立开关状态要保住。
+    /// 停用 MOD 组 = 把组员各自设成停用（组本身没有独立开关状态）。
     #[test]
-    fn bundle_toggle_gates_members_without_changing_their_switches() {
+    fn group_disable_sets_members_disabled() {
         let (db, reg, game, base) = setup_with_game("bundle");
         let a = base.join("a.zip");
         make_zip(&a, &[("r6/scripts/a.reds", b"A")]);
@@ -3093,15 +3075,15 @@ mod tests {
         call(&db, &reg, "mod_set_tags", json!({ "id": ida, "tagIds": [tid] })).unwrap();
         call(&db, &reg, "mod_set_tags", json!({ "id": idb, "tagIds": [tid] })).unwrap();
 
-        // 包停用：A、B 的文件消失，C 不受影响
-        let off = call(&db, &reg, "tag_set_bundle_enabled", json!({ "id": tid, "enabled": false }))
-            .unwrap();
+        // 停用组：组员各自变成停用，文件消失，组外 C 不受影响
+        let off = call(&db, &reg, "group_set_enabled", json!({ "id": tid, "enabled": false })).unwrap();
+        assert_eq!(off["affected"], 2, "应改到两个组员");
         assert_eq!(off["sync"]["synced"], true, "{off}");
-        assert!(!game.join("r6/scripts/a.reds").exists(), "包停用后组内文件应移除");
+        assert!(!game.join("r6/scripts/a.reds").exists(), "组内文件应移除");
         assert!(!game.join("r6/scripts/b.reds").exists());
-        assert!(game.join("r6/scripts/c.reds").exists(), "包外的 MOD 不该被动");
+        assert!(game.join("r6/scripts/c.reds").exists(), "组外的 MOD 不该被动");
 
-        // 成员的 enabled 没被改（包里存的还是各自的开关）
+        // 关键：组员自己的 enabled 就是 false —— 这是唯一真相，不是另一层闸门
         let list = call(&db, &reg, "mod_list", json!({})).unwrap();
         let row_a = list["items"]
             .as_array()
@@ -3109,12 +3091,16 @@ mod tests {
             .iter()
             .find(|i| i["id"] == ida.as_str())
             .unwrap();
-        assert_eq!(row_a["enabled"], true, "包停用不该改成员的开关状态");
-        assert_eq!(row_a["bundleBlocked"], true, "应标记为被包挡住");
+        assert_eq!(row_a["enabled"], false, "停用组 = 组员自己就是停用");
         assert_eq!(row_a["deployedFiles"], 0);
 
-        // 包重新启用：文件回来，成员仍是启用
-        call(&db, &reg, "tag_set_bundle_enabled", json!({ "id": tid, "enabled": true })).unwrap();
+        // 组状态是推算出来的：0/2 全关
+        let tags = call(&db, &reg, "tag_list", json!({})).unwrap();
+        assert_eq!(tags["items"][0]["enabledCount"], 0);
+        assert_eq!(tags["items"][0]["count"], 2);
+
+        // 重新启用组：组员各自恢复启用，文件回来
+        call(&db, &reg, "group_set_enabled", json!({ "id": tid, "enabled": true })).unwrap();
         assert!(game.join("r6/scripts/a.reds").exists());
         let list = call(&db, &reg, "mod_list", json!({})).unwrap();
         let row_a = list["items"]
@@ -3123,17 +3109,16 @@ mod tests {
             .iter()
             .find(|i| i["id"] == ida.as_str())
             .unwrap();
-        assert_eq!(row_a["bundleBlocked"], false);
+        assert_eq!(row_a["enabled"], true);
         assert!(row_a["deployedFiles"].as_u64().unwrap() >= 1);
 
-        // 包停用的状态下，成员单独关掉再打开：依然被包挡住（包优先）
-        call(&db, &reg, "tag_set_bundle_enabled", json!({ "id": tid, "enabled": false })).unwrap();
+        // 部分停用：单独关掉 A → 组呈 1/2（"部分"），符合"状态由成员推算"
         call(&db, &reg, "mod_set_enabled", json!({ "id": ida, "enabled": false })).unwrap();
-        call(&db, &reg, "mod_set_enabled", json!({ "id": ida, "enabled": true })).unwrap();
-        assert!(!game.join("r6/scripts/a.reds").exists(), "包停用时成员单独开也不该生效");
+        let tags = call(&db, &reg, "tag_list", json!({})).unwrap();
+        assert_eq!(tags["items"][0]["enabledCount"], 1);
 
         let d = call(&db, &reg, "drift", json!({})).unwrap();
-        assert_eq!(d["drifted"], 0, "包开关来回拨不该留漂移：{d}");
+        assert_eq!(d["drifted"], 0, "组开关来回拨不该留漂移：{d}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -28,10 +28,8 @@ export interface ModRow {
   overwrittenBy: number
   /** 真正落到游戏目录的文件数（开关生效的可见结果） */
   deployedFiles: number
-  /** 所属包（一个 MOD 可以属于多个；任一包停用 → 这条不生效） */
+  /** 所属 MOD 组（一个 MOD 可以属于多个组） */
   tags: Array<{ id: string; name: string; color: number }>
-  /** 所属包里有一个被停用 → 即使自身启用也不生效 */
-  bundleBlocked: boolean
   /** 安装时间（视图排序用，与加载顺序无关） */
   createdAt: number
 }
@@ -40,9 +38,7 @@ export interface TagRow {
   id: string
   name: string
   color: number
-  /** 包总闸：停用时组内成员一律不生效 */
-  enabled: boolean
-  /** 这个包里的 MOD 数 */
+  /** 这个组里的 MOD 数 */
   count: number
   /** 其中已启用的数量 */
   enabledCount: number
@@ -340,13 +336,13 @@ export const useModsStore = defineStore('mods', {
       await this.load()
     },
 
-    /** 包总闸：整组生效/失效（不动成员各自的开关），后端增量同步一次 */
-    async bundleSetEnabled(id: string, enabled: boolean) {
+    /** 停用/启用一个 MOD 组 = 把组员各自设成停用/启用，后端只同步一次部署 */
+    async groupSetEnabled(id: string, enabled: boolean) {
       const r = await ipc<{
         affected: number
         enabled: boolean
         sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
-      }>('mods', 'tag_set_bundle_enabled', { id, enabled })
+      }>('mods', 'group_set_enabled', { id, enabled })
       await this.load()
       return r
     },
