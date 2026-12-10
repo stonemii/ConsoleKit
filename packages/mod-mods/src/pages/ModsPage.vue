@@ -54,6 +54,9 @@ const dragging = ref(false)
 const confirmUninstallOpen = ref(false)
 const tagDraft = ref('')
 const tagFilter = ref('')
+/** 正在内联编辑加载顺序的那条 */
+const prioEditId = ref('')
+const prioDraft = ref('1')
 
 const selected = computed<ModRow | null>(
   () => store.items.find((it) => it.id === selectedId.value) ?? null
@@ -246,6 +249,28 @@ async function switchBundle(t: { id: string; name: string; enabled: boolean }) {
         d ? `（+${d.added} / -${d.removed} 个文件）` : ''
       }`
     )
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+/** 点序号直接改：填「第几位」，回车提交，其余顺延 */
+function startPrio(it: ModRow) {
+  prioEditId.value = it.id
+  prioDraft.value = String(it.priority)
+}
+
+async function commitPrio(it: ModRow) {
+  const want = Number.parseInt(prioDraft.value, 10)
+  prioEditId.value = ''
+  if (!Number.isFinite(want) || want === it.priority) return
+  try {
+    const r = await store.setPriority(it.id, want)
+    if (!r.sync.synced) {
+      store.flash('error', `顺序已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
+      return
+    }
+    store.flash('info', `「${it.name}」已排到第 ${r.priority} 位（共 ${r.count} 条）`)
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -633,7 +658,9 @@ function kb(n: number): string {
 
         <div class="list-head">
           <span />
-          <span class="col-pri">#</span>
+          <span class="col-pri" title="越靠前越优先。赛博朋克 2077 里先加载者胜，所以第 1 位覆盖后面所有">
+            顺序
+          </span>
           <span class="col-name">MOD</span>
           <span class="col-cat">分类</span>
           <span class="col-conf">冲突</span>
@@ -664,7 +691,28 @@ function kb(n: number): string {
             title="拖动调整优先级"
             @pointerdown="onHandleDown($event, idx)"
           >⋮⋮</span>
-          <span class="col-pri">{{ it.priority }}</span>
+          <span class="col-pri">
+            <input
+              v-if="prioEditId === it.id"
+              v-model="prioDraft"
+              class="prio-input"
+              type="number"
+              min="1"
+              @click.stop
+              @keydown.enter.prevent="commitPrio(it)"
+              @keydown.esc.prevent="prioEditId = ''"
+              @blur="commitPrio(it)"
+            />
+            <button
+              v-else
+              class="prio-btn"
+              type="button"
+              :title="`全局第 ${it.priority} 位（共 ${store.items.length} 条）—— 点一下直接改数字`"
+              @click.stop="startPrio(it)"
+            >
+              {{ it.priority }}
+            </button>
+          </span>
           <span class="col-name">
             <span class="nm">{{ it.name }}</span>
             <span v-if="it.empty" class="tag-empty">空占位</span>
@@ -723,8 +771,29 @@ function kb(n: number): string {
             </span>
           </div>
           <div class="d-row">
-            <span class="k">优先级</span><span class="v">{{ selected.priority }}（越小越优先）</span>
+            <span class="k">加载顺序</span>
+            <span class="v">
+              <span class="prio-line">
+                第
+                <input
+                  class="prio-input inline"
+                  type="number"
+                  min="1"
+                  :value="selected.priority"
+                  @change="
+                    (e) =>
+                      store
+                        .setPriority(selected!.id, Number((e.target as HTMLInputElement).value))
+                        .catch((err: unknown) => store.flash('error', String(err)))
+                  "
+                />
+                位（共 {{ store.items.length }} 条）
+              </span>
+            </span>
           </div>
+          <p class="d-hint">
+            越靠前越优先 —— 赛博朋克 2077 里先加载者胜，第 1 位的资源会盖住后面所有同路径资源。
+          </p>
           <div class="d-row">
             <span class="k">分类</span>
             <select class="d-select" :value="selected.categoryId ?? ''" @change="changeCategory">
@@ -1023,6 +1092,50 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.prio-btn {
+  border: 1px dashed var(--ck-line);
+  background: transparent;
+  color: var(--ck-on-surface-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  border-radius: var(--ck-radius-s);
+  padding: 1px 4px;
+  cursor: pointer;
+  min-width: 20px;
+}
+.prio-btn:hover {
+  border-color: var(--ck-line-strong);
+  color: var(--ck-accent);
+}
+.prio-input {
+  width: 34px;
+  height: 20px;
+  padding: 0 2px;
+  text-align: center;
+  font-size: 11px;
+  border-radius: var(--ck-radius-s);
+  border: 1px solid var(--ck-accent);
+  background: var(--ck-panel);
+  color: var(--ck-on-surface);
+  outline: none;
+}
+.prio-input::-webkit-outer-spin-button,
+.prio-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.prio-input.inline {
+  width: 44px;
+  height: 22px;
+  font-size: 11px;
+}
+.prio-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
 .bundle {
   display: inline-flex;
   align-items: center;

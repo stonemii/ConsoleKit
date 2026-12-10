@@ -349,6 +349,17 @@ export const useModsStore = defineStore('mods', {
       return r
     },
 
+    /** 直接设到第 N 位（1 基）：其余顺延，后端会把优先级重写成连续的 1..N */
+    async setPriority(id: string, priority: number) {
+      const r = await ipc<{
+        priority: number
+        count: number
+        sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
+      }>('mods', 'mod_set_priority', { id, priority })
+      await this.load()
+      return r
+    },
+
     /** 拖拽结束调一次，整份顺序写回 */
     async reorder(ids: string[]) {
       await ipc('mods', 'mod_reorder', { ids })

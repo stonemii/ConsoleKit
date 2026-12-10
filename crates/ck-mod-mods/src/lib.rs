@@ -787,6 +787,60 @@ impl ModsHandle {
         Ok(json!({ "id": id, "enabled": enabled, "sync": sync }))
     }
 
+    /// 把某条 MOD 设到指定位置（1 基）：其余顺延，然后整份重写优先级。
+    ///
+    /// 拖拽适合"大致挪一下"，这个入口适合"我就要它排第 3"。
+    fn mod_set_priority(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let want = args
+            .get("priority")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| KernelError::Module("missing priority".into()))?;
+        let gid = self.active_game().id;
+
+        let ids: Vec<String> = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT id FROM mods_item WHERE game_id=?1 ORDER BY priority, name")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([gid], |r| r.get::<_, String>(0))
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        if !ids.iter().any(|x| x == &id) {
+            return Err(KernelError::Module("这个 MOD 不属于当前游戏".into()));
+        }
+        let n = ids.len() as i64;
+        let target = want.max(1).min(n) - 1; // 转 0 基
+        let mut next: Vec<String> = ids.into_iter().filter(|x| x != &id).collect();
+        next.insert(target as usize, id.clone());
+
+        let now = now_millis();
+        self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            for (i, mid) in next.iter().enumerate() {
+                conn.execute(
+                    "UPDATE mods_item SET priority=?1, updated_at=?2 WHERE id=?3",
+                    params![(i as i64) + 1, now, mid],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            conn.execute("COMMIT", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        self.changed("reorder");
+        // 顺序变了，modlist.txt 要跟着改（包/筛选层不变，只是组内次序）
+        let sync = match self.sync_deploy("priority") {
+            Ok(v) => json!({ "synced": true, "detail": v }),
+            Err(e) => json!({ "synced": false, "error": e.to_string() }),
+        };
+        Ok(json!({ "id": id, "priority": target + 1, "count": n, "sync": sync }))
+    }
+
     /// 重排：整份 id 顺序写回（拖拽结束调一次，比逐条 exchange 稳定）
     fn mod_reorder(&self, args: &Value) -> Result<Value, KernelError> {
         let ids: Vec<String> = args
@@ -2133,6 +2187,10 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.mod_set_enabled(&args)
             }),
+            wrap("mod_set_priority", {
+                let h = self.handle.clone();
+                move |args| h.mod_set_priority(&args)
+            }),
             wrap("mod_reorder", {
                 let h = self.handle.clone();
                 move |args| h.mod_reorder(&args)
@@ -3075,6 +3133,54 @@ mod tests {
 
         let d = call(&db, &reg, "drift", json!({})).unwrap();
         assert_eq!(d["drifted"], 0, "包开关来回拨不该留漂移：{d}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 「设到第 N 位」：其余顺延，且越界要夹到合法范围
+    #[test]
+    fn set_priority_moves_mod_to_position() {
+        let (db, reg, _game, base) = setup_with_game("prio");
+        let mut ids = Vec::new();
+        for name in ["A", "B", "C", "D"] {
+            let m = call(&db, &reg, "mod_create_empty", json!({ "name": name })).unwrap();
+            ids.push(m["id"].as_str().unwrap().to_string());
+        }
+        let names = |db: &Arc<KernelDb>, reg: &ModuleRegistry| -> Vec<String> {
+            call(db, reg, "mod_list", json!({})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(names(&db, &reg), vec!["A", "B", "C", "D"]);
+
+        // 把 D 放到第 1 位
+        let r = call(&db, &reg, "mod_set_priority", json!({ "id": ids[3], "priority": 1 })).unwrap();
+        assert_eq!(r["priority"], 1);
+        assert_eq!(names(&db, &reg), vec!["D", "A", "B", "C"]);
+
+        // 把 A 放到第 3 位
+        call(&db, &reg, "mod_set_priority", json!({ "id": ids[0], "priority": 3 })).unwrap();
+        assert_eq!(names(&db, &reg), vec!["D", "B", "A", "C"]);
+
+        // 越界：0 → 第 1；99 → 末尾
+        call(&db, &reg, "mod_set_priority", json!({ "id": ids[1], "priority": 0 })).unwrap();
+        assert_eq!(names(&db, &reg)[0], "B");
+        call(&db, &reg, "mod_set_priority", json!({ "id": ids[1], "priority": 99 })).unwrap();
+        let n = names(&db, &reg);
+        assert_eq!(n.last().unwrap(), "B");
+
+        // 优先级必须是 1..N 连续，不留空洞
+        let items = call(&db, &reg, "mod_list", json!({})).unwrap()["items"].clone();
+        let prios: Vec<i64> = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["priority"].as_i64().unwrap())
+            .collect();
+        assert_eq!(prios, vec![1, 2, 3, 4]);
 
         let _ = std::fs::remove_dir_all(&base);
     }
