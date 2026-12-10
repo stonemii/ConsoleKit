@@ -230,19 +230,19 @@ async function onPointerUp() {
   }
 }
 
-/** 一键启停：这个标记下所有 MOD 同时生效/失效，后端增量同步一次 */
-async function toggleTag(t: { id: string; name: string; count: number; enabledCount: number }) {
-  const turnOn = t.enabledCount < t.count
+/** 包总开关：整组生效/失效，不动成员各自的开关 */
+async function switchBundle(t: { id: string; name: string; enabled: boolean }) {
+  const turnOn = !t.enabled
   try {
-    const r = await store.tagSetEnabled(t.id, turnOn)
+    const r = await store.bundleSetEnabled(t.id, turnOn)
     if (!r.sync.synced) {
-      store.flash('error', `状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
+      store.flash('error', `包状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
       return
     }
     const d = r.sync.detail
     store.flash(
       'info',
-      `标记「${t.name}」${turnOn ? '已启用' : '已停用'} ${r.affected} 个 MOD${
+      `包「${t.name}」${turnOn ? '已启用（整组生效）' : '已停用（整组不生效）'}${
         d ? `（+${d.added} / -${d.removed} 个文件）` : ''
       }`
     )
@@ -251,7 +251,7 @@ async function toggleTag(t: { id: string; name: string; count: number; enabledCo
   }
 }
 
-/** 给当前选中的 MOD 加/去标记 */
+/** 把当前 MOD 加进包 / 移出包 */
 async function toggleModTag(tagId: string) {
   const it = selected.value
   if (!it) return
@@ -611,26 +611,24 @@ function kb(n: number): string {
           <input v-model="q" type="search" placeholder="搜索名字 / 作者 / 备注" spellcheck="false" />
         </div>
         <div v-if="store.tags.length" class="tag-bar">
-          <span class="tag-bar-label">标记</span>
-          <button
+          <span class="tag-bar-label">包</span>
+          <div
             v-for="t in store.tags"
             :key="t.id"
-            class="tag-btn"
-            :class="{ on: tagFilter === t.id }"
-            type="button"
-            @click="tagFilter = tagFilter === t.id ? '' : t.id"
+            class="bundle"
+            :class="{ off: !t.enabled, on: tagFilter === t.id }"
           >
-            <span class="tag-name">{{ t.name }}</span>
-            <span class="tag-count">{{ t.enabledCount }}/{{ t.count }}</span>
+            <button class="bundle-name" type="button" @click="tagFilter = tagFilter === t.id ? '' : t.id">
+              {{ t.name }}
+              <span class="tag-count">{{ t.count }}</span>
+            </button>
             <span
-              class="tag-power"
-              :class="{ off: t.enabledCount === 0 }"
-              :title="t.enabledCount < t.count ? `全部启用「${t.name}」` : `全部停用「${t.name}」`"
-              @click.stop="toggleTag(t)"
-            >
-              {{ t.enabledCount < t.count ? '启用' : '停用' }}
-            </span>
-          </button>
+              class="switch sm"
+              :class="{ on: t.enabled }"
+              :title="t.enabled ? `停用「${t.name}」（整组不生效）` : `启用「${t.name}」（整组生效）`"
+              @click.stop="switchBundle(t)"
+            />
+          </div>
         </div>
 
         <div class="list-head">
@@ -657,6 +655,7 @@ function kb(n: number): string {
             off: !it.enabled,
             dragging: dragging && dragFrom === idx,
             'drop-at': dragging && dragTo === idx && dragFrom !== idx,
+            blocked: it.bundleBlocked,
           }"
           @click="selectedId = it.id"
         >
@@ -671,6 +670,13 @@ function kb(n: number): string {
             <span v-if="it.empty" class="tag-empty">空占位</span>
             <span v-if="it.version" class="ver">{{ it.version }}</span>
             <span v-for="t in it.tags" :key="t.id" class="tag-chip">{{ t.name }}</span>
+            <span
+              v-if="it.bundleBlocked"
+              class="pill warn"
+              title="所属包被停用，这条即使开着也不生效"
+            >
+              包已停用
+            </span>
           </span>
           <span class="col-cat">
             {{ store.categories.find((c) => c.id === it.categoryId)?.name ?? '未分类' }}
@@ -727,7 +733,7 @@ function kb(n: number): string {
             </select>
           </div>
           <div class="d-row vtop">
-            <span class="k">标记</span>
+            <span class="k">所属包</span>
             <span class="v wrap">
               <button
                 v-for="t in store.tags"
@@ -743,12 +749,15 @@ function kb(n: number): string {
                 v-model="tagDraft"
                 class="tag-input"
                 type="text"
-                placeholder="新建标记，回车"
+                placeholder="新建包，回车"
                 spellcheck="false"
                 @keydown.enter.prevent="createTag"
               />
             </span>
           </div>
+          <p v-if="selected.bundleBlocked" class="d-hint warn-hint">
+            所属包已停用：这条现在不生效，点包上的开关整组启用。
+          </p>
 
           <template v-if="selected.empty">
             <div class="d-hint">空占位：不部署任何文件，用来占住优先级挡位或给手改文件留容器。</div>
@@ -1014,6 +1023,54 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.bundle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 2px 2px;
+  border: 1px solid var(--ck-line);
+  border-radius: 999px;
+}
+.bundle.on {
+  border-color: var(--ck-accent);
+  background: var(--ck-accent-soft);
+}
+.bundle.off {
+  opacity: 0.62;
+}
+.bundle-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: var(--ck-on-surface-2);
+  font-size: 10px;
+  padding: 2px 4px 2px 8px;
+  cursor: pointer;
+}
+.bundle.on .bundle-name {
+  color: var(--ck-accent);
+}
+.switch.sm {
+  width: 24px;
+  height: 14px;
+}
+.switch.sm::after {
+  width: 10px;
+  height: 10px;
+}
+.switch.sm.on::after {
+  transform: translateX(10px);
+}
+.row.blocked .nm,
+.row.blocked .col-cat {
+  opacity: 0.55;
+}
+.warn-hint {
+  color: var(--ck-warning, #b6861f);
+}
+
 .grip {
   width: 14px;
   color: var(--ck-on-surface-3);
