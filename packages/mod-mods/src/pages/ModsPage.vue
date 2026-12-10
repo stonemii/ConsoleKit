@@ -48,9 +48,12 @@ const profDraft = ref('')
 const tree = ref<Array<{ rel: string; size: number }>>([])
 const busy = ref('')
 const q = ref('')
-const dragId = ref('')
-const overId = ref('')
+const dragFrom = ref(-1)
+const dragTo = ref(-1)
+const dragging = ref(false)
 const confirmUninstallOpen = ref(false)
+const tagDraft = ref('')
+const tagFilter = ref('')
 
 const selected = computed<ModRow | null>(
   () => store.items.find((it) => it.id === selectedId.value) ?? null
@@ -64,6 +67,7 @@ const filtered = computed(() => {
   let list = store.items
   if (activeCat.value === '') list = list.filter((it) => !it.categoryId)
   else if (activeCat.value !== 'all') list = list.filter((it) => it.categoryId === activeCat.value)
+  if (tagFilter.value) list = list.filter((it) => it.tags.some((t) => t.id === tagFilter.value))
   if (!kw) return list
   return list.filter(
     (it) =>
@@ -170,29 +174,107 @@ async function removeCategory(id: string) {
   }
 }
 
-/** 拖拽排序：拖到某一行 → 插到它的位置（全局优先级，跨分类也生效） */
-function onDragStart(id: string) {
-  dragId.value = id
-}
-
-function onDragOver(id: string, e: DragEvent) {
+/**
+ * 拖拽排序：指针事件实现（HTML5 drag 在 <button> 上不可靠，也没有落点提示）。
+ * 按下把手 → 移动时用行中点算目标索引 → 松开写回整份顺序。
+ */
+function onHandleDown(e: PointerEvent, idx: number) {
   e.preventDefault()
-  overId.value = id
+  if (filtered.value.length < 2) return
+  dragFrom.value = idx
+  dragTo.value = idx
+  dragging.value = true
+  window.addEventListener('pointermove', onPointerMove)
+  window.addEventListener('pointerup', onPointerUp, { once: true })
 }
 
-async function onDrop(id: string) {
-  const from = dragId.value
-  dragId.value = ''
-  overId.value = ''
-  if (!from || from === id) return
+function onPointerMove(e: PointerEvent) {
+  if (!dragging.value) return
+  const rows = Array.from(document.querySelectorAll('.list-pane .row')) as HTMLElement[]
+  if (!rows.length) return
+  const y = e.clientY
+  let idx = rows.findIndex((r) => {
+    const b = r.getBoundingClientRect()
+    return y >= b.top && y <= b.bottom
+  })
+  if (idx < 0) {
+    const first = rows[0].getBoundingClientRect()
+    idx = y < first.top ? 0 : rows.length - 1
+  }
+  dragTo.value = Math.max(0, Math.min(rows.length - 1, idx))
+}
+
+async function onPointerUp() {
+  window.removeEventListener('pointermove', onPointerMove)
+  const from = dragFrom.value
+  const to = dragTo.value
+  dragging.value = false
+  dragFrom.value = -1
+  dragTo.value = -1
+  if (from < 0 || to < 0 || from === to) return
+  const list = filtered.value
+  const moving = list[from]
+  const anchor = list[to]
+  if (!moving || !anchor || moving.id === anchor.id) return
+  // 写回的是**全局**顺序：在全局数组里把 moving 挪到 anchor 的位置
   const ids = store.items.map((it) => it.id)
-  const fi = ids.indexOf(from)
-  const ti = ids.indexOf(id)
+  const fi = ids.indexOf(moving.id)
+  const ti = ids.indexOf(anchor.id)
   if (fi < 0 || ti < 0) return
   ids.splice(fi, 1)
-  ids.splice(ti, 0, from)
+  ids.splice(ti, 0, moving.id)
   try {
     await store.reorder(ids)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+/** 一键启停：这个标记下所有 MOD 同时生效/失效，后端增量同步一次 */
+async function toggleTag(t: { id: string; name: string; count: number; enabledCount: number }) {
+  const turnOn = t.enabledCount < t.count
+  try {
+    const r = await store.tagSetEnabled(t.id, turnOn)
+    if (!r.sync.synced) {
+      store.flash('error', `状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
+      return
+    }
+    const d = r.sync.detail
+    store.flash(
+      'info',
+      `标记「${t.name}」${turnOn ? '已启用' : '已停用'} ${r.affected} 个 MOD${
+        d ? `（+${d.added} / -${d.removed} 个文件）` : ''
+      }`
+    )
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+/** 给当前选中的 MOD 加/去标记 */
+async function toggleModTag(tagId: string) {
+  const it = selected.value
+  if (!it) return
+  const has = it.tags.some((t) => t.id === tagId)
+  const next = has ? it.tags.filter((t) => t.id !== tagId).map((t) => t.id) : [...it.tags.map((t) => t.id), tagId]
+  try {
+    await store.setModTags(it.id, next)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function createTag() {
+  const name = tagDraft.value.trim()
+  if (!name) return
+  try {
+    const r = await store.saveTag({ name })
+    tagDraft.value = ''
+    // 新建后顺手打到当前选中的 MOD 上
+    if (selected.value) {
+      const ids = [...selected.value.tags.map((t) => t.id), r.id]
+      await store.setModTags(selected.value.id, ids)
+    }
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -528,37 +610,67 @@ function kb(n: number): string {
         <div class="list-search">
           <input v-model="q" type="search" placeholder="搜索名字 / 作者 / 备注" spellcheck="false" />
         </div>
+        <div v-if="store.tags.length" class="tag-bar">
+          <span class="tag-bar-label">标记</span>
+          <button
+            v-for="t in store.tags"
+            :key="t.id"
+            class="tag-btn"
+            :class="{ on: tagFilter === t.id }"
+            type="button"
+            @click="tagFilter = tagFilter === t.id ? '' : t.id"
+          >
+            <span class="tag-name">{{ t.name }}</span>
+            <span class="tag-count">{{ t.enabledCount }}/{{ t.count }}</span>
+            <span
+              class="tag-power"
+              :class="{ off: t.enabledCount === 0 }"
+              :title="t.enabledCount < t.count ? `全部启用「${t.name}」` : `全部停用「${t.name}」`"
+              @click.stop="toggleTag(t)"
+            >
+              {{ t.enabledCount < t.count ? '启用' : '停用' }}
+            </span>
+          </button>
+        </div>
+
         <div class="list-head">
+          <span />
           <span class="col-pri">#</span>
           <span class="col-name">MOD</span>
           <span class="col-cat">分类</span>
           <span class="col-conf">冲突</span>
           <span class="col-act" />
+          <span />
         </div>
         <div v-if="!filtered.length" class="empty">
           这个分类下还没有 MOD。
           <p class="empty-sub">
-            M1 先支持「空 MOD 占位」；导入压缩包与部署在 M2。
+            点右上角「安装 MOD」导入压缩包；也可以先建一个空 MOD 占位。
           </p>
         </div>
-        <button
-          v-for="it in filtered"
+        <div
+          v-for="(it, idx) in filtered"
           :key="it.id"
           class="row"
-          :class="{ on: it.id === selectedId, off: !it.enabled, over: overId === it.id }"
-          type="button"
-          draggable="true"
+          :class="{
+            on: it.id === selectedId,
+            off: !it.enabled,
+            dragging: dragging && dragFrom === idx,
+            'drop-at': dragging && dragTo === idx && dragFrom !== idx,
+          }"
           @click="selectedId = it.id"
-          @dragstart="onDragStart(it.id)"
-          @dragover="onDragOver(it.id, $event)"
-          @dragleave="overId = ''"
-          @drop.prevent="onDrop(it.id)"
         >
+          <span
+            class="grip"
+            title="拖动调整优先级"
+            @pointerdown="onHandleDown($event, idx)"
+          >⋮⋮</span>
           <span class="col-pri">{{ it.priority }}</span>
           <span class="col-name">
             <span class="nm">{{ it.name }}</span>
             <span v-if="it.empty" class="tag-empty">空占位</span>
             <span v-if="it.version" class="ver">{{ it.version }}</span>
+            <span v-for="t in it.tags" :key="t.id" class="tag-chip">{{ t.name }}</span>
           </span>
           <span class="col-cat">
             {{ store.categories.find((c) => c.id === it.categoryId)?.name ?? '未分类' }}
@@ -582,7 +694,7 @@ function kb(n: number): string {
             <button class="mini" type="button" title="下移" @click.stop="move(it.id, 1)">↓</button>
           </span>
           <span class="switch" :class="{ on: it.enabled }" @click.stop="toggle(it)" />
-        </button>
+        </div>
       </section>
 
       <!-- 右：详情 -->
@@ -614,6 +726,30 @@ function kb(n: number): string {
               <option v-for="c in store.categories" :key="c.id" :value="c.id">{{ c.name }}</option>
             </select>
           </div>
+          <div class="d-row vtop">
+            <span class="k">标记</span>
+            <span class="v wrap">
+              <button
+                v-for="t in store.tags"
+                :key="t.id"
+                class="tag-pick"
+                :class="{ on: selected.tags.some((x) => x.id === t.id) }"
+                type="button"
+                @click="toggleModTag(t.id)"
+              >
+                {{ t.name }}
+              </button>
+              <input
+                v-model="tagDraft"
+                class="tag-input"
+                type="text"
+                placeholder="新建标记，回车"
+                spellcheck="false"
+                @keydown.enter.prevent="createTag"
+              />
+            </span>
+          </div>
+
           <template v-if="selected.empty">
             <div class="d-hint">空占位：不部署任何文件，用来占住优先级挡位或给手改文件留容器。</div>
           </template>
@@ -878,6 +1014,115 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.grip {
+  width: 14px;
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
+  line-height: 1;
+  letter-spacing: -1px;
+  cursor: grab;
+  user-select: none;
+  flex: none;
+}
+.grip:active {
+  cursor: grabbing;
+}
+.row.dragging {
+  opacity: 0.5;
+}
+.row.drop-at {
+  box-shadow: inset 0 2px 0 var(--ck-accent);
+}
+.tag-chip {
+  font-size: 9px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+  flex: none;
+}
+.tag-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--ck-line);
+  flex-wrap: wrap;
+}
+.tag-bar-label {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.tag-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--ck-line);
+  background: transparent;
+  color: var(--ck-on-surface-2);
+  border-radius: 999px;
+  padding: 2px 4px 2px 8px;
+  font-size: 10px;
+  cursor: pointer;
+}
+.tag-btn.on {
+  border-color: var(--ck-accent);
+  color: var(--ck-accent);
+  background: var(--ck-accent-soft);
+}
+.tag-count {
+  color: var(--ck-on-surface-3);
+  font-variant-numeric: tabular-nums;
+}
+.tag-power {
+  font-size: 9px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface-2);
+}
+.tag-power:hover {
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+}
+.tag-power.off {
+  background: color-mix(in srgb, var(--ck-success, #2f9e6b) 16%, transparent);
+  color: var(--ck-success, #2f9e6b);
+}
+.tag-pick {
+  font-size: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ck-line);
+  background: transparent;
+  color: var(--ck-on-surface-3);
+  cursor: pointer;
+}
+.tag-pick.on {
+  border-color: var(--ck-accent);
+  color: var(--ck-accent);
+  background: var(--ck-accent-soft);
+}
+.tag-input {
+  width: 96px;
+  height: 20px;
+  padding: 0 7px;
+  font-size: 10px;
+  border-radius: 999px;
+  border: 1px dashed var(--ck-line-strong);
+  background: transparent;
+  color: var(--ck-on-surface);
+  outline: none;
+}
+.d-row.vtop {
+  align-items: flex-start;
+}
+.d-row .v.wrap {
+  flex-wrap: wrap;
+  display: flex;
+  gap: 4px;
+}
+
 .d-row .v .nowrap {
   white-space: nowrap;
 }
@@ -1346,7 +1591,8 @@ function kb(n: number): string {
 .list-head,
 .row {
   display: grid;
-  grid-template-columns: 30px minmax(0, 1fr) 76px 108px 54px 34px;
+  /* 把手 14 | 序号 26 | 名称 1fr | 分类 76 | 冲突 108 | 上下移 54 | 开关 34 */
+  grid-template-columns: 14px 26px minmax(0, 1fr) 76px 108px 54px 34px;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;

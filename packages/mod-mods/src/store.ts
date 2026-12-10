@@ -28,6 +28,18 @@ export interface ModRow {
   overwrittenBy: number
   /** 真正落到游戏目录的文件数（开关生效的可见结果） */
   deployedFiles: number
+  /** 标记（一个 MOD 可以有多个，用来批量启停） */
+  tags: Array<{ id: string; name: string; color: number }>
+}
+
+export interface TagRow {
+  id: string
+  name: string
+  color: number
+  /** 打了这个标记的 MOD 数 */
+  count: number
+  /** 其中已启用的数量 */
+  enabledCount: number
 }
 
 export interface CategoryRow {
@@ -158,6 +170,7 @@ export const useModsStore = defineStore('mods', {
     counts: { mods: 0, enabled: 0, categories: 0, empty: 0 },
     sameVolume: true,
     games: [] as GameRow[],
+    tags: [] as TagRow[],
     /** 是否已选过游戏（画廊是否自动跳过） */
     chosen: false,
     activeGameId: '', 
@@ -207,6 +220,8 @@ export const useModsStore = defineStore('mods', {
         this.games = g.items ?? []
         this.chosen = g.chosen
         this.activeGameId = g.activeGameId
+        const t = await ipc<{ items: TagRow[] }>('mods', 'tag_list')
+        this.tags = t.items ?? []
         this.counts = status.counts
         this.sameVolume = status.sameVolume
         this.items = mods.items ?? []
@@ -293,6 +308,39 @@ export const useModsStore = defineStore('mods', {
           detail?: { added: number; removed: number; copied: number }
         }
       }>('mods', 'mod_set_enabled', { id, enabled })
+      await this.load()
+      return r
+    },
+
+    /** 新建/改名标记（同名不会重复建，后端会返回已有 id） */
+    async saveTag(payload: { id?: string; name: string; color?: number }) {
+      const r = await ipc<{ id: string; existing?: boolean }>(
+        'mods',
+        'tag_save',
+        payload as Record<string, unknown>
+      )
+      await this.load()
+      return r
+    },
+
+    async removeTag(id: string) {
+      await ipc('mods', 'tag_remove', { id })
+      await this.load()
+    },
+
+    /** 设置某个 MOD 的标记集合（整体覆盖） */
+    async setModTags(modId: string, tagIds: string[]) {
+      await ipc('mods', 'mod_set_tags', { id: modId, tagIds })
+      await this.load()
+    },
+
+    /** 一键启停：把这个标记下的 MOD 全设成同一状态，后端会增量同步部署 */
+    async tagSetEnabled(id: string, enabled: boolean) {
+      const r = await ipc<{
+        affected: number
+        enabled: boolean
+        sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
+      }>('mods', 'tag_set_enabled', { id, enabled })
       await this.load()
       return r
     },

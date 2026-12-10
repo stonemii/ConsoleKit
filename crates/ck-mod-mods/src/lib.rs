@@ -128,6 +128,26 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         "ALTER TABLE mods_profile ADD COLUMN game_id TEXT NOT NULL DEFAULT 'cyberpunk2077';
          CREATE INDEX IF NOT EXISTS idx_mods_profile_game ON mods_profile(game_id);",
     ),
+    (
+        8,
+        // ① 分类按游戏隔离（各游戏的分类体系完全不同：赛博朋克有「基础前置/人物美化」，别的游戏没有）
+        // ② 标记：一个 MOD 可以有多个，用来批量启用/停用
+        "ALTER TABLE mods_category ADD COLUMN game_id TEXT NOT NULL DEFAULT 'cyberpunk2077';
+         CREATE INDEX IF NOT EXISTS idx_mods_category_game ON mods_category(game_id);
+         CREATE TABLE IF NOT EXISTS mods_tag (
+            id      TEXT PRIMARY KEY,
+            game_id TEXT NOT NULL,
+            name    TEXT NOT NULL,
+            color   INTEGER NOT NULL DEFAULT 0,
+            sort    INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS idx_mods_tag_game ON mods_tag(game_id);
+         CREATE TABLE IF NOT EXISTS mods_item_tag (
+            mod_id TEXT NOT NULL,
+            tag_id TEXT NOT NULL,
+            PRIMARY KEY (mod_id, tag_id)
+         );",
+    ),
 ];
 
 /// 标准 base64 编码（封面只有一张，够用，不为此引依赖）
@@ -418,11 +438,11 @@ impl ModsHandle {
                     "SELECT c.id, c.name, c.sort, c.color,
                             (SELECT COUNT(*) FROM mods_item m
                               WHERE m.category_id = c.id AND m.game_id = ?1) AS n
-                     FROM mods_category c ORDER BY c.sort, c.name",
+                     FROM mods_category c WHERE c.game_id = ?2 ORDER BY c.sort, c.name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
-                .query_map([gid], |r| {
+                .query_map(rusqlite::params![gid, gid], |r| {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "name": r.get::<_, String>(1)?,
@@ -440,6 +460,8 @@ impl ModsHandle {
     }
 
     fn category_save(&self, args: &Value) -> Result<Value, KernelError> {
+        // ⚠ 游戏 id 必须先取好：with_conn 闭包里再读设置会死锁（这个坑踩过三次了）
+        let gid = self.active_game().id;
         let name = str_arg(args, "name")?.trim().to_string();
         if name.is_empty() {
             return Err(KernelError::Module("分类名不能为空".into()));
@@ -450,8 +472,8 @@ impl ModsHandle {
             Some(id) => {
                 self.db.with_conn(|conn| {
                     conn.execute(
-                        "UPDATE mods_category SET name=?1, color=?2 WHERE id=?3",
-                        params![name, color, id],
+                        "UPDATE mods_category SET name=?1, color=?2 WHERE id=?3 AND game_id=?4",
+                        params![name, color, id, gid],
                     )
                     .map_err(|e| KernelError::Db(e.to_string()))?;
                     Ok(())
@@ -462,13 +484,16 @@ impl ModsHandle {
                 let id = new_id("cat");
                 self.db.with_conn(|conn| {
                     let sort: i64 = conn
-                        .query_row("SELECT COALESCE(MAX(sort), 0) + 1 FROM mods_category", [], |r| {
-                            r.get(0)
-                        })
+                        .query_row(
+                            "SELECT COALESCE(MAX(sort), 0) + 1 FROM mods_category WHERE game_id=?1",
+                            [gid],
+                            |r| r.get(0),
+                        )
                         .unwrap_or(1);
                     conn.execute(
-                        "INSERT INTO mods_category (id, name, sort, color) VALUES (?1, ?2, ?3, ?4)",
-                        params![id, name, sort, color],
+                        "INSERT INTO mods_category (id, name, sort, color, game_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![id, name, sort, color, gid],
                     )
                     .map_err(|e| KernelError::Db(e.to_string()))?;
                     Ok(())
@@ -483,6 +508,7 @@ impl ModsHandle {
     /// 删分类：把下面的 MOD 挪回「未分类」，不连带删 MOD
     fn category_remove(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
+        let gid = self.active_game().id;
         let moved = self.db.with_conn(|conn| {
             let n = conn
                 .execute(
@@ -490,7 +516,10 @@ impl ModsHandle {
                     params![id],
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
-            conn.execute("DELETE FROM mods_category WHERE id=?1", params![id])
+            conn.execute(
+                "DELETE FROM mods_category WHERE id=?1 AND game_id=?2",
+                params![id, gid],
+            )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(n)
         })?;
@@ -541,6 +570,39 @@ impl ModsHandle {
 
         // 已部署文件数：让「开关是否真的生效」在列表里看得见
         let gid = self.active_game().id;
+        // 每个 MOD 的标记（一次查完，避免 N+1）
+        let mod_tags: std::collections::HashMap<String, Vec<Value>> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT it.mod_id, t.id, t.name, t.color
+                         FROM mods_item_tag it JOIN mods_tag t ON t.id = it.tag_id
+                         ORDER BY t.sort, t.name",
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            json!({
+                                "id": r.get::<_, String>(1)?,
+                                "name": r.get::<_, String>(2)?,
+                                "color": r.get::<_, i64>(3)?,
+                            }),
+                        ))
+                    })
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .fold(std::collections::HashMap::new(), |mut acc, (mid, tag)| {
+                acc.entry(mid).or_insert_with(Vec::new).push(tag);
+                acc
+            });
         let deployed: std::collections::HashMap<String, i64> = self
             .db
             .with_conn(|conn| {
@@ -571,6 +633,7 @@ impl ModsHandle {
                         it["overwrittenBy"] = json!(by);
                     }
                     it["deployedFiles"] = json!(deployed.get(&id).copied().unwrap_or(0));
+                    it["tags"] = json!(mod_tags.get(&id).cloned().unwrap_or_default());
                 }
                 it
             })
@@ -1024,6 +1087,167 @@ impl ModsHandle {
         })?;
         self.changed("profile");
         Ok(json!({ "ok": true }))
+    }
+
+    // ---------------- 标记（M9） ----------------
+
+    /// 标记列表：只列当前游戏的，带「有多少 MOD 用了它」
+    fn tag_list(&self) -> Result<Value, KernelError> {
+        let gid = self.active_game().id;
+        let rows = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.id, t.name, t.color,
+                            (SELECT COUNT(*) FROM mods_item_tag it
+                               JOIN mods_item m ON m.id = it.mod_id
+                              WHERE it.tag_id = t.id AND m.game_id = ?1) AS n,
+                            (SELECT COUNT(*) FROM mods_item_tag it
+                               JOIN mods_item m ON m.id = it.mod_id
+                              WHERE it.tag_id = t.id AND m.game_id = ?1 AND m.enabled = 1) AS on_n
+                     FROM mods_tag t WHERE t.game_id = ?1 ORDER BY t.sort, t.name",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([gid], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "color": r.get::<_, i64>(2)?,
+                        "count": r.get::<_, i64>(3)?,
+                        "enabledCount": r.get::<_, i64>(4)?,
+                    }))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        Ok(json!({ "items": rows }))
+    }
+
+    fn tag_save(&self, args: &Value) -> Result<Value, KernelError> {
+        let gid = self.active_game().id;
+        let name = str_arg(args, "name")?.trim().to_string();
+        if name.is_empty() {
+            return Err(KernelError::Module("标记名不能为空".into()));
+        }
+        let color = args.get("color").and_then(|v| v.as_i64()).unwrap_or(0);
+        let id = opt_str(args, "id").filter(|s| !s.is_empty());
+        let id = match id {
+            Some(id) => {
+                self.db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE mods_tag SET name=?1, color=?2 WHERE id=?3 AND game_id=?4",
+                        params![name, color, id, gid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                    Ok(())
+                })?;
+                id
+            }
+            None => {
+                // 同名不重复建（大小写不敏感），直接把已有的还回去
+                let existing = self
+                    .db
+                    .with_conn(|conn| {
+                        let hit = conn
+                            .query_row(
+                                "SELECT id FROM mods_tag WHERE game_id=?1 AND lower(name)=lower(?2)",
+                                params![gid, name],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok();
+                        Ok(hit)
+                    })
+                    .unwrap_or(None);
+                if let Some(id) = existing {
+                    return Ok(json!({ "id": id, "existing": true }));
+                }
+                let id = new_id("tag");
+                self.db.with_conn(|conn| {
+                    let sort: i64 = conn
+                        .query_row(
+                            "SELECT COALESCE(MAX(sort), 0) + 1 FROM mods_tag WHERE game_id=?1",
+                            [gid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(1);
+                    conn.execute(
+                        "INSERT INTO mods_tag (id, game_id, name, color, sort) VALUES (?1,?2,?3,?4,?5)",
+                        params![id, gid, name, color, sort],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                    Ok(())
+                })?;
+                id
+            }
+        };
+        self.changed("tag");
+        Ok(json!({ "id": id }))
+    }
+
+    fn tag_remove(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let gid = self.active_game().id;
+        self.db.with_conn(|conn| {
+            conn.execute("DELETE FROM mods_item_tag WHERE tag_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_tag WHERE id=?1 AND game_id=?2", params![id, gid])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        self.changed("tag");
+        Ok(json!({ "ok": true }))
+    }
+
+    /// 设置一个 MOD 的标记集合（整体覆盖）
+    fn mod_set_tags(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let tags: Vec<String> = args
+            .get("tagIds")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        self.db.with_conn(|conn| {
+            conn.execute("DELETE FROM mods_item_tag WHERE mod_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            for t in &tags {
+                conn.execute(
+                    "INSERT OR IGNORE INTO mods_item_tag (mod_id, tag_id) VALUES (?1,?2)",
+                    params![id, t],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            Ok(())
+        })?;
+        self.changed("tag");
+        Ok(json!({ "id": id, "count": tags.len() }))
+    }
+
+    /// 一键启用/停用：把这个标记下的 MOD 全设成同一个状态，然后增量同步一次
+    fn tag_set_enabled(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let enabled = args
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| KernelError::Module("missing enabled".into()))?;
+        let gid = self.active_game().id;
+        let n = self.db.with_conn(|conn| {
+            let n = conn
+                .execute(
+                    "UPDATE mods_item SET enabled=?1, updated_at=?2
+                     WHERE game_id=?3 AND id IN (SELECT mod_id FROM mods_item_tag WHERE tag_id=?4)",
+                    params![i64::from(enabled), now_millis(), gid, id],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(n)
+        })?;
+        self.changed("mod");
+        let sync = match self.sync_deploy(if enabled { "tag-enable" } else { "tag-disable" }) {
+            Ok(v) => json!({ "synced": true, "detail": v }),
+            Err(e) => json!({ "synced": false, "error": e.to_string() }),
+        };
+        Ok(json!({ "affected": n, "enabled": enabled, "sync": sync }))
     }
 
     // ---------------- 安装 / 部署 / 卸载 ----------------
@@ -1835,6 +2059,26 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.category_save(&args)
             }),
+            wrap("tag_list", {
+                let h = self.handle.clone();
+                move |_| h.tag_list()
+            }),
+            wrap("tag_save", {
+                let h = self.handle.clone();
+                move |args| h.tag_save(&args)
+            }),
+            wrap("tag_remove", {
+                let h = self.handle.clone();
+                move |args| h.tag_remove(&args)
+            }),
+            wrap("mod_set_tags", {
+                let h = self.handle.clone();
+                move |args| h.mod_set_tags(&args)
+            }),
+            wrap("tag_set_enabled", {
+                let h = self.handle.clone();
+                move |args| h.tag_set_enabled(&args)
+            }),
             wrap("category_remove", {
                 let h = self.handle.clone();
                 move |args| h.category_remove(&args)
@@ -2627,6 +2871,103 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("不存在"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 枚举：同名标记不重复建；删标记只解绑不删 MOD；一键开关会真的改 enabled 并同步
+    #[test]
+    fn tags_lifecycle_and_batch_toggle() {
+        let (db, reg, game, base) = setup_with_game("tags");
+        let a = base.join("a.zip");
+        make_zip(&a, &[("r6/scripts/a.reds", b"A")]);
+        let b = base.join("b.zip");
+        make_zip(&b, &[("r6/scripts/b.reds", b"B")]);
+        let ia = call(&db, &reg, "install_zip", json!({ "path": a.to_string_lossy(), "name": "A" }))
+            .unwrap();
+        let ib = call(&db, &reg, "install_zip", json!({ "path": b.to_string_lossy(), "name": "B" }))
+            .unwrap();
+        let ida = ia["id"].as_str().unwrap().to_string();
+        let idb = ib["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "deploy", json!({})).unwrap();
+
+        // 建标记；同名再来一次应返回同一个 id
+        let t = call(&db, &reg, "tag_save", json!({ "name": "画质" })).unwrap();
+        let tid = t["id"].as_str().unwrap().to_string();
+        let again = call(&db, &reg, "tag_save", json!({ "name": "画质" })).unwrap();
+        assert_eq!(again["id"], tid, "同名不该重复建");
+        assert_eq!(again["existing"], true);
+
+        // 两个 MOD 都打上这个标记
+        call(&db, &reg, "mod_set_tags", json!({ "id": ida, "tagIds": [tid] })).unwrap();
+        call(&db, &reg, "mod_set_tags", json!({ "id": idb, "tagIds": [tid] })).unwrap();
+
+        let tags = call(&db, &reg, "tag_list", json!({})).unwrap();
+        assert_eq!(tags["items"][0]["count"], 2);
+        assert_eq!(tags["items"][0]["enabledCount"], 2);
+
+        // 列表里能看到标记
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let row = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == ida.as_str())
+            .unwrap();
+        assert_eq!(row["tags"][0]["name"], "画质");
+
+        // 一键停用：两个 MOD 都停，游戏目录里的文件也消失
+        let off = call(&db, &reg, "tag_set_enabled", json!({ "id": tid, "enabled": false })).unwrap();
+        assert_eq!(off["affected"], 2);
+        assert_eq!(off["sync"]["synced"], true);
+        assert!(!game.join("r6/scripts/a.reds").exists());
+        assert!(!game.join("r6/scripts/b.reds").exists());
+
+        // 一键启用：回来
+        call(&db, &reg, "tag_set_enabled", json!({ "id": tid, "enabled": true })).unwrap();
+        assert!(game.join("r6/scripts/a.reds").exists());
+
+        // 删标记：MOD 还在，只是没标记了
+        call(&db, &reg, "tag_remove", json!({ "id": tid })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert_eq!(list["items"].as_array().unwrap().len(), 2);
+        assert_eq!(list["items"][0]["tags"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 分类按游戏隔离：另一款游戏看不到、也删不掉本游戏的分类
+    #[test]
+    fn categories_are_scoped_per_game() {
+        let (db, reg, game, base) = setup_with_game("cat-game");
+        let c = call(&db, &reg, "category_save", json!({ "name": "人物美化" })).unwrap();
+        let cid = c["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "mod_create_empty", json!({ "name": "M", "categoryId": cid })).unwrap();
+        assert_eq!(
+            call(&db, &reg, "category_list", json!({})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 切到通用游戏：分类列表应为空
+        call(&db, &reg, "settings_set", json!({ "gameId": "generic" })).unwrap();
+        call(&db, &reg, "settings_set", json!({ "gameDir": game.to_string_lossy() })).unwrap();
+        assert_eq!(
+            call(&db, &reg, "category_list", json!({})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0,
+            "另一款游戏不该看到赛博朋克的分类"
+        );
+
+        // 在通用游戏删同一个 id：不该删掉赛博朋克那个
+        call(&db, &reg, "category_remove", json!({ "id": cid })).unwrap();
+        call(&db, &reg, "settings_set", json!({ "gameId": "cyberpunk2077" })).unwrap();
+        let cats = call(&db, &reg, "category_list", json!({})).unwrap();
+        assert_eq!(cats["items"].as_array().unwrap().len(), 1, "别的游戏不该删得掉");
 
         let _ = std::fs::remove_dir_all(&base);
     }
