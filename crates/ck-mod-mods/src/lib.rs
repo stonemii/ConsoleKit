@@ -542,7 +542,7 @@ impl ModsHandle {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, name, version, author, source_url, notes, enabled, priority,
-                            category_id, empty, install_kind, file_count, bytes
+                            category_id, empty, install_kind, file_count, bytes, created_at
                      FROM mods_item WHERE game_id=?1 ORDER BY priority, name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -562,6 +562,7 @@ impl ModsHandle {
                         "installKind": r.get::<_, String>(10)?,
                         "fileCount": r.get::<_, i64>(11)?,
                         "bytes": r.get::<_, i64>(12)?,
+                        "createdAt": r.get::<_, i64>(13)?,
                         // 覆盖/被覆盖：来自部署计划（同一路径上的候选数）
                         "overwrites": 0,
                         "overwrittenBy": 0,

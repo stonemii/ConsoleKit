@@ -54,6 +54,24 @@ const dragging = ref(false)
 const confirmUninstallOpen = ref(false)
 const tagDraft = ref('')
 const tagFilter = ref('')
+/**
+ * 视图排序与加载顺序是**两件事**：
+ * - 加载顺序（priority）是数据，决定谁覆盖谁，写进 modlist.txt
+ * - 排序只是看的方式，不改任何数据
+ * 只有「按加载顺序」这一种视图下，拖动才等于改加载顺序。
+ */
+type SortMode = 'priority' | 'name' | 'name-desc' | 'time-desc' | 'time-asc'
+const SORT_KEY = 'ck.mods.sortMode'
+const sortMode = ref<SortMode>(
+  (localStorage.getItem(SORT_KEY) as SortMode | null) ?? 'priority'
+)
+const sortingByLoadOrder = computed(() => sortMode.value === 'priority')
+
+function setSortMode(mode: SortMode) {
+  sortMode.value = mode
+  localStorage.setItem(SORT_KEY, mode)
+}
+
 /** 正在内联编辑加载顺序的那条 */
 const prioEditId = ref('')
 const prioDraft = ref('1')
@@ -71,13 +89,29 @@ const filtered = computed(() => {
   if (activeCat.value === '') list = list.filter((it) => !it.categoryId)
   else if (activeCat.value !== 'all') list = list.filter((it) => it.categoryId === activeCat.value)
   if (tagFilter.value) list = list.filter((it) => it.tags.some((t) => t.id === tagFilter.value))
-  if (!kw) return list
-  return list.filter(
-    (it) =>
-      it.name.toLowerCase().includes(kw) ||
-      it.author.toLowerCase().includes(kw) ||
-      it.notes.toLowerCase().includes(kw)
-  )
+  if (kw) {
+    list = list.filter(
+      (it) =>
+        it.name.toLowerCase().includes(kw) ||
+        it.author.toLowerCase().includes(kw) ||
+        it.notes.toLowerCase().includes(kw)
+    )
+  }
+  // 视图排序：只影响"看到什么顺序"，不碰 priority
+  const byName = (a: ModRow, b: ModRow) => a.name.localeCompare(b.name, 'zh-Hans-CN')
+  const byTime = (a: ModRow, b: ModRow) => a.createdAt - b.createdAt
+  switch (sortMode.value) {
+    case 'name':
+      return [...list].sort(byName)
+    case 'name-desc':
+      return [...list].sort((a, b) => byName(b, a))
+    case 'time-desc':
+      return [...list].sort((a, b) => byTime(b, a))
+    case 'time-asc':
+      return [...list].sort(byTime)
+    default:
+      return list // 后端已按 priority 排好
+  }
 })
 
 onMounted(async () => {
@@ -183,6 +217,10 @@ async function removeCategory(id: string) {
  */
 function onHandleDown(e: PointerEvent, idx: number) {
   e.preventDefault()
+  if (!sortingByLoadOrder.value) {
+    store.flash('error', '当前按名称/时间显示，拖动不会改加载顺序；切回「按加载顺序」再拖')
+    return
+  }
   if (filtered.value.length < 2) return
   dragFrom.value = idx
   dragTo.value = idx
@@ -634,6 +672,24 @@ function kb(n: number): string {
       <section class="list-pane">
         <div class="list-search">
           <input v-model="q" type="search" placeholder="搜索名字 / 作者 / 备注" spellcheck="false" />
+          <label class="sort-pick" title="只改变显示顺序，不影响谁覆盖谁（加载顺序是数据）">
+            <span>显示</span>
+            <select :value="sortMode" @change="setSortMode(($event.target as HTMLSelectElement).value as SortMode)">
+              <option value="priority">按加载顺序</option>
+              <option value="name">名称 A→Z</option>
+              <option value="name-desc">名称 Z→A</option>
+              <option value="time-desc">最近安装优先</option>
+              <option value="time-asc">最早安装优先</option>
+            </select>
+          </label>
+        </div>
+
+        <!-- 非「按加载顺序」视图时，明确告诉用户拖动无效 -->
+        <div v-if="!sortingByLoadOrder" class="view-note">
+          当前按{{ sortMode === 'name' ? '名称 A→Z' : sortMode === 'name-desc' ? '名称 Z→A' : sortMode === 'time-desc' ? '最近安装' : '最早安装' }}显示 ——
+          这只改变查看顺序。加载顺序（谁覆盖谁）没变，
+          <button class="link" type="button" @click="setSortMode('priority')">切回按加载顺序</button>
+          才能拖动调整。
         </div>
         <div v-if="store.tags.length" class="tag-bar">
           <span class="tag-bar-label">包</span>
@@ -658,8 +714,11 @@ function kb(n: number): string {
 
         <div class="list-head">
           <span />
-          <span class="col-pri" title="越靠前越优先。赛博朋克 2077 里先加载者胜，所以第 1 位覆盖后面所有">
-            顺序
+          <span
+            class="col-pri"
+            title="加载位：数字越小越先加载、越优先。赛博朋克 2077 里先加载者胜，第 1 位覆盖后面所有。它与「显示」排序无关。"
+          >
+            加载位
           </span>
           <span class="col-name">MOD</span>
           <span class="col-cat">分类</span>
@@ -688,7 +747,8 @@ function kb(n: number): string {
         >
           <span
             class="grip"
-            title="拖动调整优先级"
+            :class="{ disabled: !sortingByLoadOrder }"
+            :title="sortingByLoadOrder ? '拖动调整加载顺序' : '当前不是「按加载顺序」显示，拖动不改加载顺序'"
             @pointerdown="onHandleDown($event, idx)"
           >⋮⋮</span>
           <span class="col-pri">
@@ -771,7 +831,7 @@ function kb(n: number): string {
             </span>
           </div>
           <div class="d-row">
-            <span class="k">加载顺序</span>
+            <span class="k">加载位</span>
             <span class="v">
               <span class="prio-line">
                 第
@@ -1092,6 +1152,51 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.sort-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.sort-pick select {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  outline: none;
+}
+.list-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.view-note {
+  padding: 6px 12px;
+  font-size: 10px;
+  line-height: 1.7;
+  color: var(--ck-on-surface-3);
+  background: var(--ck-panel-sunken);
+  border-bottom: 1px solid var(--ck-line);
+}
+.link {
+  border: none;
+  background: transparent;
+  color: var(--ck-accent);
+  font-size: 10px;
+  cursor: pointer;
+  padding: 0;
+  text-decoration: underline;
+}
+.grip.disabled {
+  opacity: 0.25;
+  cursor: not-allowed;
+}
+
 .prio-btn {
   border: 1px dashed var(--ck-line);
   background: transparent;
@@ -1322,7 +1427,8 @@ function kb(n: number): string {
   border-bottom: 1px solid var(--ck-line);
 }
 .list-search input {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   height: 26px;
   padding: 0 9px;
   font-size: 11px;
@@ -1761,8 +1867,8 @@ function kb(n: number): string {
 .list-head,
 .row {
   display: grid;
-  /* 把手 14 | 序号 26 | 名称 1fr | 分类 76 | 冲突 108 | 上下移 54 | 开关 34 */
-  grid-template-columns: 14px 26px minmax(0, 1fr) 76px 108px 54px 34px;
+  /* 把手 14 | 加载位 46 | 名称 1fr | 分类 76 | 冲突 108 | 上下移 54 | 开关 34 */
+  grid-template-columns: 14px 46px minmax(0, 1fr) 76px 108px 54px 34px;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;
@@ -1794,6 +1900,7 @@ function kb(n: number): string {
 .col-pri {
   color: var(--ck-on-surface-3);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .col-name {
   display: flex;

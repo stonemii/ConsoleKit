@@ -32,6 +32,8 @@ export interface ModRow {
   tags: Array<{ id: string; name: string; color: number }>
   /** 所属包里有一个被停用 → 即使自身启用也不生效 */
   bundleBlocked: boolean
+  /** 安装时间（视图排序用，与加载顺序无关） */
+  createdAt: number
 }
 
 export interface TagRow {
