@@ -1,7 +1,7 @@
 {
   "name": "consolekit",
   "private": true,
-  "version": "0.3.33",
+  "version": "0.3.34",
   "packageManager": "pnpm@12.3.4",
   "scripts": {
     "dev": "pnpm --filter @ck/desktop dev",
