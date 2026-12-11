@@ -103,7 +103,7 @@ export interface ModsSettings {
 
 export interface ConflictItem {
   rel: string
-  /** 胜负是「覆盖规则」定的（而非加载位） */
+  /** 胜负是「覆盖规则」定的（而非优先级顺序） */
   byRule: boolean
   chain: Array<{ modId: string; name: string; priority: number }>
 }
@@ -380,21 +380,24 @@ export const useModsStore = defineStore('mods', {
       return r
     },
 
-    /** 直接设到第 N 位（1 基）：其余顺延，后端会把优先级重写成连续的 1..N */
+    /** 直接设优先级数值（任意整数，越小越优先；允许重复，相同按名字排） */
     async setPriority(id: string, priority: number) {
       const r = await ipc<{
         priority: number
-        count: number
         sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
       }>('mods', 'mod_set_priority', { id, priority })
       await this.load()
       return r
     },
 
-    /** 拖拽结束调一次，整份顺序写回 */
-    async reorder(ids: string[]) {
-      await ipc('mods', 'mod_reorder', { ids })
+    /** 拖动落点：插到 beforeId 之前（beforeId 为空 = 放最后）。后端有间隙取中点，没间隙才腾位 */
+    async moveMod(id: string, beforeId: string | null) {
+      const r = await ipc<{
+        priority: number
+        sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
+      }>('mods', 'mod_move', { id, beforeId: beforeId ?? '' })
       await this.load()
+      return r
     },
 
     /** 安装前预览：只看压缩包结构，不落盘 */

@@ -59,7 +59,7 @@ const tagFilter = ref('')
  * 视图排序与加载顺序是**两件事**：
  * - 加载顺序（priority）是数据，决定谁覆盖谁，写进 modlist.txt
  * - 排序只是看的方式，不改任何数据
- * 只有「按加载顺序」这一种视图下，拖动才等于改加载顺序。
+ * 只有「按优先级」这一种视图下，拖动才等于改优先级。
  */
 type SortMode = 'priority' | 'name' | 'name-desc' | 'time-desc' | 'time-asc'
 const SORT_KEY = 'ck.mods.sortMode'
@@ -227,7 +227,7 @@ async function removeCategory(id: string) {
 function onHandleDown(e: PointerEvent, idx: number) {
   e.preventDefault()
   if (!sortingByLoadOrder.value) {
-    store.flash('error', '当前按名称/时间显示，拖动不会改加载顺序；切回「按加载顺序」再拖')
+    store.flash('error', '当前按名称/时间显示，拖动不会改优先级；切回「按优先级」再拖')
     return
   }
   if (filtered.value.length < 2) return
@@ -266,15 +266,9 @@ async function onPointerUp() {
   const moving = list[from]
   const anchor = list[to]
   if (!moving || !anchor || moving.id === anchor.id) return
-  // 写回的是**全局**顺序：在全局数组里把 moving 挪到 anchor 的位置
-  const ids = store.items.map((it) => it.id)
-  const fi = ids.indexOf(moving.id)
-  const ti = ids.indexOf(anchor.id)
-  if (fi < 0 || ti < 0) return
-  ids.splice(fi, 1)
-  ids.splice(ti, 0, moving.id)
+  // 落到 anchor 之前：后端有空隙就取中点（不打扰别人的数字），没空隙才腾一位
   try {
-    await store.reorder(ids)
+    await store.moveMod(moving.id, anchor.id)
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -385,7 +379,7 @@ async function commitPrio(it: ModRow) {
       store.flash('error', `顺序已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
       return
     }
-    store.flash('info', `「${it.name}」已排到第 ${r.priority} 位（共 ${r.count} 条）`)
+    store.flash('info', `「${it.name}」的优先级设为 ${r.priority}`)
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -433,15 +427,17 @@ async function changeCategory(e: Event) {
 }
 
 /** 上移/下移：改的是全局优先级（跨分类也生效） */
+/** 上移/下移 = 与相邻那条交换优先级数值（只动两行，不重排全局） */
 async function move(id: string, dir: -1 | 1) {
-  const ids = store.items.map((it) => it.id)
-  const i = ids.indexOf(id)
+  const list = store.items
+  const i = list.findIndex((it) => it.id === id)
   const j = i + dir
-  if (i < 0 || j < 0 || j >= ids.length) return
-  const next = [...ids]
-  ;[next[i], next[j]] = [next[j], next[i]]
+  if (i < 0 || j < 0 || j >= list.length) return
+  const a = list[i]
+  const b = list[j]
   try {
-    await store.reorder(next)
+    await store.setPriority(a.id, b.priority)
+    await store.setPriority(b.id, a.priority)
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -752,7 +748,7 @@ function kb(n: number): string {
           <label class="sort-pick" title="只改变显示顺序，不影响谁覆盖谁（加载顺序是数据）">
             <span>显示</span>
             <select :value="sortMode" @change="setSortMode(($event.target as HTMLSelectElement).value as SortMode)">
-              <option value="priority">按加载顺序</option>
+              <option value="priority">按优先级</option>
               <option value="name">名称 A→Z</option>
               <option value="name-desc">名称 Z→A</option>
               <option value="time-desc">最近安装优先</option>
@@ -761,11 +757,11 @@ function kb(n: number): string {
           </label>
         </div>
 
-        <!-- 非「按加载顺序」视图时，明确告诉用户拖动无效 -->
+        <!-- 非「按优先级」视图时，明确告诉用户拖动无效 -->
         <div v-if="!sortingByLoadOrder" class="view-note">
           当前按{{ sortMode === 'name' ? '名称 A→Z' : sortMode === 'name-desc' ? '名称 Z→A' : sortMode === 'time-desc' ? '最近安装' : '最早安装' }}显示 ——
-          这只改变查看顺序。加载顺序（谁覆盖谁）没变，
-          <button class="link" type="button" @click="setSortMode('priority')">切回按加载顺序</button>
+          这只改变查看顺序。优先级（谁覆盖谁）没变，
+          <button class="link" type="button" @click="setSortMode('priority')">切回按优先级</button>
           才能拖动调整。
         </div>
         <div v-if="store.tags.length" class="tag-bar">
@@ -797,11 +793,10 @@ function kb(n: number): string {
           <span />
           <span
             class="col-pri"
-            title="加载位：数字越小越先加载、越优先。赛博朋克 2077 里先加载者胜，第 1 位覆盖后面所有。它与「显示」排序无关。"
+            title="优先级：数字越小越先加载（先加载者胜）。可以填任意整数，也允许重复——相同则按名字排。它与「显示」排序无关。"
           >
-            加载位
+            优先级
           </span>
-          <span class="col-state">状态</span>
           <span class="col-name">MOD</span>
           <span class="col-cat">分类</span>
           <span class="col-conf">冲突</span>
@@ -830,7 +825,7 @@ function kb(n: number): string {
           <span
             class="grip"
             :class="{ disabled: !sortingByLoadOrder }"
-            :title="sortingByLoadOrder ? '拖动调整加载顺序' : '当前不是「按加载顺序」显示，拖动不改加载顺序'"
+            :title="sortingByLoadOrder ? '拖动调整加载顺序' : '当前不是「按优先级」显示，拖动不改优先级'"
             @pointerdown="onHandleDown($event, idx)"
           >⋮⋮</span>
           <span class="col-pri">
@@ -839,7 +834,6 @@ function kb(n: number): string {
               v-model="prioDraft"
               class="prio-input"
               type="number"
-              min="1"
               @click.stop
               @keydown.enter.prevent="commitPrio(it)"
               @keydown.esc.prevent="prioEditId = ''"
@@ -849,16 +843,11 @@ function kb(n: number): string {
               v-else
               class="prio-btn"
               type="button"
-              :title="`全局第 ${it.priority} 位（共 ${store.items.length} 条）—— 点一下直接改数字`"
+              :title="`优先级 ${it.priority}（越小越优先）—— 点一下可以直接改，任意整数`"
               @click.stop="startPrio(it)"
             >
               {{ it.priority }}
             </button>
-          </span>
-          <span class="col-state">
-            <span class="state" :class="it.enabled ? 'on' : 'off'">
-              {{ it.enabled ? '启用' : '停用' }}
-            </span>
           </span>
           <span class="col-name">
             <span class="nm">{{ it.name }}</span>
@@ -918,14 +907,12 @@ function kb(n: number): string {
             </span>
           </div>
           <div class="d-row">
-            <span class="k">加载位</span>
+            <span class="k">优先级</span>
             <span class="v">
               <span class="prio-line">
-                第
                 <input
                   class="prio-input inline"
                   type="number"
-                  min="1"
                   :value="selected.priority"
                   @change="
                     (e) =>
@@ -934,12 +921,11 @@ function kb(n: number): string {
                         .catch((err: unknown) => store.flash('error', String(err)))
                   "
                 />
-                位（共 {{ store.items.length }} 条）
               </span>
             </span>
           </div>
           <p class="d-hint">
-            越靠前越优先 —— 赛博朋克 2077 里先加载者胜，第 1 位的资源会盖住后面所有同路径资源。
+            数值越小越优先（赛博朋克 2077 里先加载者胜）。可以填任意整数，也允许重复——重复时按名字排。
           </p>
           <div class="d-row">
             <span class="k">覆盖规则</span>
@@ -1033,7 +1019,7 @@ function kb(n: number): string {
         <button class="ctx-item" type="button" @click="ctx && toggle(ctx.mod); closeCtx()">
           {{ ctx.mod.enabled ? '停用' : '启用' }}
         </button>
-        <button class="ctx-item" type="button" @click="ctx && startPrio(ctx.mod); closeCtx()">改加载位…</button>
+        <button class="ctx-item" type="button" @click="ctx && startPrio(ctx.mod); closeCtx()">改优先级…</button>
         <div class="ctx-sep" />
         <button class="ctx-item danger" type="button" @click="ctx && askUninstall(); closeCtx()">卸载…</button>
       </div>
@@ -1427,27 +1413,6 @@ function kb(n: number): string {
   color: var(--ck-warning, #b6861f);
 }
 
-/* 状态列：停用要一眼看出来，别靠"没开关"去猜 */
-.col-state {
-  font-size: 10px;
-  white-space: nowrap;
-}
-.state {
-  display: inline-block;
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-}
-.state.on {
-  color: var(--ck-success, #2f9e6b);
-  background: color-mix(in srgb, var(--ck-success, #2f9e6b) 14%, transparent);
-}
-.state.off {
-  color: var(--ck-on-surface-3);
-  background: var(--ck-panel-sunken);
-  border-color: var(--ck-line);
-}
-/* 组开关的"部分启用"：半实半虚 */
 .switch.sm.mixed {
   background: linear-gradient(
     90deg,
@@ -2174,8 +2139,8 @@ function kb(n: number): string {
 .list-head,
 .row {
   display: grid;
-  /* 把手 14 | 加载位 46 | 状态 44 | 名称 1fr | 分类 76 | 冲突 108 | 上下移 54 | 开关 34 */
-  grid-template-columns: 14px 46px 44px minmax(0, 1fr) 76px 108px 54px 34px;
+  /* 把手 14 | 优先级 64 | 名称 1fr | 分类 76 | 冲突 108 | 上下移 54 | 开关 34 */
+  grid-template-columns: 14px 64px minmax(0, 1fr) 76px 108px 54px 34px;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;
