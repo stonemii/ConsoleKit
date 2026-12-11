@@ -221,25 +221,41 @@ async function removeCategory(id: string) {
 }
 
 /**
- * 拖拽排序：指针事件实现（HTML5 drag 在 <button> 上不可靠，也没有落点提示）。
- * 按下把手 → 移动时用行中点算目标索引 → 松开写回整份顺序。
+ * 拖拽排序：整行都能拖（不用非得抓那个小把手），按下后移动超过 4px 才算开始，
+ * 这样"点一下选中"不会被误判成拖动。
+ *
+ * 视图不是「按优先级」时，拖动意图很明确（就是想调顺序），所以直接切到按优先级
+ * 再继续拖，而不是把用户拦在门外。
  */
-function onHandleDown(e: PointerEvent, idx: number) {
-  e.preventDefault()
-  if (!sortingByLoadOrder.value) {
-    store.flash('error', '当前按名称/时间显示，拖动不会改优先级；切回「按优先级」再拖')
-    return
-  }
+const dragArm = ref<{ id: string; y: number; started: boolean } | null>(null)
+/** 落点：在第 idx 行的上方还是下方 */
+const dropAt = ref<{ idx: number; after: boolean } | null>(null)
+
+function onRowPointerDown(e: PointerEvent, it: ModRow, idx: number) {
+  if (e.button !== 0) return
+  const t = e.target as HTMLElement
+  // 开关、按钮、输入框上的操作不能被拖动劫持
+  if (t.closest('button, input, select, textarea, .switch')) return
   if (filtered.value.length < 2) return
+  dragArm.value = { id: it.id, y: e.clientY, started: false }
   dragFrom.value = idx
-  dragTo.value = idx
-  dragging.value = true
-  window.addEventListener('pointermove', onPointerMove)
-  window.addEventListener('pointerup', onPointerUp, { once: true })
+  window.addEventListener('pointermove', onRowPointerMove)
+  window.addEventListener('pointerup', onRowPointerUp, { once: true })
 }
 
-function onPointerMove(e: PointerEvent) {
-  if (!dragging.value) return
+function onRowPointerMove(e: PointerEvent) {
+  const arm = dragArm.value
+  if (!arm) return
+  if (!arm.started) {
+    if (Math.abs(e.clientY - arm.y) < 4) return
+    arm.started = true
+    dragging.value = true
+    // 其它视图下拖动 = 明确要调顺序：自动切回来，别让用户先去找下拉框
+    if (!sortingByLoadOrder.value) {
+      setSortMode('priority')
+      store.flash('info', '已切到「按优先级」显示，继续拖动即可调整顺序')
+    }
+  }
   const rows = Array.from(document.querySelectorAll('.list-pane .row')) as HTMLElement[]
   if (!rows.length) return
   const y = e.clientY
@@ -247,30 +263,48 @@ function onPointerMove(e: PointerEvent) {
     const b = r.getBoundingClientRect()
     return y >= b.top && y <= b.bottom
   })
+  let after = false
   if (idx < 0) {
     const first = rows[0].getBoundingClientRect()
     idx = y < first.top ? 0 : rows.length - 1
+    after = y > first.top
+  } else {
+    const b = rows[idx].getBoundingClientRect()
+    after = y > b.top + b.height / 2
   }
-  dragTo.value = Math.max(0, Math.min(rows.length - 1, idx))
+  dropAt.value = { idx: Math.max(0, Math.min(rows.length - 1, idx)), after }
+  dragTo.value = dropAt.value.idx
 }
 
-async function onPointerUp() {
-  window.removeEventListener('pointermove', onPointerMove)
+async function onRowPointerUp() {
+  window.removeEventListener('pointermove', onRowPointerMove)
+  const arm = dragArm.value
+  const drop = dropAt.value
   const from = dragFrom.value
-  const to = dragTo.value
+  dragArm.value = null
+  dropAt.value = null
   dragging.value = false
   dragFrom.value = -1
   dragTo.value = -1
-  if (from < 0 || to < 0 || from === to) return
+  if (!arm?.started || !drop) return
+
   const list = filtered.value
-  const moving = list[from]
-  const anchor = list[to]
-  if (!moving || !anchor || moving.id === anchor.id) return
-  // 落到 anchor 之前：后端有空隙就取中点（不打扰别人的数字），没空隙才腾一位
+  const moving = list.find((x) => x.id === arm.id)
+  const overRow = list[drop.idx]
+  if (!moving || !overRow) return
+  // 目标位置 = 落到某行下方时算"它后面"
+  const rest = list.filter((x) => x.id !== moving.id).map((x) => x.id)
+  let pos = rest.indexOf(overRow.id)
+  if (pos < 0) pos = rest.length
+  else if (drop.after) pos += 1
+  const beforeId = rest[pos] ?? null
+  if (beforeId === moving.id) return
   try {
-    await store.moveMod(moving.id, anchor.id)
+    await store.moveMod(moving.id, beforeId)
   } catch (e) {
     store.flash('error', String(e))
+  } finally {
+    if (from < 0) return
   }
 }
 
@@ -817,17 +851,14 @@ function kb(n: number): string {
             on: it.id === selectedId,
             off: !it.enabled,
             dragging: dragging && dragFrom === idx,
-            'drop-at': dragging && dragTo === idx && dragFrom !== idx,
+            'drop-before': dragging && dropAt?.idx === idx && !dropAt.after,
+            'drop-after': dragging && dropAt?.idx === idx && dropAt.after,
           }"
           @click="selectedId = it.id"
           @contextmenu.prevent="openCtx($event, it)"
+          @pointerdown="onRowPointerDown($event, it, idx)"
         >
-          <span
-            class="grip"
-            :class="{ disabled: !sortingByLoadOrder }"
-            :title="sortingByLoadOrder ? '拖动调整加载顺序' : '当前不是「按优先级」显示，拖动不改优先级'"
-            @pointerdown="onHandleDown($event, idx)"
-          >⋮⋮</span>
+          <span class="grip" title="按住拖动调整优先级（整行都可以拖）">⋮⋮</span>
           <span class="col-pri">
             <input
               v-if="prioEditId === it.id"
@@ -944,7 +975,7 @@ function kb(n: number): string {
             </select>
           </div>
           <div class="d-row vtop">
-            <span class="k">所属MOD组</span>
+            <span class="k">MOD组</span>
             <span class="v wrap">
               <button
                 v-for="t in store.tags"
@@ -960,7 +991,7 @@ function kb(n: number): string {
                 v-model="tagDraft"
                 class="tag-input"
                 type="text"
-                placeholder="新建 MOD组，回车"
+                placeholder="新建组，回车"
                 spellcheck="false"
                 @keydown.enter.prevent="createTag"
               />
@@ -1464,10 +1495,6 @@ function kb(n: number): string {
   padding: 0;
   text-decoration: underline;
 }
-.grip.disabled {
-  opacity: 0.25;
-  cursor: not-allowed;
-}
 
 .prio-btn {
   border: 1px dashed var(--ck-line);
@@ -1485,7 +1512,7 @@ function kb(n: number): string {
   color: var(--ck-accent);
 }
 .prio-input {
-  width: 34px;
+  width: 46px;
   height: 20px;
   padding: 0 2px;
   text-align: center;
@@ -1502,7 +1529,7 @@ function kb(n: number): string {
   margin: 0;
 }
 .prio-input.inline {
-  width: 44px;
+  width: 60px;
   height: 22px;
   font-size: 11px;
 }
@@ -1575,10 +1602,14 @@ function kb(n: number): string {
   cursor: grabbing;
 }
 .row.dragging {
-  opacity: 0.5;
+  opacity: 0.45;
+  background: var(--ck-accent-soft);
 }
-.row.drop-at {
+.row.drop-before {
   box-shadow: inset 0 2px 0 var(--ck-accent);
+}
+.row.drop-after {
+  box-shadow: inset 0 -2px 0 var(--ck-accent);
 }
 .tag-chip {
   font-size: 9px;
@@ -1651,7 +1682,7 @@ function kb(n: number): string {
   background: var(--ck-accent-soft);
 }
 .tag-input {
-  width: 96px;
+  width: 82px;
   height: 20px;
   padding: 0 7px;
   font-size: 10px;
