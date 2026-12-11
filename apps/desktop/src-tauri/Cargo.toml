@@ -1,6 +1,6 @@
 [package]
 name = "consolekit"
-version = "0.3.36"
+version = "0.3.37"
 edition = "2021"
 description = "ConsoleKit desktop shell"
 
