@@ -5,10 +5,10 @@
  * 优先级语义与引擎一致：**数字小 = 靠前 = 优先**（CP2077 先加载者胜）。
  * 安装 → 部署 → 冲突 → 卸载都走同一份「部署计划」，UI 里的覆盖计数与冲突数不是估的。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ConfirmDialog, PageHeader, Skeleton } from '@ck/ui'
-import { ipc, shellPickFile } from '@ck/kernel'
+import { ipc, onFileDrop, shellPickFiles } from '@ck/kernel'
 import {
   useModsStore,
   type Conflicts,
@@ -33,8 +33,28 @@ const newEmptyName = ref('')
 const catDraft = ref('')
 
 /** 安装流程：先预览再确认 */
-const pendingZip = ref<{ path: string; preview: InstallPreview } | null>(null)
-const installing = ref(false)
+
+/** 待安装队列（支持一次多个包；每个包独立状态，坏的不会拖累好的） */
+interface PendItem {
+  path: string
+  name: string
+  status: 'inspecting' | 'ok' | 'error'
+  error?: string
+  preview?: InstallPreview
+  /** 与现有 MOD 同名（装完会出现两条同名记录） */
+  dup?: string
+  checked: boolean
+}
+const pending = ref<PendItem[]>([])
+const installCat = ref<string | null>(null)
+const autoDeployAfter = ref(true)
+const installingAll = ref(false)
+const installingText = ref('')
+/** 拖文件进窗口时的整屏提示 */
+const dropHover = ref(false)
+
+const pendingOk = computed(() => pending.value.filter((p) => p.status === 'ok'))
+const pendingChecked = computed(() => pendingOk.value.filter((p) => p.checked))
 const deploying = ref(false)
 const drift = ref<DriftResult | null>(null)
 const conflicts = ref<Conflicts | null>(null)
@@ -133,6 +153,7 @@ onMounted(async () => {
   if (store.items.length) selectedId.value = store.items[0].id
   syncForm()
   if (selectedId.value) void loadTree(selectedId.value)
+  void setupDrop()
 })
 
 watch(selectedId, (id) => {
@@ -504,46 +525,147 @@ async function remove(it: ModRow | null) {
   }
 }
 
-/** 选压缩包 → 只读预览（文件数、落点、是否剥一层壳）→ 用户确认后才落盘 */
-async function pickZip() {
+/**
+ * 安装入口：一次可以选多个包（也可以直接把文件拖进窗口）。
+ * 每个包先做只读预览，坏包只标记自己、不影响别的包；确认后统一落盘。
+ */
+async function pickZips() {
   if (!store.settings?.gameDir) {
     store.flash('error', '先到「设置」里填游戏目录')
     openSettings()
     return
   }
-  const path = await shellPickFile('MOD 压缩包', 'zip')
-  if (!path) return
-  busy.value = 'inspect'
   try {
-    const preview = await store.inspectZip(path)
-    pendingZip.value = { path, preview }
+    const paths = await shellPickFiles('MOD 压缩包（可多选）', 'zip')
+    if (!paths?.length) return
+    await addPaths(paths)
   } catch (e) {
     store.flash('error', String(e))
-  } finally {
-    busy.value = ''
   }
 }
 
-async function confirmInstall() {
-  if (!pendingZip.value) return
-  installing.value = true
-  try {
-    const r = await store.installZip(
-      pendingZip.value.path,
-      undefined,
-      activeCat.value === 'all' ? null : activeCat.value
-    )
-    pendingZip.value = null
-    selectedId.value = r.id
-    store.flash(
-      'info',
-      `已安装 ${r.files} 个文件${r.archives ? ` · ${r.archives} 个 archive / ${r.resources} 个资源` : ''}，记得点「部署」`
-    )
-  } catch (e) {
-    store.flash('error', String(e))
-  } finally {
-    installing.value = false
+function baseName(path: string): string {
+  const seg = path.split(/[\\/]/).pop() ?? path
+  return seg.replace(/\.(zip|7z|rar)$/i, '')
+}
+
+/** 把一批路径加入队列并逐个预览 */
+async function addPaths(paths: string[]) {
+  if (!store.settings?.gameDir) {
+    store.flash('error', '先到「设置」里填游戏目录')
+    return
   }
+  const added: PendItem[] = paths.map((path) => {
+    const name = baseName(path)
+    const notZip = !/\.zip$/i.test(path)
+    return {
+      path,
+      name,
+      status: notZip ? 'error' : 'inspecting',
+      error: notZip ? '只支持 .zip；7z / rar 请先解压后重新打包为 zip' : undefined,
+      checked: !notZip,
+    }
+  })
+  pending.value = [...pending.value.filter((p) => p.status !== 'error'), ...added]
+  if (installCat.value === null) {
+    installCat.value = activeCat.value === 'all' ? null : activeCat.value
+  }
+  await Promise.all(
+    pending.value
+      .filter((p) => p.status === 'inspecting')
+      .map(async (item) => {
+        try {
+          const preview = await store.inspectZip(item.path)
+          item.preview = preview
+          item.status = 'ok'
+          // 同名检测：装完会出现两条同名记录，提醒用户
+          const hit = store.items.find((m) => m.name.toLowerCase() === item.name.toLowerCase())
+          if (hit) item.dup = hit.name
+        } catch (e) {
+          item.status = 'error'
+          const msg = String(e)
+          item.error = /zip|压缩/i.test(msg) ? `读不了这个包：${msg}` : msg
+        }
+      })
+  )
+  // 队列里自己重名的，也标出来
+  const seen = new Map<string, number>()
+  for (const it of pending.value) {
+    if (it.status !== 'ok') continue
+    const k = it.name.toLowerCase()
+    seen.set(k, (seen.get(k) ?? 0) + 1)
+  }
+  for (const it of pending.value) {
+    if (it.status === 'ok' && (seen.get(it.name.toLowerCase()) ?? 0) > 1 && !it.dup) {
+      it.dup = '(本批里有同名)'
+    }
+  }
+}
+
+async function confirmInstallAll() {
+  const list = pendingChecked.value
+  if (!list.length) return
+  installingAll.value = true
+  let ok = 0
+  let fail = 0
+  let lastId = ''
+  try {
+    for (const [i, item] of list.entries()) {
+      installingText.value = `安装中 ${i + 1}/${list.length} · ${item.name}`
+      try {
+        const r = await store.installZip(item.path, item.name, installCat.value)
+        lastId = r.id
+        ok++
+      } catch {
+        fail++
+      }
+    }
+    if (lastId) selectedId.value = lastId
+    pending.value = []
+    // 装完顺手部署——省掉"装了半天发现没生效"的坑
+    if (autoDeployAfter.value && ok) {
+      installingText.value = '部署到游戏目录…'
+      try {
+        const d = await store.deploy()
+        drift.value = null
+        store.flash(
+          'info',
+          `已安装 ${ok} 个${fail ? `（失败 ${fail}）` : ''}，并部署完成 · 链接 ${d.linked} · 复制 ${d.copied}${
+            d.failed ? ` · 失败 ${d.failed}` : ''
+          }`
+        )
+      } catch (e) {
+        store.flash('error', `已安装 ${ok} 个，但部署失败：${e}`)
+      }
+    } else {
+      store.flash('info', `已安装 ${ok} 个${fail ? `（失败 ${fail}）` : ''}，记得点「部署」生效`)
+    }
+  } finally {
+    installingAll.value = false
+    installingText.value = ''
+  }
+}
+
+function closeInstall() {
+  if (installingAll.value) return
+  pending.value = []
+}
+
+/** 拖文件进窗口：直接进安装队列（浏览器预览下内核会降级成 no-op） */
+let offDrop: (() => void) | null = null
+
+async function setupDrop() {
+  if (offDrop) return
+  offDrop = await onFileDrop(
+    (paths) => void addPaths(paths),
+    (over) => {
+      dropHover.value = over
+    }
+  )
+  onUnmounted(() => {
+    offDrop?.()
+    offDrop = null
+  })
 }
 
 async function doDeploy() {
@@ -702,8 +824,13 @@ function kb(n: number): string {
           冲突
           <span v-if="conflicts?.pathLevel.total" class="badge-dot">{{ conflicts.pathLevel.total }}</span>
         </button>
-        <button class="btn ghost" type="button" :disabled="busy === 'inspect'" @click="pickZip">
-          {{ busy === 'inspect' ? '读取中…' : '安装 MOD' }}
+        <button
+          class="btn ghost"
+          type="button"
+          title="可一次选多个 zip；也可以直接把文件拖进窗口"
+          @click="pickZips"
+        >
+          安装 MOD
         </button>
         <button class="btn primary" type="button" :disabled="deploying" @click="doDeploy">
           {{ deploying ? '部署中…' : '部署' }}
@@ -1198,37 +1325,88 @@ function kb(n: number): string {
       </div>
     </Teleport>
 
-    <!-- 安装确认：先看清落点再决定 -->
+    <!-- 安装：批量队列（可多选 / 可拖入），坏包只标记自己 -->
     <Teleport to="body">
-      <div v-if="pendingZip" class="scrim" @click.self="pendingZip = null">
+      <div v-if="pending.length" class="scrim" @click.self="closeInstall">
         <div class="dlg wide">
           <div class="dlg-head">
-            <h2>安装这个 MOD？</h2>
-            <button class="x" type="button" @click="pendingZip = null">✕</button>
+            <h2>安装 MOD<span v-if="pending.length > 1" class="muted"> · {{ pending.length }} 个包</span></h2>
+            <button class="x" type="button" @click="closeInstall">✕</button>
           </div>
-          <div class="install-sum">
-            <span><b>{{ pendingZip.preview.files }}</b> 个文件</span>
-            <span class="muted">{{ kb(pendingZip.preview.bytes) }}</span>
-            <span v-if="pendingZip.preview.wrapper" class="pill">
-              外层目录 {{ pendingZip.preview.wrapper }}/ 会被剥掉
-            </span>
-          </div>
-          <div class="roots">
-            <div v-for="r in pendingZip.preview.roots" :key="r.root" class="root-row">
-              <code class="mono">{{ r.root }}/</code>
-              <span class="muted">{{ r.files }} 文件 · {{ kb(r.bytes) }}</span>
+
+          <p class="dlg-hint">
+            安装只解压到 MOD 库，不碰游戏目录。下面的落点预览是从包里实际读出来的，不是猜的。
+          </p>
+
+          <div class="pend-list">
+            <div
+              v-for="it in pending"
+              :key="it.path"
+              class="pend-row"
+              :class="it.status"
+              @click="it.status === 'ok' && (it.checked = !it.checked)"
+            >
+              <span class="pend-check" :class="{ on: it.checked }">
+                {{ it.status === 'ok' ? (it.checked ? '✓' : '') : it.status === 'error' ? '✕' : '…' }}
+              </span>
+              <div class="pend-main">
+                <div class="pend-name">
+                  {{ it.name }}
+                  <span v-if="it.dup" class="pill warn" :title="`已有同名 MOD：${it.dup}`">同名</span>
+                  <span v-if="it.preview?.wrapper" class="pill" :title="`外层目录 ${it.preview.wrapper}/ 会被剥掉`">
+                    剥一层壳
+                  </span>
+                </div>
+                <div v-if="it.status === 'inspecting'" class="pend-sub">正在读取压缩包…</div>
+                <div v-else-if="it.status === 'error'" class="pend-sub err">{{ it.error }}</div>
+                <div v-else class="pend-sub">
+                  {{ it.preview?.files }} 个文件 · {{ kb(it.preview?.bytes ?? 0) }}
+                  <template v-for="r in it.preview?.roots ?? []" :key="r.root">
+                    <span class="pend-root">{{ r.root }}/</span>
+                  </template>
+                  <span v-if="it.preview?.unknownRoot" class="pend-warn">⚠ 有文件不在已知落点</span>
+                </div>
+              </div>
             </div>
           </div>
-          <p v-if="pendingZip.preview.unknownRoot" class="warn-line">
-            有文件不在已知落点（archive / r6 / bin / red4ext / mods）里，装完可能不生效——先确认 MOD 说明。
-          </p>
-          <p class="dlg-hint">安装只解压到 MOD 库，不碰游戏目录；点「部署」才会落盘。</p>
+
+          <div class="pend-opts">
+            <label class="opt">
+              <span>分类</span>
+              <select v-model="installCat">
+                <option :value="null">未分类</option>
+                <option v-for="c in store.categories" :key="c.id" :value="c.id">{{ c.name }}</option>
+              </select>
+            </label>
+            <label class="opt">
+              <input v-model="autoDeployAfter" type="checkbox" />
+              <span>装完自动部署</span>
+            </label>
+          </div>
+
           <div class="dlg-foot">
-            <button class="btn ghost" type="button" @click="pendingZip = null">取消</button>
-            <button class="btn primary" type="button" :disabled="installing" @click="confirmInstall">
-              {{ installing ? '安装中…' : '安装' }}
+            <span v-if="installingText" class="muted">{{ installingText }}</span>
+            <button class="btn ghost" type="button" :disabled="installingAll" @click="closeInstall">取消</button>
+            <button
+              class="btn primary"
+              type="button"
+              :disabled="installingAll || !pendingChecked.length"
+              @click="confirmInstallAll"
+            >
+              {{ installingAll ? '处理中…' : `安装选中的 ${pendingChecked.length} 个` }}
             </button>
           </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- 拖文件进窗口时的整屏提示 -->
+    <Teleport to="body">
+      <div v-if="dropHover" class="drop-mask">
+        <div class="drop-box">
+          <div class="drop-icon">⇩</div>
+          <div class="drop-title">松开即可加入安装队列</div>
+          <div class="drop-sub">支持一次拖多个 .zip；7z / rar 请先转成 zip</div>
         </div>
       </div>
     </Teleport>
@@ -1329,6 +1507,147 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.pend-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+.pend-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 10px;
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-m);
+  cursor: pointer;
+}
+.pend-row:hover {
+  border-color: var(--ck-line-strong);
+}
+.pend-row.error {
+  cursor: default;
+  border-color: color-mix(in srgb, var(--ck-danger) 40%, var(--ck-line));
+  background: color-mix(in srgb, var(--ck-danger) 6%, transparent);
+}
+.pend-check {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--ck-line-strong);
+  border-radius: 3px;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.pend-check.on {
+  border-color: var(--ck-accent);
+  color: var(--ck-accent);
+}
+.pend-row.error .pend-check {
+  border-color: var(--ck-danger);
+  color: var(--ck-danger);
+}
+.pend-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.pend-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ck-on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pend-sub {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.pend-sub.err {
+  color: var(--ck-danger);
+  white-space: normal;
+}
+.pend-root {
+  font-family: var(--ck-mono, ui-monospace, monospace);
+  background: var(--ck-panel-sunken);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+.pend-warn {
+  color: var(--ck-warning, #b6861f);
+}
+.pend-opts {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 0 2px;
+  flex-wrap: wrap;
+}
+.opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ck-on-surface-2);
+}
+.opt select {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  outline: none;
+}
+.drop-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: color-mix(in srgb, var(--ck-bg) 72%, transparent);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.drop-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 34px 46px;
+  border: 2px dashed var(--ck-accent);
+  border-radius: var(--ck-radius-l);
+  background: var(--ck-panel);
+}
+.drop-icon {
+  font-size: 24px;
+  color: var(--ck-accent);
+}
+.drop-title {
+  font-size: 13px;
+  color: var(--ck-on-surface);
+}
+.drop-sub {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+
 .col-drag,
 .col-up,
 .col-down,

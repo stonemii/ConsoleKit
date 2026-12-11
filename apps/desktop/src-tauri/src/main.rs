@@ -199,6 +199,27 @@ fn shell_pick_file(
     Ok(picked.map(|f| f.to_string()))
 }
 
+/// 多选文件（批量安装 MOD 用）：一次挑多个压缩包
+#[tauri::command]
+fn shell_pick_files(
+    app: tauri::AppHandle,
+    title: String,
+    ext: String,
+) -> Result<Vec<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let exts: Vec<&str> = ext.split(',').map(|e| e.trim()).filter(|e| !e.is_empty()).collect();
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter(&title, &exts)
+        .blocking_pick_files();
+    Ok(picked
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| f.to_string())
+        .collect())
+}
+
 /// 用系统默认程序打开链接（书签卡片点击；只放行 http/https）
 #[tauri::command]
 fn shell_open_url(url: String) -> Result<(), String> {
@@ -480,6 +501,7 @@ fn main() {
             shell_info,
             shell_reveal,
             shell_pick_file,
+            shell_pick_files,
             shell_pick_dir,
             shell_save_file,
             shell_open_url

@@ -40,6 +40,39 @@ export function shellPickFile(title: string, ext: string): Promise<string | null
   return shellCall<string | null>('shell_pick_file', { title, ext })
 }
 
+/**
+ * 文件拖入窗口（Tauri 桌面端）。返回取消订阅函数。
+ *
+ * 浏览器里预览界面时拿不到这个能力，所以失败就静默降级成 no-op——
+ * 调用方不用关心自己在不在 Tauri 里。
+ */
+export async function onFileDrop(
+  onDrop: (paths: string[]) => void,
+  onHover?: (over: boolean) => void
+): Promise<() => void> {
+  try {
+    const { getCurrentWebview } = await import('@tauri-apps/api/webview')
+    const un = await getCurrentWebview().onDragDropEvent((e) => {
+      const p = e.payload as { type: string; paths?: string[] }
+      if (p.type === 'enter' || p.type === 'over') onHover?.(true)
+      else if (p.type === 'drop') {
+        onHover?.(false)
+        if (p.paths?.length) onDrop(p.paths)
+      } else onHover?.(false)
+    })
+    return () => {
+      void un()
+    }
+  } catch {
+    return () => {}
+  }
+}
+
+/** 多选文件（批量安装 MOD 等场景） */
+export function shellPickFiles(title: string, ext: string): Promise<string[]> {
+  return shellCall<string[]>('shell_pick_files', { title, ext })
+}
+
 /** 保存文本到用户选定路径（书签导出用） */
 export function shellSaveFile(
   title: string,

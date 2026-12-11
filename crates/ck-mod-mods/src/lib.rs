@@ -1684,7 +1684,15 @@ impl ModsHandle {
             });
         let category = opt_str(args, "categoryId").filter(|s| !s.is_empty());
         let staging = mods_dir.join("mods").join(&id);
-        let extracted = engine::extract_zip(Path::new(&path), &staging, wrapper.as_deref())?;
+        // 解压失败要清掉半截目录：否则库里没有这条 MOD，磁盘上却留一堆文件，
+        // 用户只能自己去翻 mods/ 目录删（这种"看不见的垃圾"最难排查）
+        let extracted = match engine::extract_zip(Path::new(&path), &staging, wrapper.as_deref()) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+        };
         let bytes: u64 = extracted.iter().map(|f| f.size).sum();
 
         // 解析包内 .archive 的资源哈希（资源级冲突要靠它）
@@ -3556,6 +3564,40 @@ mod tests {
         // 插到最后 → prev+1
         call(&db, &reg, "mod_move", json!({ "id": ids[1], "beforeId": "" })).unwrap();
         assert_eq!(order(&db, &reg).last().unwrap(), "B", "beforeId 空 = 放最后");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 解压失败不该留下孤儿目录（库里没这条 MOD，磁盘上却有半截文件）
+    #[test]
+    fn failed_extraction_leaves_no_orphan_dir() {
+        let (db, reg, _game, base) = setup_with_game("orphan");
+        let store = base.join("store").join("mods");
+        // 文件名超长 → 写盘时 ENAMETOOLONG，解压阶段失败
+        let long = format!("{}.reds", "x".repeat(300));
+        let bad = base.join("bad.zip");
+        make_zip(&bad, &[("r6/scripts/keep.reds", b"K"), (&format!("r6/{long}"), b"X")]);
+
+        let err = call(&db, &reg, "install_zip", json!({ "path": bad.to_string_lossy() })).unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        // 库里没有这条
+        assert_eq!(
+            call(&db, &reg, "mod_list", json!({})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        // 磁盘上也不该留目录
+        let left: Vec<String> = std::fs::read_dir(&store)
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(left.is_empty(), "解压失败后不该留 staging 目录：{left:?}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
