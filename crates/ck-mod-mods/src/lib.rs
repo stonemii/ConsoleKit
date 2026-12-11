@@ -160,6 +160,18 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         // 统一置 1（否则历史上被关过的组会静默失效）。
         "UPDATE mods_tag SET enabled = 1;",
     ),
+    (
+        11,
+        // 两两覆盖规则：winner 的文件覆盖 loser 的同路径文件，其它文件互不影响。
+        // 与 priority 的区别：priority 是全局顺序，这个是点对点的局部关系。
+        "CREATE TABLE IF NOT EXISTS mods_override (
+            game_id    TEXT NOT NULL,
+            winner_id  TEXT NOT NULL,
+            loser_id   TEXT NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (game_id, winner_id, loser_id)
+        );",
+    ),
 ];
 
 /// 标准 base64 编码（封面只有一张，够用，不为此引依赖）
@@ -635,6 +647,33 @@ impl ModsHandle {
             .into_iter()
             .collect();
 
+        // 覆盖规则的入/出边计数（右键菜单里显示 x / y）
+        let (ov_out, ov_in): (
+            std::collections::HashMap<String, i64>,
+            std::collections::HashMap<String, i64>,
+        ) = self
+            .db
+            .with_conn(|conn| {
+                let mut out: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+                let mut inc: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT winner_id, loser_id FROM mods_override WHERE game_id=?1",
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                for (w, l) in rows {
+                    *out.entry(w).or_insert(0) += 1;
+                    *inc.entry(l).or_insert(0) += 1;
+                }
+                Ok((out, inc))
+            })
+            .unwrap_or_default();
+
         let items: Vec<Value> = rows
             .into_iter()
             .map(|mut it| {
@@ -647,6 +686,8 @@ impl ModsHandle {
                     }
                     it["deployedFiles"] = json!(deployed.get(&id).copied().unwrap_or(0));
                     it["tags"] = json!(mod_tags.get(&id).cloned().unwrap_or_default());
+                    it["overrideOut"] = json!(ov_out.get(&id).copied().unwrap_or(0));
+                    it["overrideIn"] = json!(ov_in.get(&id).copied().unwrap_or(0));
                 }
                 it
             })
@@ -1322,6 +1363,221 @@ impl ModsHandle {
         Ok(json!({ "affected": n, "enabled": enabled, "sync": sync }))
     }
 
+    // ---------------- 两两覆盖规则 ----------------
+
+    /// 拓扑排序（纯计算）：把 priority 顺序作为基准，再叠加两两覆盖规则。
+    ///
+    /// 规则边的方向是 winner → loser（winner 先出队 = 先加载 = 赢）。
+    /// 返回 (顺序, 是否有环)。有环时调用方应拒绝写入。
+    fn topo_order(
+        mods: &[(String, i64, String)],
+        edges: &[(String, String)],
+    ) -> (Vec<String>, bool) {
+        let base: Vec<String> = mods.iter().map(|(id, _, _)| id.clone()).collect();
+        if edges.is_empty() {
+            return (base, false);
+        }
+        let mut indeg: std::collections::HashMap<&str, usize> =
+            base.iter().map(|id| (id.as_str(), 0usize)).collect();
+        let mut adj: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        for (w, l) in edges {
+            let (w, l) = (w.as_str(), l.as_str());
+            if !indeg.contains_key(w) || !indeg.contains_key(l) {
+                continue; // 规则涉及已不在本游戏的 MOD，忽略
+            }
+            adj.entry(w).or_default().push(l);
+            *indeg.get_mut(l).unwrap() += 1;
+        }
+        let rank: std::collections::HashMap<&str, (i64, &str)> = mods
+            .iter()
+            .map(|(id, p, n)| (id.as_str(), (*p, n.as_str())))
+            .collect();
+
+        let mut ready: Vec<&str> = indeg
+            .iter()
+            .filter(|(_, d)| **d == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut out: Vec<String> = Vec::with_capacity(base.len());
+        while !ready.is_empty() {
+            ready.sort_by_key(|id| rank.get(id).copied().unwrap_or((i64::MAX, "")));
+            let cur = ready.remove(0);
+            out.push(cur.to_string());
+            if let Some(nexts) = adj.get(cur) {
+                for nx in nexts.clone() {
+                    let d = indeg.get_mut(nx).unwrap();
+                    *d -= 1;
+                    if *d == 0 {
+                        ready.push(nx);
+                    }
+                }
+            }
+        }
+        // 队列排空还有剩余节点 → 有环
+        let cyclic = out.len() != base.len();
+        if cyclic {
+            (base, true)
+        } else {
+            (out, false)
+        }
+    }
+
+    /// 当前生效顺序（priority + 覆盖规则）
+    fn effective_order(&self) -> Result<(Vec<String>, bool), KernelError> {
+        let gid = self.active_game().id;
+        let (mods, edges) = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT id, priority, name FROM mods_item WHERE game_id=?1 ORDER BY priority, name")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mods = stmt
+                .query_map([gid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+
+            let mut stmt = conn
+                .prepare("SELECT winner_id, loser_id FROM mods_override WHERE game_id=?1")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let edges = stmt
+                .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok((mods, edges))
+        })?;
+        Ok(Self::topo_order(&mods, &edges))
+    }
+
+    /// 覆盖选项面板的数据：这条 MOD 覆盖了谁、被谁覆盖、以及全部候选
+    fn override_list(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let gid = self.active_game().id;
+        let rows = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    // 字段从"我（?1）"的视角命名，避免读反：
+                    // covers_me = 对面覆盖我；i_cover = 我覆盖对面
+                    "SELECT m.id, m.name, m.priority,
+                            EXISTS(SELECT 1 FROM mods_override o
+                                    WHERE o.game_id=?2 AND o.winner_id=m.id AND o.loser_id=?1) AS covers_me,
+                            EXISTS(SELECT 1 FROM mods_override o
+                                    WHERE o.game_id=?2 AND o.winner_id=?1 AND o.loser_id=m.id) AS i_cover,
+                            (SELECT COUNT(*) FROM mods_file f1
+                               JOIN mods_file f2 ON f2.rel_path = f1.rel_path AND f2.mod_id = m.id
+                              WHERE f1.mod_id = ?1) AS shared
+                     FROM mods_item m WHERE m.game_id=?2 AND m.id<>?1
+                     ORDER BY m.priority, m.name",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![id, gid], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "priority": r.get::<_, i64>(2)?,
+                        "coversMe": r.get::<_, i64>(3)? == 1,
+                        "iCover": r.get::<_, i64>(4)? == 1,
+                        // 两个 MOD 有多少个同路径文件（真正会互相覆盖的就是这些）
+                        "sharedFiles": r.get::<_, i64>(5)?,
+                    }))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        Ok(json!({ "items": rows }))
+    }
+
+    /// 设置「我覆盖谁」：整体覆盖这一条 MOD 的出边。
+    ///
+    /// **先试算再落库**：把新边放进事务里跑一次拓扑排序，有环就 ROLLBACK，
+    /// 否则会出现"报错了但规则已经写进去"的坑（这条是自查时发现的）。
+    fn override_set(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let losers: Vec<String> = args
+            .get("loserIds")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        let gid = self.active_game().id;
+        if losers.iter().any(|l| l == &id) {
+            return Err(KernelError::Module("不能覆盖自己".into()));
+        }
+
+        let cyclic = self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+
+            let mut stmt = conn
+                .prepare("SELECT id, priority, name FROM mods_item WHERE game_id=?1")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mods = stmt
+                .query_map([gid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+
+            conn.execute(
+                "DELETE FROM mods_override WHERE game_id=?1 AND winner_id=?2",
+                params![gid, id],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            for l in &losers {
+                conn.execute(
+                    "INSERT OR IGNORE INTO mods_override (game_id, winner_id, loser_id, created_at)
+                     VALUES (?1,?2,?3,?4)",
+                    params![gid, id, l, now_millis()],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+
+            // 事务内读回全部边，试算是否有环
+            let mut stmt = conn
+                .prepare("SELECT winner_id, loser_id FROM mods_override WHERE game_id=?1")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let edges = stmt
+                .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+
+            let (_order, cyclic) = Self::topo_order(&mods, &edges);
+            if cyclic {
+                conn.execute("ROLLBACK", [])
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+            } else {
+                conn.execute("COMMIT", [])
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            Ok(cyclic)
+        })?;
+
+        if cyclic {
+            return Err(KernelError::Module(
+                "这些覆盖规则会形成环（A 覆盖 B、B 又覆盖 A），已拒绝，原有规则没变".into(),
+            ));
+        }
+        self.changed("override");
+        let sync = match self.sync_deploy("override") {
+            Ok(v) => json!({ "synced": true, "detail": v }),
+            Err(e) => json!({ "synced": false, "error": e.to_string() }),
+        };
+        Ok(json!({ "id": id, "count": losers.len(), "sync": sync }))
+    }
+
     // ---------------- 安装 / 部署 / 卸载 ----------------
 
     fn dirs(&self) -> Result<(PathBuf, PathBuf), KernelError> {
@@ -1525,8 +1781,15 @@ impl ModsHandle {
                 hash,
             });
         }
+        // 胜者由「生效顺序」决定：priority 是基准，两两覆盖规则叠加在其上
+        let (order, _cyclic) = self.effective_order()?;
+        let rank: std::collections::HashMap<&str, usize> =
+            order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
         for cands in plan.targets.values_mut() {
-            cands.sort_by_key(|c| c.priority);
+            cands.sort_by_key(|c| {
+                let r = rank.get(c.mod_id.as_str()).copied().unwrap_or(usize::MAX);
+                (r, c.priority)
+            });
         }
         Ok(plan)
     }
@@ -1896,12 +2159,33 @@ impl ModsHandle {
     /// 冲突：路径级（两个 MOD 落到同一路径）+ 资源级（archive 里同一资源哈希）
     fn conflicts(&self) -> Result<Value, KernelError> {
         let plan = self.plan()?;
+        // 哪些胜负是"覆盖规则"定的（而不是加载位定的），面板上要能看出来
+        let gid = self.active_game().id;
+        let edges: std::collections::HashSet<(String, String)> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT winner_id, loser_id FROM mods_override WHERE game_id=?1")
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let path_side: Vec<Value> = plan
             .conflicts()
             .take(200)
             .map(|(rel, cands)| {
+                let by_rule = cands.len() >= 2
+                    && edges.contains(&(cands[0].mod_id.clone(), cands[1].mod_id.clone()));
                 json!({
                     "rel": rel,
+                    "byRule": by_rule,
                     "chain": cands.iter().map(|c| json!({
                         "modId": c.mod_id, "name": c.mod_name, "priority": c.priority
                     })).collect::<Vec<_>>(),
@@ -2171,6 +2455,14 @@ impl DomainModule for ModsModule {
             wrap("mod_set_enabled", {
                 let h = self.handle.clone();
                 move |args| h.mod_set_enabled(&args)
+            }),
+            wrap("override_list", {
+                let h = self.handle.clone();
+                move |args| h.override_list(&args)
+            }),
+            wrap("override_set", {
+                let h = self.handle.clone();
+                move |args| h.override_set(&args)
             }),
             wrap("mod_set_priority", {
                 let h = self.handle.clone();
@@ -3167,6 +3459,87 @@ mod tests {
             .map(|i| i["priority"].as_i64().unwrap())
             .collect();
         assert_eq!(prios, vec![1, 2, 3, 4]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 覆盖规则：只影响冲突文件；未冲突的文件两个 MOD 各自照常生效
+    #[test]
+    fn override_rule_wins_only_on_conflicting_files() {
+        let (db, reg, game, base) = setup_with_game("ov");
+        // A 在前（priority 1），B 在后；两者都提供 shared.reds
+        let a = base.join("a.zip");
+        make_zip(&a, &[("r6/scripts/shared.reds", b"FROM-A"), ("r6/scripts/only_a.reds", b"A")]);
+        let b = base.join("b.zip");
+        make_zip(&b, &[("r6/scripts/shared.reds", b"FROM-B"), ("r6/scripts/only_b.reds", b"B")]);
+        let ia = call(&db, &reg, "install_zip", json!({ "path": a.to_string_lossy(), "name": "A" }))
+            .unwrap();
+        let ib = call(&db, &reg, "install_zip", json!({ "path": b.to_string_lossy(), "name": "B" }))
+            .unwrap();
+        let ida = ia["id"].as_str().unwrap().to_string();
+        let idb = ib["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(), "FROM-A");
+
+        // 让 B 覆盖 A：冲突文件改成 B 的，但 A/B 各自的独有文件都还在
+        let r = call(&db, &reg, "override_set", json!({ "id": idb, "loserIds": [ida] })).unwrap();
+        assert_eq!(r["sync"]["synced"], true, "{r}");
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
+            "FROM-B",
+            "冲突文件应改成 B 的"
+        );
+        assert_eq!(std::fs::read_to_string(game.join("r6/scripts/only_a.reds")).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(game.join("r6/scripts/only_b.reds")).unwrap(), "B");
+
+        // 优先级数字没被改（规则不等于挪顺序）
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let row_b = list["items"].as_array().unwrap().iter().find(|i| i["id"] == idb.as_str()).unwrap();
+        assert_eq!(row_b["priority"], 2, "覆盖规则不该改 priority");
+        assert_eq!(row_b["overrideOut"], 1);
+        let row_a = list["items"].as_array().unwrap().iter().find(|i| i["id"] == ida.as_str()).unwrap();
+        assert_eq!(row_a["overrideIn"], 1);
+
+        // 撤销规则 → 回到按 priority 决定（A 赢）
+        call(&db, &reg, "override_set", json!({ "id": idb, "loserIds": [] })).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
+            "FROM-A",
+            "撤销规则后应按优先级由 A 赢"
+        );
+
+        let d = call(&db, &reg, "drift", json!({})).unwrap();
+        assert_eq!(d["drifted"], 0, "规则叠加/撤销不该留漂移：{d}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 成环必须拒绝，且不能把半截规则留在库里
+    #[test]
+    fn override_rejects_cycle_without_partial_write() {
+        let (db, reg, _game, base) = setup_with_game("ov-cycle");
+        let a = call(&db, &reg, "mod_create_empty", json!({ "name": "A" })).unwrap();
+        let b = call(&db, &reg, "mod_create_empty", json!({ "name": "B" })).unwrap();
+        let ia = a["id"].as_str().unwrap().to_string();
+        let ib = b["id"].as_str().unwrap().to_string();
+
+        // A 覆盖 B
+        call(&db, &reg, "override_set", json!({ "id": ia, "loserIds": [ib] })).unwrap();
+        // B 覆盖 A → 成环，应拒绝
+        let err = call(&db, &reg, "override_set", json!({ "id": ib, "loserIds": [ia] })).unwrap_err();
+        assert!(err.to_string().contains("环"), "{err}");
+
+        // 拒绝后 B 的出边应为空（不能留半截）
+        let list = call(&db, &reg, "override_list", json!({ "id": ib })).unwrap();
+        let row_a = list["items"].as_array().unwrap().iter().find(|i| i["id"] == ia.as_str()).unwrap();
+        assert_eq!(row_a["iCover"], false, "B 覆盖 A 的规则不该被写入");
+
+        // A 覆盖 B 这条还在
+        let list = call(&db, &reg, "override_list", json!({ "id": ia })).unwrap();
+        let row_b = list["items"].as_array().unwrap().iter().find(|i| i["id"] == ib.as_str()).unwrap();
+        // 从 A 的视角看 B：iCover = 我（A）覆盖对面（B）——这条旧规则必须还在
+        assert_eq!(row_b["iCover"], true, "A 覆盖 B 的旧规则仍在");
+        assert_eq!(row_b["coversMe"], false);
 
         let _ = std::fs::remove_dir_all(&base);
     }

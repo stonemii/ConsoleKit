@@ -12,6 +12,7 @@ import { ipc, shellPickFile } from '@ck/kernel'
 import {
   useModsStore,
   type Conflicts,
+  type OverrideRow,
   type DriftResult,
   type FrameworkItem,
   type InstallPreview,
@@ -74,6 +75,14 @@ function setSortMode(mode: SortMode) {
 
 /** 正在内联编辑加载顺序的那条 */
 const prioEditId = ref('')
+/** 右键菜单：位置 + 作用对象 */
+const ctx = ref<{ x: number; y: number; mod: ModRow } | null>(null)
+/** 覆盖设置对话框 */
+const ovOpen = ref(false)
+const ovMod = ref<ModRow | null>(null)
+const ovRows = ref<OverrideRow[]>([])
+const ovPicked = ref<string[]>([])
+const ovSaving = ref(false)
 const prioDraft = ref('1')
 
 const selected = computed<ModRow | null>(
@@ -299,6 +308,64 @@ async function switchGroup(t: { id: string; name: string; count: number; enabled
     )
   } catch (e) {
     store.flash('error', String(e))
+  }
+}
+
+/** 右键：打开菜单（位置夹到视口内，避免超出屏幕） */
+function openCtx(e: MouseEvent, it: ModRow) {
+  selectedId.value = it.id
+  ctx.value = {
+    x: Math.min(e.clientX, window.innerWidth - 190),
+    y: Math.min(e.clientY, window.innerHeight - 210),
+    mod: it,
+  }
+}
+
+function closeCtx() {
+  ctx.value = null
+}
+
+/** 打开「覆盖设置」：拉候选 + 已有规则 */
+async function openOverride(it: ModRow) {
+  closeCtx()
+  ovMod.value = it
+  ovOpen.value = true
+  ovRows.value = []
+  ovPicked.value = []
+  try {
+    const rows = await store.overrideList(it.id)
+    ovRows.value = rows
+    ovPicked.value = rows.filter((r) => r.iCover).map((r) => r.id)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+function toggleOvPick(r: OverrideRow) {
+  if (r.coversMe) {
+    store.flash('error', '它会覆盖当前 MOD，再加反向规则会成环')
+    return
+  }
+  const has = ovPicked.value.includes(r.id)
+  ovPicked.value = has ? ovPicked.value.filter((x) => x !== r.id) : [...ovPicked.value, r.id]
+}
+
+async function saveOverride() {
+  const it = ovMod.value
+  if (!it) return
+  ovSaving.value = true
+  try {
+    const r = await store.overrideSet(it.id, ovPicked.value)
+    if (!r.sync.synced) {
+      store.flash('error', `规则已保存，但没同步到游戏目录：${r.sync.error ?? ''}`)
+    } else {
+      store.flash('info', `已保存 ${r.count} 条覆盖规则`)
+    }
+    ovOpen.value = false
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    ovSaving.value = false
   }
 }
 
@@ -758,6 +825,7 @@ function kb(n: number): string {
             'drop-at': dragging && dragTo === idx && dragFrom !== idx,
           }"
           @click="selectedId = it.id"
+          @contextmenu.prevent="openCtx($event, it)"
         >
           <span
             class="grip"
@@ -797,6 +865,13 @@ function kb(n: number): string {
             <span v-if="it.empty" class="tag-empty">空占位</span>
             <span v-if="it.version" class="ver">{{ it.version }}</span>
             <span v-for="t in it.tags" :key="t.id" class="tag-chip">{{ t.name }}</span>
+            <span
+              v-if="it.overrideOut || it.overrideIn"
+              class="tag-chip rule"
+              :title="`覆盖规则：覆盖 ${it.overrideOut} 个 / 被 ${it.overrideIn} 个覆盖（右键可改）`"
+            >
+              ⇄{{ it.overrideOut }}/{{ it.overrideIn }}
+            </span>
           </span>
           <span class="col-cat">
             {{ store.categories.find((c) => c.id === it.categoryId)?.name ?? '未分类' }}
@@ -867,6 +942,15 @@ function kb(n: number): string {
             越靠前越优先 —— 赛博朋克 2077 里先加载者胜，第 1 位的资源会盖住后面所有同路径资源。
           </p>
           <div class="d-row">
+            <span class="k">覆盖规则</span>
+            <span class="v">
+              <span class="muted nowrap">
+                覆盖 {{ selected.overrideOut }} 个 · 被 {{ selected.overrideIn }} 个覆盖
+              </span>
+              <button class="mini" type="button" @click="openOverride(selected)">设置…</button>
+            </span>
+          </div>
+          <div class="d-row">
             <span class="k">分类</span>
             <select class="d-select" :value="selected.categoryId ?? ''" @change="changeCategory">
               <option value="">未分类</option>
@@ -935,6 +1019,66 @@ function kb(n: number): string {
         </div>
       </aside>
     </div>
+
+    <!-- 右键菜单 -->
+    <Teleport to="body">
+      <div v-if="ctx" class="ctx-scrim" @click="closeCtx" @contextmenu.prevent="closeCtx" />
+      <div v-if="ctx" class="ctx-menu" :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }">
+        <button class="ctx-item" type="button" @click="openOverride(ctx.mod)">
+          覆盖选项…
+          <span v-if="ctx.mod.overrideOut || ctx.mod.overrideIn" class="ctx-hint">
+            {{ ctx.mod.overrideOut }}/{{ ctx.mod.overrideIn }}
+          </span>
+        </button>
+        <button class="ctx-item" type="button" @click="ctx && toggle(ctx.mod); closeCtx()">
+          {{ ctx.mod.enabled ? '停用' : '启用' }}
+        </button>
+        <button class="ctx-item" type="button" @click="ctx && startPrio(ctx.mod); closeCtx()">改加载位…</button>
+        <div class="ctx-sep" />
+        <button class="ctx-item danger" type="button" @click="ctx && askUninstall(); closeCtx()">卸载…</button>
+      </div>
+    </Teleport>
+
+    <!-- 覆盖设置：只影响同路径文件 -->
+    <Teleport to="body">
+      <div v-if="ovOpen" class="scrim" @click.self="ovOpen = false">
+        <div class="dlg wide">
+          <div class="dlg-head">
+            <h2>覆盖选项 · {{ ovMod?.name }}</h2>
+            <button class="x" type="button" @click="ovOpen = false">✕</button>
+          </div>
+          <p class="dlg-hint">
+            勾选表示「本 MOD 覆盖它」：两者有同一个文件时用本 MOD 的版本；
+            没冲突的文件两边各自照常生效。会成环的组合不能勾。
+          </p>
+          <div class="ov-list">
+            <button
+              v-for="r in ovRows"
+              :key="r.id"
+              class="ov-row"
+              :class="{ on: ovPicked.includes(r.id), blocked: r.coversMe, none: r.sharedFiles === 0 }"
+              type="button"
+              @click="toggleOvPick(r)"
+            >
+              <span class="ov-check">{{ ovPicked.includes(r.id) ? '✓' : '' }}</span>
+              <span class="ov-name">{{ r.name }}</span>
+              <span class="ov-shared">
+                <template v-if="r.sharedFiles">{{ r.sharedFiles }} 个同路径文件</template>
+                <template v-else>无冲突</template>
+              </span>
+              <span v-if="r.coversMe" class="ov-warn">它覆盖本 MOD</span>
+            </button>
+            <div v-if="!ovRows.length" class="tree-more">没有其它 MOD 可配置</div>
+          </div>
+          <div class="dlg-foot">
+            <button class="btn ghost" type="button" @click="ovOpen = false">取消</button>
+            <button class="btn primary" type="button" :disabled="ovSaving" @click="saveOverride">
+              {{ ovSaving ? '保存中…' : `保存（${ovPicked.length}）` }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
 
     <ConfirmDialog
       :open="confirmUninstallOpen"
@@ -1085,6 +1229,7 @@ function kb(n: number): string {
             <div v-if="!conflicts?.pathLevel.items.length" class="tree-more">没有此类冲突</div>
             <div v-for="c in conflicts?.pathLevel.items ?? []" :key="c.rel" class="conf-row">
               <code class="mono conf-rel">{{ c.rel }}</code>
+              <span v-if="c.byRule" class="pill" title="这处冲突的胜负由「覆盖规则」决定">规则</span>
               <span class="chain">
                 <template v-for="(m, i) in c.chain" :key="m.modId">
                   <span v-if="i" class="arrow">→</span>
@@ -1162,6 +1307,126 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.ctx-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+}
+.ctx-menu {
+  position: fixed;
+  z-index: 61;
+  min-width: 178px;
+  padding: 4px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line-strong);
+  background: var(--ck-panel);
+  box-shadow: var(--ck-shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.24));
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ctx-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 9px;
+  border: none;
+  border-radius: var(--ck-radius-s);
+  background: transparent;
+  color: var(--ck-on-surface);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.ctx-item:hover {
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+}
+.ctx-item.danger:hover {
+  background: color-mix(in srgb, var(--ck-danger) 14%, transparent);
+  color: var(--ck-danger);
+}
+.ctx-hint {
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
+}
+.ctx-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--ck-line);
+}
+.ov-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+.ov-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-m);
+  background: transparent;
+  color: var(--ck-on-surface);
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+}
+.ov-row:hover {
+  border-color: var(--ck-line-strong);
+}
+.ov-row.on {
+  border-color: var(--ck-accent);
+  background: var(--ck-accent-soft);
+}
+.ov-row.none {
+  opacity: 0.66;
+}
+.ov-row.blocked {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.ov-check {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--ck-line-strong);
+  border-radius: 3px;
+  font-size: 10px;
+  color: var(--ck-accent);
+  flex: none;
+}
+.ov-row.on .ov-check {
+  border-color: var(--ck-accent);
+}
+.ov-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ov-shared {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+  flex: none;
+}
+.ov-warn {
+  font-size: 9px;
+  color: var(--ck-warning, #b6861f);
+  flex: none;
+}
+.tag-chip.rule {
+  background: color-mix(in srgb, var(--ck-warning, #b6861f) 16%, transparent);
+  color: var(--ck-warning, #b6861f);
+}
+
 /* 状态列：停用要一眼看出来，别靠"没开关"去猜 */
 .col-state {
   font-size: 10px;

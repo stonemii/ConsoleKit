@@ -32,6 +32,21 @@ export interface ModRow {
   tags: Array<{ id: string; name: string; color: number }>
   /** 安装时间（视图排序用，与加载顺序无关） */
   createdAt: number
+  /** 覆盖规则：我覆盖了几个 / 被几个覆盖 */
+  overrideOut: number
+  overrideIn: number
+}
+
+export interface OverrideRow {
+  id: string
+  name: string
+  priority: number
+  /** 对面覆盖我（配这条会成环） */
+  coversMe: boolean
+  /** 我覆盖对面 */
+  iCover: boolean
+  /** 两个 MOD 的同路径文件数（真正会互相覆盖的） */
+  sharedFiles: number
 }
 
 export interface TagRow {
@@ -88,6 +103,8 @@ export interface ModsSettings {
 
 export interface ConflictItem {
   rel: string
+  /** 胜负是「覆盖规则」定的（而非加载位） */
+  byRule: boolean
   chain: Array<{ modId: string; name: string; priority: number }>
 }
 
@@ -343,6 +360,22 @@ export const useModsStore = defineStore('mods', {
         enabled: boolean
         sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
       }>('mods', 'group_set_enabled', { id, enabled })
+      await this.load()
+      return r
+    },
+
+    /** 某条 MOD 的覆盖选项：谁能覆盖谁、有多少同路径文件 */
+    async overrideList(id: string): Promise<OverrideRow[]> {
+      const r = await ipc<{ items: OverrideRow[] }>('mods', 'override_list', { id })
+      return r.items ?? []
+    },
+
+    /** 设置「我覆盖谁」（整体覆盖出边；成环会被拒绝） */
+    async overrideSet(id: string, loserIds: string[]) {
+      const r = await ipc<{
+        count: number
+        sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
+      }>('mods', 'override_set', { id, loserIds })
       await this.load()
       return r
     },
