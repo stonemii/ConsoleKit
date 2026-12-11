@@ -824,7 +824,7 @@ function kb(n: number): string {
         </div>
 
         <div class="list-head">
-          <span />
+          <span class="col-drag" title="按住拖动调整优先级">拖动</span>
           <span
             class="col-pri"
             title="优先级：数字越小越先加载（先加载者胜）。可以填任意整数，也允许重复——相同则按名字排。它与「显示」排序无关。"
@@ -834,8 +834,9 @@ function kb(n: number): string {
           <span class="col-name">MOD</span>
           <span class="col-cat">分类</span>
           <span class="col-conf">冲突</span>
-          <span class="col-act" />
-          <span />
+          <span class="col-up" title="更优先（数值 -）">上移</span>
+          <span class="col-down" title="更靠后（数值 +）">下移</span>
+          <span class="col-on" title="启用 / 停用">启用</span>
         </div>
         <div v-if="!filtered.length" class="empty">
           这个分类下还没有 MOD。
@@ -910,11 +911,15 @@ function kb(n: number): string {
               全被覆盖
             </span>
           </span>
-          <span class="col-act">
+          <span class="col-up">
             <button class="mini" type="button" title="上移（更优先）" @click.stop="move(it.id, -1)">↑</button>
+          </span>
+          <span class="col-down">
             <button class="mini" type="button" title="下移" @click.stop="move(it.id, 1)">↓</button>
           </span>
-          <span class="switch" :class="{ on: it.enabled }" @click.stop="toggle(it)" />
+          <span class="col-on">
+            <span class="switch" :class="{ on: it.enabled }" @click.stop="toggle(it)" />
+          </span>
         </div>
       </section>
 
@@ -1324,6 +1329,33 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.col-drag,
+.col-up,
+.col-down,
+.col-on {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+  white-space: nowrap;
+}
+.col-up,
+.col-down,
+.col-on {
+  text-align: center;
+}
+.col-up .mini,
+.col-down .mini {
+  width: 22px;
+  height: 20px;
+}
+.col-on {
+  display: flex;
+  justify-content: center;
+}
+.list-head .col-drag {
+  font-size: 9px;
+  letter-spacing: -0.5px;
+}
+
 .ctx-scrim {
   position: fixed;
   inset: 0;
@@ -2170,8 +2202,8 @@ function kb(n: number): string {
 .list-head,
 .row {
   display: grid;
-  /* 把手 14 | 优先级 64 | 名称 1fr | 分类 76 | 冲突 108 | 上下移 54 | 开关 34 */
-  grid-template-columns: 14px 64px minmax(0, 1fr) 76px 108px 54px 34px;
+  /* 拖动 34 | 优先级 64 | MOD 1fr | 分类 76 | 冲突 108 | 上移 34 | 下移 34 | 启用 40 */
+  grid-template-columns: 34px 64px minmax(0, 1fr) 76px 108px 34px 34px 40px;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;
