@@ -9,3 +9,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Nexus 下载：阻塞式 HTTP + MD5 校验（只读 + 写文件，够用且依赖少）
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+md5 = "0.7"

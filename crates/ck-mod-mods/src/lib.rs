@@ -11,6 +11,7 @@
 pub mod archive;
 pub mod engine;
 pub mod game;
+pub mod nexus;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -811,6 +812,49 @@ impl ModsHandle {
             Err(e) => json!({ "synced": false, "error": e.to_string() }),
         };
         Ok(json!({ "id": id, "enabled": enabled, "sync": sync }))
+    }
+
+    // ---------------- Nexus（nxm 链接下载） ----------------
+
+    /// N 网 key 状态：只回"有没有"和尾 4 位，key 本身不回前端
+    fn nexus_status(&self) -> Value {
+        let key = self.setting("nexusApiKey").unwrap_or_default();
+        let trimmed = key.trim();
+        json!({
+            "hasKey": !trimmed.is_empty(),
+            "keyHint": if trimmed.len() > 4 {
+                format!("••••{}", &trimmed[trimmed.len() - 4..])
+            } else {
+                String::new()
+            },
+        })
+    }
+
+    fn nexus_set_key(&self, args: &Value) -> Result<Value, KernelError> {
+        let key = opt_str(args, "key").unwrap_or_default();
+        self.set_setting("nexusApiKey", key.trim())?;
+        Ok(self.nexus_status())
+    }
+
+    /// 处理一条 nxm 链接：换直链 → 下载 → MD5 校验 → 返回本地路径（交给安装流程）
+    fn nxm_download(&self, args: &Value) -> Result<Value, KernelError> {
+        let url = str_arg(args, "url")?;
+        let link = nexus::parse_nxm(&url)?;
+        let key = self.setting("nexusApiKey").unwrap_or_default();
+        let (_game, mods_dir) = self.dirs()?;
+        let downloads = mods_dir.join("downloads");
+        let got = nexus::download(&link, &key, "https://api.nexusmods.com", &downloads)?;
+        Ok(json!({
+            "path": got.path.to_string_lossy(),
+            "name": got.file_name,
+            "bytes": got.bytes,
+            "md5": got.md5_actual,
+            "md5Expected": got.md5_expected,
+            "md5Ok": got.md5_ok(),
+            "game": link.game,
+            "modId": link.mod_id,
+            "fileId": link.file_id,
+        }))
     }
 
     /// 直接设优先级数值：**任意整数**，不是"第几位"。
@@ -2473,6 +2517,18 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.mod_set_tags(&args)
             }),
+            wrap("nexus_status", {
+                let h = self.handle.clone();
+                move |_| Ok(h.nexus_status())
+            }),
+            wrap("nexus_set_key", {
+                let h = self.handle.clone();
+                move |args| h.nexus_set_key(&args)
+            }),
+            wrap("nxm_download", {
+                let h = self.handle.clone();
+                move |args| h.nxm_download(&args)
+            }),
             wrap("group_set_enabled", {
                 let h = self.handle.clone();
                 move |args| h.group_set_enabled(&args)
@@ -3569,6 +3625,43 @@ mod tests {
     }
 
     /// 解压失败不该留下孤儿目录（库里没这条 MOD，磁盘上却有半截文件）
+    /// N 网 key：存进去之后只回"有没有 + 尾号"，不回明文
+    #[test]
+    fn nexus_key_never_leaks_back() {
+        let (db, reg, _game, base) = setup_with_game("nxk");
+        let st = call(&db, &reg, "nexus_status", json!({})).unwrap();
+        assert_eq!(st["hasKey"], false);
+
+        call(&db, &reg, "nexus_set_key", json!({ "key": " abcdef123456 " })).unwrap();
+        let st = call(&db, &reg, "nexus_status", json!({})).unwrap();
+        assert_eq!(st["hasKey"], true);
+        assert_eq!(st["keyHint"], "••••3456");
+        assert!(
+            !st.to_string().contains("abcdef"),
+            "状态里不能出现 key 明文：{st}"
+        );
+
+        // 清空
+        call(&db, &reg, "nexus_set_key", json!({ "key": "" })).unwrap();
+        assert_eq!(call(&db, &reg, "nexus_status", json!({})).unwrap()["hasKey"], false);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 没有 key 时下载要在发起网络请求前就失败（并给出可操作的提示）
+    #[test]
+    fn nxm_download_needs_key_first() {
+        let (db, reg, _game, base) = setup_with_game("nxk2");
+        let e = call(
+            &db,
+            &reg,
+            "nxm_download",
+            json!({ "url": "nxm://cyberpunk2077/mods/107/files/2?key=k&expires=1" }),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("API key"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn failed_extraction_leaves_no_orphan_dir() {
         let (db, reg, _game, base) = setup_with_game("orphan");

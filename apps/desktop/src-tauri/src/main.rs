@@ -316,6 +316,7 @@ fn main() {
             }
         })
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -329,6 +330,29 @@ fn main() {
         )
         .setup(|app| {
             let handle = app.handle().clone();
+
+            // nxm:// 深链：浏览器点「Mod Manager Download」后把链接交给本应用。
+            // 这里只做转发——真正的下载走 ck-mod-mods 的 nxm_download，前端负责展示与入队。
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                let h = handle.clone();
+                app.deep_link().on_open_url(move |event| {
+                    for url in event.urls() {
+                        let _ = h.emit("nxm:open", url.to_string());
+                    }
+                });
+                // 冷启动时链接在启动参数里，不会触发上面的回调
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    for url in urls {
+                        let _ = handle.emit("nxm:open", url.to_string());
+                    }
+                }
+                // 开发期没走安装器，自己注册一次（打包后由安装器写注册表/Info.plist）
+                #[cfg(debug_assertions)]
+                {
+                    let _ = app.deep_link().register_all();
+                }
+            }
 
             // kernel 三件套先于模块存在（模块构造需要句柄）
             //

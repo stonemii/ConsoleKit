@@ -190,6 +190,8 @@ export const useModsStore = defineStore('mods', {
     sameVolume: true,
     games: [] as GameRow[],
     tags: [] as TagRow[],
+    /** N 网 key 状态（只有有没有 + 尾号，绝不回明文） */
+    nexus: { hasKey: false, keyHint: '' } as { hasKey: boolean; keyHint: string },
     /** 是否已选过游戏（画廊是否自动跳过） */
     chosen: false,
     activeGameId: '', 
@@ -241,6 +243,7 @@ export const useModsStore = defineStore('mods', {
         this.activeGameId = g.activeGameId
         const t = await ipc<{ items: TagRow[] }>('mods', 'tag_list')
         this.tags = t.items ?? []
+        this.nexus = await ipc<{ hasKey: boolean; keyHint: string }>('mods', 'nexus_status')
         this.counts = status.counts
         this.sameVolume = status.sameVolume
         this.items = mods.items ?? []
@@ -362,6 +365,29 @@ export const useModsStore = defineStore('mods', {
       }>('mods', 'group_set_enabled', { id, enabled })
       await this.load()
       return r
+    },
+
+    /** 保存 N 网 API key（空串 = 清除） */
+    async setNexusKey(key: string) {
+      this.nexus = await ipc<{ hasKey: boolean; keyHint: string }>('mods', 'nexus_set_key', { key })
+    },
+
+    /**
+     * 处理一条 nxm:// 链接：换直链 → 下载 → MD5 校验。
+     * 返回的 path 直接喂给安装队列（不在下载阶段解压）。
+     */
+    async nxmDownload(url: string) {
+      return await ipc<{
+        path: string
+        name: string
+        bytes: number
+        md5: string
+        md5Expected: string | null
+        md5Ok: boolean | null
+        game: string
+        modId: number
+        fileId: number
+      }>('mods', 'nxm_download', { url })
     },
 
     /** 某条 MOD 的覆盖选项：谁能覆盖谁、有多少同路径文件 */

@@ -8,7 +8,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ConfirmDialog, PageHeader, Skeleton } from '@ck/ui'
-import { ipc, onFileDrop, shellPickFiles } from '@ck/kernel'
+import { ipc, listenTopic, onDragDrop, shellPickFiles } from '@ck/kernel'
 import {
   useModsStore,
   type Conflicts,
@@ -52,6 +52,13 @@ const installingAll = ref(false)
 const installingText = ref('')
 /** 拖文件进窗口时的整屏提示 */
 const dropHover = ref(false)
+/** N 网链接安装：粘贴 nxm:// 或由协议处理器带进来 */
+const nxmOpen = ref(false)
+const nxmUrl = ref('')
+const nxmBusy = ref(false)
+const nxmError = ref('')
+/** 设置里的 N 网 key 草稿 */
+const keyDraft = ref('')
 
 const pendingOk = computed(() => pending.value.filter((p) => p.status === 'ok'))
 const pendingChecked = computed(() => pendingOk.value.filter((p) => p.checked))
@@ -651,20 +658,68 @@ function closeInstall() {
   pending.value = []
 }
 
-/** 拖文件进窗口：直接进安装队列（浏览器预览下内核会降级成 no-op） */
+/** 打开「从 N 网链接安装」 */
+function openNxm(url = '') {
+  nxmUrl.value = url
+  nxmError.value = ''
+  nxmOpen.value = true
+}
+
+/** 拿 nxm 链接换文件：下载完直接进安装队列（不跳步骤） */
+async function doNxmDownload() {
+  const url = nxmUrl.value.trim()
+  if (!url) return
+  if (!store.nexus.hasKey) {
+    nxmError.value = '先在「设置 → N 网」填 API key（免费账号也有）'
+    return
+  }
+  nxmBusy.value = true
+  nxmError.value = ''
+  try {
+    const r = await store.nxmDownload(url)
+    nxmOpen.value = false
+    nxmUrl.value = ''
+    if (r.md5Ok === false) store.flash('error', 'MD5 对不上：文件可能损坏，建议重新下载')
+    await addPaths([r.path])
+    if (r.md5Ok === true) store.flash('info', `已下载并校验通过：${r.name}`)
+  } catch (e) {
+    nxmError.value = String(e).replace(/^module error:\s*/, '')
+  } finally {
+    nxmBusy.value = false
+  }
+}
+
+async function saveNexusKey() {
+  try {
+    await store.setNexusKey(keyDraft.value)
+    keyDraft.value = ''
+    store.flash('info', store.nexus.hasKey ? 'N 网 key 已保存' : 'N 网 key 已清除')
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+/**
+ * 拖文件进窗口 → 安装队列；同时接 nxm:// 深链（浏览器把链接交给本应用时直接弹下载框）。
+ * 浏览器预览环境下内核都会降级成 no-op。
+ */
 let offDrop: (() => void) | null = null
+let offNxm: (() => void) | null = null
 
 async function setupDrop() {
   if (offDrop) return
-  offDrop = await onFileDrop(
-    (paths) => void addPaths(paths),
-    (over) => {
-      dropHover.value = over
-    }
-  )
+  offDrop = await onDragDrop((e) => {
+    dropHover.value = e.type === 'enter' || e.type === 'over'
+    if (e.type === 'drop' && e.paths?.length) void addPaths(e.paths)
+  })
+  offNxm = await listenTopic<string>('nxm.open', (url) => {
+    if (typeof url === 'string' && url.startsWith('nxm://')) openNxm(url)
+  })
   onUnmounted(() => {
     offDrop?.()
+    offNxm?.()
     offDrop = null
+    offNxm = null
   })
 }
 
@@ -831,6 +886,9 @@ function kb(n: number): string {
           @click="pickZips"
         >
           安装 MOD
+        </button>
+        <button class="btn ghost" type="button" title="从 N 网链接下载（nxm://）" @click="openNxm()">
+          N 网
         </button>
         <button class="btn primary" type="button" :disabled="deploying" @click="doDeploy">
           {{ deploying ? '部署中…' : '部署' }}
@@ -1325,6 +1383,42 @@ function kb(n: number): string {
       </div>
     </Teleport>
 
+    <!-- 从 N 网链接安装：粘贴 nxm:// 或由浏览器协议处理器带进来 -->
+    <Teleport to="body">
+      <div v-if="nxmOpen" class="scrim" @click.self="nxmOpen = false">
+        <div class="dlg">
+          <div class="dlg-head">
+            <h2>从 N 网下载</h2>
+            <button class="x" type="button" @click="nxmOpen = false">✕</button>
+          </div>
+          <p class="dlg-hint">
+            在 N 网页面点「Mod Manager Download」，把弹出的
+            <code class="mono">nxm://…</code> 链接粘到下面。下载完会自动进安装队列。
+          </p>
+          <textarea
+            v-model="nxmUrl"
+            class="nxm-input"
+            rows="3"
+            spellcheck="false"
+            placeholder="nxm://cyberpunk2077/mods/107/files/3231?key=…&expires=…"
+          />
+          <p v-if="!store.nexus.hasKey" class="warn-line">
+            还没填 API key —— 到「设置 → N 网」填一个（免费账号也有）。
+          </p>
+          <p v-if="nxmError" class="warn-line">{{ nxmError }}</p>
+          <p class="dlg-hint">
+            只有链接自带 key/expires 才能下（这是免费账号的合法路径）；应用内直接搜下载需要 Premium。
+          </p>
+          <div class="dlg-foot">
+            <button class="btn ghost" type="button" @click="nxmOpen = false">取消</button>
+            <button class="btn primary" type="button" :disabled="nxmBusy || !nxmUrl.trim()" @click="doNxmDownload">
+              {{ nxmBusy ? '下载中…' : '下载并加入队列' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
     <!-- 安装：批量队列（可多选 / 可拖入），坏包只标记自己 -->
     <Teleport to="body">
       <div v-if="pending.length" class="scrim" @click.self="closeInstall">
@@ -1496,6 +1590,26 @@ function kb(n: number): string {
           <p class="dlg-hint">
             跨盘时硬链接会失败（EXDEV），部署时会自动降级为复制并提示。
           </p>
+          <div class="d-row vtop">
+            <span class="k">N 网 key</span>
+            <span class="v wrap">
+              <input
+                v-model="keyDraft"
+                class="tag-input"
+                type="password"
+                placeholder="粘贴 personal API key"
+                spellcheck="false"
+              />
+              <button class="mini" type="button" @click="saveNexusKey">保存</button>
+              <span class="muted">
+                {{ store.nexus.hasKey ? `已保存 ${store.nexus.keyHint}` : '未设置' }}
+              </span>
+            </span>
+          </div>
+          <p class="d-hint">
+            免费账号也有 key：N 网 → 设置 → API Access。它只用于换下载直链，不会上传到别处。
+          </p>
+
           <div class="dlg-foot">
             <button class="btn ghost" type="button" @click="settingsOpen = false">取消</button>
             <button class="btn primary" type="button" @click="saveSettings">保存</button>
@@ -1507,6 +1621,23 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.nxm-input {
+  width: 100%;
+  padding: 8px 10px;
+  font-family: var(--ck-mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 1.6;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  resize: vertical;
+  outline: none;
+}
+.nxm-input:focus {
+  border-color: var(--ck-accent);
+}
+
 .pend-list {
   display: flex;
   flex-direction: column;
