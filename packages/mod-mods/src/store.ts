@@ -137,6 +137,10 @@ export interface DeployResult {
   conflicts: number
   failed: number
   purged?: { removed: number; restored: number }
+  /** 用户中途取消时为 true（已落盘的文件不回滚，但会如实报告进度） */
+  cancelled?: boolean
+  done?: number
+  total?: number
 }
 
 export interface InstallPreview {
@@ -365,6 +369,11 @@ export const useModsStore = defineStore('mods', {
       }>('mods', 'group_set_enabled', { id, enabled })
       await this.load()
       return r
+    },
+
+    /** 取消正在进行的部署（下一个文件处停下） */
+    async deployCancel() {
+      await ipc('mods', 'deploy_cancel', {})
     },
 
     /** 批量启用/停用：只同步一次部署 */

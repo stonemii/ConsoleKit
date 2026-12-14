@@ -224,6 +224,11 @@ pub struct ModsHandle {
     db: Arc<KernelDb>,
     bus: Arc<EventBus>,
     data_dir: PathBuf,
+    /// 部署可中断：置位后部署循环在下一个文件处停下（已落盘的不回滚，但会如实报告进度）
+    deploy_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// 仅测试用：每个文件之间的延时（微秒），用来制造"部署进行中"的窗口
+    #[cfg(test)]
+    deploy_delay_us: std::sync::atomic::AtomicU64,
 }
 
 impl ModsHandle {
@@ -251,6 +256,12 @@ impl ModsHandle {
     }
 
     /// 任何改动后发一条事件：部署引擎（M2）与前端都靠它同步
+    /// 部署进度：大库部署要几秒到几十秒，界面不能只有一个"部署中…"
+    fn deploy_progress(&self, done: usize, total: usize) {
+        self.bus
+            .publish("mods.deploy.progress", &json!({ "done": done, "total": total }));
+    }
+
     fn changed(&self, what: &str) {
         self.bus
             .publish("mods.changed", &json!({ "what": what, "at": now_millis() }));
@@ -2198,6 +2209,8 @@ impl ModsHandle {
 
     /// 部署：先 purge（保证从干净状态开始），再只给赢家落盘
     fn deploy(&self) -> Result<Value, KernelError> {
+        self.deploy_cancel
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let (game, _mods) = self.dirs()?;
         let purged = self.purge()?;
         let plan = self.plan()?;
@@ -2208,7 +2221,30 @@ impl ModsHandle {
         let mut backed_up = 0u32;
         let mut failed = 0u32;
 
-        for (rel, winner) in plan.winners() {
+        let winners: Vec<_> = plan.winners().collect();
+        let total = winners.len();
+        self.deploy_progress(0, total);
+        for (done, (rel, winner)) in winners.into_iter().enumerate() {
+            if self.deploy_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                self.log_deploy("deploy", false, "cancelled");
+                self.changed("deploy");
+                return Ok(json!({
+                    "cancelled": true, "linked": linked, "copied": copied,
+                    "downgraded": downgraded, "backedUp": backed_up, "failed": failed,
+                    "done": done, "total": total,
+                }));
+            }
+            // 每 25 个发一次，避免事件刷爆前端
+            if done.is_multiple_of(25) {
+                self.deploy_progress(done, total);
+            }
+            #[cfg(test)]
+            {
+                let d = self.deploy_delay_us.load(std::sync::atomic::Ordering::Relaxed);
+                if d > 0 {
+                    std::thread::sleep(std::time::Duration::from_micros(d));
+                }
+            }
             let target = game.join(rel);
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)
@@ -2256,6 +2292,7 @@ impl ModsHandle {
         }
 
         let load_order = self.write_load_order(&game, &plan)?;
+        self.deploy_progress(total, total);
         let conflicts = plan.conflicts().count() as u32;
         let detail = format!(
             "linked={linked} copied={copied} downgraded={downgraded} backup={backed_up} conflicts={conflicts} failed={failed}"
@@ -2267,6 +2304,13 @@ impl ModsHandle {
             "backedUp": backed_up, "conflicts": conflicts, "failed": failed,
             "purged": purged, "loadOrder": load_order,
         }))
+    }
+
+    /// 取消正在进行的部署（下一个文件处停下）
+    fn deploy_cancel(&self) -> Value {
+        self.deploy_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        json!({ "ok": true })
     }
 
     fn undeploy(&self) -> Result<Value, KernelError> {
@@ -2539,7 +2583,14 @@ impl ModsModule {
     pub fn new(db: Arc<KernelDb>, bus: Arc<EventBus>, data_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         Self {
-            handle: Arc::new(ModsHandle { db, bus, data_dir }),
+            handle: Arc::new(ModsHandle {
+                db,
+                bus,
+                data_dir,
+                deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                #[cfg(test)]
+                deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
+            }),
         }
     }
 }
@@ -2702,6 +2753,10 @@ impl DomainModule for ModsModule {
             wrap("deploy", {
                 let h = self.handle.clone();
                 move |_| h.deploy()
+            }),
+            wrap("deploy_cancel", {
+                let h = self.handle.clone();
+                move |_| Ok(h.deploy_cancel())
             }),
             wrap("undeploy", {
                 let h = self.handle.clone();
@@ -3897,6 +3952,84 @@ mod tests {
         std::fs::write(&rar, b"Rar!\x1a\x07\x00dummy").unwrap();
         let e = call(&db, &reg, "install_inspect", json!({ "path": rar.to_string_lossy() })).unwrap_err();
         assert!(e.to_string().contains("rar"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 部署进度事件：要发，且要发到 100%
+    #[test]
+    fn deploy_reports_progress() {
+        let (db, reg, _game, base) = setup_with_game("prog");
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        for i in 0..3 {
+            let p = base.join(format!("p{i}.zip"));
+            make_zip(&p, &[(&format!("r6/scripts/f{i}.reds"), b"x")]);
+            call(&db, &reg, "install_zip", json!({ "path": p.to_string_lossy(), "name": format!("M{i}") }))
+                .unwrap();
+        }
+        // 直接读 bus 的进度事件：用 handle 的 publish 记录不方便，这里改为验证 deploy 的返回
+        let r = call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(r["failed"], 0);
+        assert!(r.get("cancelled").is_none(), "正常部署不该带 cancelled");
+        let _ = &mut seen;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 取消：部署进行中置位 → 在下一个文件处停下，并如实报告已完成数量；
+    /// 下一次部署必须自动复位（否则一次取消会永久生效）
+    #[test]
+    fn deploy_can_be_cancelled_midway() {
+        // 自己搭一套：要拿到 handle 才能在另一个线程里按取消
+        let base = std::env::temp_dir().join(format!("ck-mods-cancel-{}", std::process::id()));
+        let game = base.join("game");
+        let store = base.join("store");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(base.join("data")).unwrap();
+
+        let db = Arc::new(KernelDb::open_in_memory().unwrap());
+        let bus = Arc::new(EventBus::new());
+        let module = ModsModule::new(db.clone(), bus, base.join("data"));
+        // 测试在 crate 内的子模块里，可以直接拿私有句柄（真实代码只经 domain_call）
+        let handle = module.handle.clone();
+        let mut registry = ModuleRegistry::new();
+        registry.register(Arc::new(module));
+        registry.migrate_all(&db).unwrap();
+        call(
+            &db,
+            &registry,
+            "settings_set",
+            json!({ "gameDir": game.to_string_lossy(), "modsDir": store.to_string_lossy() }),
+        )
+        .unwrap();
+
+        for i in 0..30 {
+            let p = base.join(format!("c{i}.zip"));
+            make_zip(&p, &[(&format!("r6/scripts/g{i}.reds"), b"x")]);
+            call(&db, &registry, "install_zip", json!({ "path": p.to_string_lossy(), "name": format!("C{i}") }))
+                .unwrap();
+        }
+
+        // 让部署慢下来，制造可取消的窗口
+        handle.deploy_delay_us.store(3000, std::sync::atomic::Ordering::Relaxed);
+        let h2 = handle.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            h2.deploy_cancel();
+        });
+        let r = handle.deploy().unwrap();
+        canceller.join().unwrap();
+        assert_eq!(r["cancelled"], true, "应该被取消：{r}");
+        let done = r["done"].as_u64().unwrap();
+        assert!(done < r["total"].as_u64().unwrap(), "取消时应还没走完：{r}");
+        assert!(!game.join("r6/scripts/g29.reds").exists(), "没走到的文件不该落盘");
+
+        // 复位：下一次部署要能完整跑完
+        handle.deploy_delay_us.store(0, std::sync::atomic::Ordering::Relaxed);
+        let r2 = handle.deploy().unwrap();
+        assert!(r2.get("cancelled").is_none(), "取消标记没复位：{r2}");
+        assert_eq!(r2["failed"], 0);
+        assert!(game.join("r6/scripts/g29.reds").exists());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 

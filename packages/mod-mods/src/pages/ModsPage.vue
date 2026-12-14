@@ -56,6 +56,17 @@ const dropHover = ref(false)
 const selMode = ref(false)
 const picked = ref<string[]>([])
 let lastPickIdx = -1
+/** 部署进度（后端按 25 个一批推） */
+const deployProgress = ref<{ done: number; total: number } | null>(null)
+const deployPct = computed(() => {
+  const p = deployProgress.value
+  if (!p || !p.total) return 0
+  return Math.min(100, Math.round((p.done / p.total) * 100))
+})
+/** 详情里的文件搜索（冲突跳转也会用它定位） */
+const treeQ = ref('')
+/** 冲突跳转时高亮的那个文件 */
+const treeFocus = ref('')
 /** 批量操作的"归类/加组"目标 */
 const bulkCat = ref<string>('')
 const bulkGroup = ref<string>('')
@@ -66,6 +77,19 @@ const nxmBusy = ref(false)
 const nxmError = ref('')
 /** 设置里的 N 网 key 草稿 */
 const keyDraft = ref('')
+
+/** 当前详情里被别的 MOD 也提供的文件（用来在文件树里打标） */
+const conflictedRels = computed(() => {
+  const set = new Set<string>()
+  for (const c of conflicts.value?.pathLevel.items ?? []) set.add(c.rel)
+  return set
+})
+
+const treeShown = computed(() => {
+  const q = treeQ.value.trim().toLowerCase()
+  if (!q) return tree.value
+  return tree.value.filter((f) => f.rel.toLowerCase().includes(q))
+})
 
 const pendingOk = computed(() => pending.value.filter((p) => p.status === 'ok'))
 const pendingChecked = computed(() => pendingOk.value.filter((p) => p.checked))
@@ -168,6 +192,8 @@ onMounted(async () => {
   syncForm()
   if (selectedId.value) void loadTree(selectedId.value)
   void setupDrop()
+  // 冲突数据先拉一次：文件树要靠它把"被覆盖的文件"标出来
+  void store.conflicts().then((c) => (conflicts.value = c)).catch(() => {})
 })
 
 watch(selectedId, (id) => {
@@ -736,6 +762,18 @@ async function bulkApplyGroup() {
   }
 }
 
+/**
+ * 从冲突面板跳到具体位置：关掉对话框 → 选中赢家 → 文件树过滤到那个文件。
+ * 光给一个路径字符串，用户还得自己去两个 MOD 里翻，这才是"能查问题"。
+ */
+function jumpToConflict(rel: string, modId: string) {
+  conflictsOpen.value = false
+  selectedId.value = modId
+  treeQ.value = rel
+  treeFocus.value = rel
+  store.flash('info', `已定位到 ${rel}`)
+}
+
 /** 打开「从 N 网链接安装」 */
 function openNxm(url = '') {
   nxmUrl.value = url
@@ -783,6 +821,7 @@ async function saveNexusKey() {
  */
 let offDrop: (() => void) | null = null
 let offNxm: (() => void) | null = null
+let offDeploy: (() => void) | null = null
 
 async function setupDrop() {
   if (offDrop) return
@@ -790,12 +829,22 @@ async function setupDrop() {
     dropHover.value = e.type === 'enter' || e.type === 'over'
     if (e.type === 'drop' && e.paths?.length) void addPaths(e.paths)
   })
+  offDeploy = await listenTopic<{ done: number; total: number }>('mods.deploy.progress', (p) => {
+    deployProgress.value = p
+    if (p.total > 0 && p.done >= p.total) {
+      // 结束后留 1.2 秒让用户看到 100%，再收起
+      setTimeout(() => {
+        deployProgress.value = null
+      }, 1200)
+    }
+  })
   offNxm = await listenTopic<string>('nxm.open', (url) => {
     if (typeof url === 'string' && url.startsWith('nxm://')) openNxm(url)
   })
   onUnmounted(() => {
     offDrop?.()
     offNxm?.()
+    offDeploy?.()
     offDrop = null
     offNxm = null
   })
@@ -803,9 +852,14 @@ async function setupDrop() {
 
 async function doDeploy() {
   deploying.value = true
+  deployProgress.value = { done: 0, total: 0 }
   try {
     const r = await store.deploy()
     drift.value = null
+    if (r.cancelled) {
+      store.flash('error', `部署已取消 · 已完成 ${r.done}/${r.total} 个文件`)
+      return
+    }
     store.flash(
       'info',
       `已部署 · 链接 ${r.linked} · 复制 ${r.copied}${
@@ -977,9 +1031,17 @@ function kb(n: number): string {
         >
           {{ selMode ? '退出多选' : '多选' }}
         </button>
-        <button class="btn primary" type="button" :disabled="deploying" @click="doDeploy">
-          {{ deploying ? '部署中…' : '部署' }}
-        </button>
+        <div class="deploy-wrap">
+          <button class="btn primary" type="button" :disabled="deploying" @click="doDeploy">
+            {{ deploying ? `部署中 ${deployPct}%` : '部署' }}
+          </button>
+          <div v-if="deploying" class="deploy-bar" :title="`${deployProgress?.done ?? 0} / ${deployProgress?.total ?? 0} 个文件`">
+            <span class="deploy-fill" :style="{ width: deployPct + '%' }" />
+          </div>
+          <button v-if="deploying" class="btn ghost sm" type="button" @click="store.deployCancel()">
+            取消
+          </button>
+        </div>
       </template>
     </PageHeader>
 
@@ -1318,14 +1380,29 @@ function kb(n: number): string {
             <div class="d-hint">空占位：不部署任何文件，用来占住优先级挡位或给手改文件留容器。</div>
           </template>
           <template v-else>
-            <div class="d-sub">文件 · {{ selectedFileCount }}</div>
+            <div class="d-sub">
+              文件 · {{ selectedFileCount }}
+              <input
+                v-model="treeQ"
+                class="tree-q"
+                type="search"
+                placeholder="筛路径"
+                spellcheck="false"
+              />
+            </div>
             <div class="tree mono">
-              <div v-for="f in tree.slice(0, 60)" :key="f.rel" class="tree-row">
+              <div
+                v-for="f in treeShown"
+                :key="f.rel"
+                class="tree-row"
+                :class="{ hit: f.rel === treeFocus, conf: conflictedRels.has(f.rel) }"
+                :title="conflictedRels.has(f.rel) ? '这个文件有别的 MOD 也提供（存在覆盖）' : f.rel"
+              >
                 <span class="tree-rel">{{ f.rel }}</span>
                 <span class="tree-size">{{ kb(f.size) }}</span>
               </div>
-              <div v-if="tree.length > 60" class="tree-more">… 其余 {{ tree.length - 60 }} 个文件</div>
-              <div v-if="!tree.length" class="tree-more">（正在读取…）</div>
+              <div v-if="!treeShown.length && treeQ" class="tree-more">没匹配到文件</div>
+              <div v-else-if="!tree.length" class="tree-more">（正在读取…）</div>
             </div>
           </template>
           <div class="d-foot">
@@ -1617,7 +1694,13 @@ function kb(n: number): string {
       <div class="conf-list">
         <div class="conf-title">同路径文件（两边都部署到同一路径，靠前的胜）</div>
         <div v-if="!conflicts?.pathLevel.items.length" class="tree-more">没有此类冲突</div>
-        <div v-for="c in conflicts?.pathLevel.items ?? []" :key="c.rel" class="conf-row">
+        <div
+          v-for="c in conflicts?.pathLevel.items ?? []"
+          :key="c.rel"
+          class="conf-row jump"
+          title="点一下：跳到赢家并定位这个文件"
+          @click="jumpToConflict(c.rel, c.chain[0]?.modId ?? '')"
+        >
           <code class="mono conf-rel">{{ c.rel }}</code>
           <span v-if="c.byRule" class="pill" title="这处冲突的胜负由「覆盖规则」决定">规则</span>
           <span class="chain">
@@ -1626,6 +1709,7 @@ function kb(n: number): string {
               <span class="pill" :class="{ win: i === 0 }">{{ m.name }}</span>
             </template>
           </span>
+          <span class="jump-hint">定位 →</span>
         </div>
       </div>
       
@@ -1707,6 +1791,63 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.deploy-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.deploy-bar {
+  width: 84px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--ck-panel-sunken);
+  overflow: hidden;
+}
+.deploy-fill {
+  display: block;
+  height: 100%;
+  background: var(--ck-accent);
+  transition: width 0.2s linear;
+}
+
+.tree-q {
+  width: 100%;
+  margin-top: 5px;
+  height: 22px;
+  padding: 0 7px;
+  font-size: 10px;
+  border-radius: var(--ck-radius-s);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  outline: none;
+}
+.tree-q:focus {
+  border-color: var(--ck-accent);
+}
+.tree-row.conf .tree-rel {
+  color: var(--ck-warning);
+}
+.tree-row.hit {
+  background: var(--ck-accent-soft);
+  box-shadow: inset 2px 0 0 var(--ck-accent);
+}
+.conf-row.jump {
+  cursor: pointer;
+}
+.conf-row.jump:hover {
+  background: var(--ck-accent-soft);
+}
+.jump-hint {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--ck-accent);
+  opacity: 0;
+}
+.conf-row.jump:hover .jump-hint {
+  opacity: 1;
+}
+
 .pick {
   width: 15px;
   height: 15px;
