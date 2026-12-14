@@ -316,9 +316,9 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
 - 部署中心「依赖体检」：全库扫一遍，缺失 / 被停用分开列（一个要装、一个只要打开）
 
 **更新检查**（部署中心「检查更新」）
-- 只查记录了 N 网来源的 MOD：
+- 只查记录了 N 网来源的 MOD：`mods_item` 的 `nexus_game` / `nexus_mod_id` / `nexus_file_id`
   这些字段在 nxm 下载 → 安装时自动写入
-- 只比 **MAIN** 文件（）的 ：
+- 只比 **MAIN** 文件（`category_name == "MAIN"`）的 `file_id`：
   OPTIONAL/MISC 的更新不代表本体有新版，拿它们比会天天提示
 - 免费账号不能自动下载，所以这里只提示版本 + 给「下载页」按钮，
   点进页面再点 Mod Manager Download，nxm 会回到本应用
