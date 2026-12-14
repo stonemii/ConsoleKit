@@ -8,7 +8,15 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ConfirmDialog, Modal, PageHeader, Skeleton } from '@ck/ui'
-import { ipc, listenTopic, onDragDrop, shellPickFiles } from '@ck/kernel'
+import {
+  ipc,
+  listenTopic,
+  onDragDrop,
+  openUrl,
+  shellPickFile,
+  shellPickFiles,
+  shellSaveFile,
+} from '@ck/kernel'
 import {
   useModsStore,
   type Conflicts,
@@ -56,6 +64,17 @@ const dropHover = ref(false)
 const selMode = ref(false)
 const picked = ref<string[]>([])
 let lastPickIdx = -1
+/** 元数据编辑 */
+const editOpen = ref(false)
+const editForm = ref({ name: '', version: '', author: '', sourceUrl: '', notes: '' })
+/** 磁盘重扫结果 */
+const scanOpen = ref(false)
+const scanBusy = ref(false)
+const scanResult = ref<{
+  orphans: Array<{ dir: string; path: string; files: number; bytes: number }>
+  missing: Array<{ id: string; name: string }>
+  adopted: number
+} | null>(null)
 /** 部署进度（后端按 25 个一批推） */
 const deployProgress = ref<{ done: number; total: number } | null>(null)
 const deployPct = computed(() => {
@@ -774,6 +793,84 @@ function jumpToConflict(rel: string, modId: string) {
   store.flash('info', `已定位到 ${rel}`)
 }
 
+function openEdit() {
+  const it = selected.value
+  if (!it) return
+  editForm.value = {
+    name: it.name,
+    version: it.version ?? '',
+    author: it.author ?? '',
+    sourceUrl: it.sourceUrl ?? '',
+    notes: it.notes ?? '',
+  }
+  editOpen.value = true
+}
+
+async function saveEdit() {
+  const it = selected.value
+  if (!it) return
+  const f = editForm.value
+  if (!f.name.trim()) {
+    store.flash('error', '名字不能为空')
+    return
+  }
+  try {
+    await store.updateMod(it.id, {
+      name: f.name.trim(),
+      version: f.version,
+      author: f.author,
+      sourceUrl: f.sourceUrl,
+      notes: f.notes,
+    })
+    editOpen.value = false
+    store.flash('info', '已保存 MOD 信息')
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function runRescan(adopt = false) {
+  scanBusy.value = true
+  try {
+    scanResult.value = await store.rescan(adopt)
+    scanOpen.value = true
+    if (adopt && scanResult.value.adopted) {
+      store.flash('info', `已收编 ${scanResult.value.adopted} 个目录`)
+    }
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    scanBusy.value = false
+  }
+}
+
+async function exportManifest() {
+  try {
+    const doc = await store.exportManifest()
+    const text = JSON.stringify(doc, null, 2)
+    const name = `mods-${store.settings?.gameId ?? 'manifest'}.json`
+    const saved = await shellSaveFile('导出 MOD 清单', 'json', text, name)
+    if (saved) store.flash('info', `清单已导出到 ${saved}`)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function importManifest() {
+  try {
+    const path = await shellPickFile('选择 MOD 清单', 'json')
+    if (!path) return
+    const r = await store.importManifest(path)
+    const miss = r.missing.length ? ` · ${r.missing.length} 个未匹配` : ''
+    store.flash(
+      'info',
+      `已恢复 ${r.matched} 个 MOD 的配置${miss} · 新建分类 ${r.categoriesCreated} / 组 ${r.groupsCreated}`
+    )
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
 /** 打开「从 N 网链接安装」 */
 function openNxm(url = '') {
   nxmUrl.value = url
@@ -1298,11 +1395,33 @@ function kb(n: number): string {
       <!-- 右：详情 -->
       <aside class="detail-pane">
         <template v-if="selected">
-          <div class="d-title">{{ selected.name }}</div>
+          <div class="d-title">
+            {{ selected.name }}
+            <button class="mini" type="button" title="改版本/作者/来源/备注" @click="openEdit">
+              编辑
+            </button>
+          </div>
           <div class="d-meta">
             <span class="pill">{{ selected.empty ? '空占位' : '已装文件' }}</span>
             <span class="muted">{{ selected.installKind === 'hardlink' ? '硬链接' : '复制替换' }}</span>
             <span v-if="selected.fileCount" class="muted">{{ selected.fileCount }} 文件 · {{ kb(selected.bytes) }}</span>
+          </div>
+          <div
+            v-if="selected.version || selected.author || selected.sourceUrl || selected.notes"
+            class="d-meta2"
+          >
+            <span v-if="selected.version" class="pill">v{{ selected.version }}</span>
+            <span v-if="selected.author" class="muted">{{ selected.author }}</span>
+            <button
+              v-if="selected.sourceUrl"
+              class="link"
+              type="button"
+              title="在浏览器里打开来源页"
+              @click="openUrl(selected.sourceUrl)"
+            >
+              来源页
+            </button>
+            <p v-if="selected.notes" class="d-notes">{{ selected.notes }}</p>
           </div>
           <div class="d-row">
             <span class="k">生效</span>
@@ -1453,6 +1572,73 @@ function kb(n: number): string {
       </div>
     </Teleport>
 
+    <!-- 编辑 MOD 元数据 -->
+    <Modal :open="editOpen" title="编辑 MOD 信息" @close="editOpen = false">
+      <div class="edit-form">
+        <label class="fld">
+          <span>名字</span>
+          <input v-model="editForm.name" type="text" spellcheck="false" />
+        </label>
+        <div class="fld-2">
+          <label class="fld">
+            <span>版本</span>
+            <input v-model="editForm.version" type="text" placeholder="1.2.0" spellcheck="false" />
+          </label>
+          <label class="fld">
+            <span>作者</span>
+            <input v-model="editForm.author" type="text" spellcheck="false" />
+          </label>
+        </div>
+        <label class="fld">
+          <span>来源链接</span>
+          <input v-model="editForm.sourceUrl" type="text" placeholder="https://www.nexusmods.com/..." spellcheck="false" />
+        </label>
+        <label class="fld">
+          <span>备注</span>
+          <textarea v-model="editForm.notes" rows="3" placeholder="版本要求、注意事项、冲突已知问题…" />
+        </label>
+      </div>
+      <template #foot>
+        <button class="btn ghost" type="button" @click="editOpen = false">取消</button>
+        <button class="btn primary" type="button" @click="saveEdit">保存</button>
+      </template>
+    </Modal>
+
+    <!-- 磁盘重扫结果 -->
+    <Modal :open="scanOpen" wide :layer="60" title="磁盘重扫" @close="scanOpen = false">
+      <p class="dlg-hint">
+        对账 MOD 库目录与数据库：找出「磁盘上有、库里没记录」的孤儿目录，以及「库里有记录、目录没了」的失效项。
+      </p>
+      <div class="scan-block">
+        <div class="scan-title">孤儿目录 · {{ scanResult?.orphans.length ?? 0 }}</div>
+        <div v-if="!scanResult?.orphans.length" class="tree-more">没有孤儿目录</div>
+        <div v-for="o in scanResult?.orphans ?? []" :key="o.path" class="scan-row">
+          <span class="scan-name">{{ o.dir }}</span>
+          <span class="muted">{{ o.files }} 文件 · {{ kb(o.bytes) }}</span>
+        </div>
+        <button
+          v-if="scanResult?.orphans.length"
+          class="btn ghost sm"
+          type="button"
+          :disabled="scanBusy"
+          @click="runRescan(true)"
+        >
+          全部收编为 MOD
+        </button>
+      </div>
+      <div class="scan-block">
+        <div class="scan-title">失效记录 · {{ scanResult?.missing.length ?? 0 }}</div>
+        <div v-if="!scanResult?.missing.length" class="tree-more">没有失效记录</div>
+        <div v-for="m in scanResult?.missing ?? []" :key="m.id" class="scan-row">
+          <span class="scan-name">{{ m.name }}</span>
+          <span class="muted">目录已不存在</span>
+        </div>
+      </div>
+      <template #foot>
+        <button class="btn ghost" type="button" @click="scanOpen = false">关闭</button>
+      </template>
+    </Modal>
+
     <!-- 覆盖设置：只影响同路径文件 -->
         <Modal
       :open="ovOpen"
@@ -1508,6 +1694,12 @@ function kb(n: number): string {
         <button class="btn ghost sm" type="button" :disabled="deploying" @click="doDeploy">重新部署</button>
         <button class="btn ghost sm" type="button" @click="doUndeploy">清除部署</button>
         <button class="btn ghost sm" type="button" @click="checkDrift">检查漂移</button>
+        <span class="center-sep" />
+        <button class="btn ghost sm" type="button" :disabled="scanBusy" @click="runRescan(false)">
+          {{ scanBusy ? '重扫中…' : '重扫磁盘' }}
+        </button>
+        <button class="btn ghost sm" type="button" @click="exportManifest">导出清单</button>
+        <button class="btn ghost sm" type="button" @click="importManifest">导入清单</button>
         <span class="muted" v-if="drift">
           {{ drift.drifted ? `漂移 ${drift.drifted}` : '无漂移' }} · 正常 {{ drift.ok }}
         </span>
@@ -1791,6 +1983,94 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.d-meta2 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 2px 0 6px;
+  font-size: 10px;
+}
+.d-notes {
+  flex-basis: 100%;
+  margin: 2px 0 0;
+  padding: 5px 7px;
+  border-radius: var(--ck-radius-s);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface-3);
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.fld {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.fld input,
+.fld textarea {
+  padding: 6px 8px;
+  font-size: 12px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  outline: none;
+  resize: vertical;
+}
+.fld input:focus,
+.fld textarea:focus {
+  border-color: var(--ck-accent);
+}
+.fld-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.scan-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 0;
+  border-top: 1px solid var(--ck-line);
+}
+.scan-title {
+  font-size: 11px;
+  color: var(--ck-on-surface-2);
+}
+.scan-block .btn.sm {
+  align-self: flex-start;
+}
+.scan-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 6px;
+  border-radius: var(--ck-radius-s);
+  background: var(--ck-panel-sunken);
+  font-size: 11px;
+}
+.scan-name {
+  font-family: var(--ck-mono, ui-monospace, monospace);
+}
+.center-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--ck-line);
+}
+.d-title .mini {
+  margin-left: 6px;
+  font-weight: 400;
+}
+
 .deploy-wrap {
   display: flex;
   align-items: center;

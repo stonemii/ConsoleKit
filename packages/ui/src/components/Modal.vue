@@ -23,8 +23,10 @@ const props = withDefaults(
     dismissable?: boolean
     /** 标题右侧的小字说明 */
     subtitle?: string
+    /** 层级：嵌套弹窗（如从"部署中心"里再开一个）必须传更大的值，否则会被下面的盖住 */
+    layer?: number
   }>(),
-  { dismissable: true }
+  { dismissable: true, layer: 40 }
 )
 
 const emit = defineEmits<{ close: [] }>()
@@ -97,7 +99,7 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="ck-modal-scrim" @click.self="requestClose">
+    <div v-if="open" class="ck-modal-scrim" :style="{ zIndex: layer }" @click.self="requestClose">
       <div
         ref="box"
         class="ck-modal"

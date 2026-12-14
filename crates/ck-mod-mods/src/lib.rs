@@ -213,6 +213,57 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
 }
 
 /// 新建条目的 id：时间戳 + 序号，避免同一毫秒撞车
+/// 递归统计目录里的文件数与字节数（重扫用）
+fn count_tree(root: &std::path::Path) -> (usize, u64) {
+    let mut n = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(md) = e.metadata() {
+                n += 1;
+                bytes += md.len();
+            }
+        }
+    }
+    (n, bytes)
+}
+
+/// 列出目录里的所有文件：(相对路径, 大小, FNV 指纹)
+fn collect_files(root: &std::path::Path) -> Vec<(String, u64, u64)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(root) else {
+                continue;
+            };
+            if let Ok(bytes) = std::fs::read(&p) {
+                out.push((
+                    rel.to_string_lossy().replace('\\', "/"),
+                    bytes.len() as u64,
+                    engine::fnv1a64(&bytes),
+                ));
+            }
+        }
+    }
+    out
+}
+
 fn new_id(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -764,6 +815,7 @@ impl ModsHandle {
         }
         for (key, col) in [
             ("version", "version"),
+            ("author", "author"),
             ("notes", "notes"),
             ("sourceUrl", "source_url"),
         ] {
@@ -929,6 +981,383 @@ impl ModsHandle {
         })?;
         self.changed("tag");
         Ok(json!({ "affected": n }))
+    }
+
+    // ---------------- 元数据 / 重扫 / 清单 ----------------
+
+    /// 扫描 mods/<id>/ 目录与数据库对账：找出"磁盘有库里没有"（孤儿）与"库里有磁盘没了"（失效）
+    fn mods_rescan(&self, args: &Value) -> Result<Value, KernelError> {
+        let (_game, mods_dir) = self.dirs()?;
+        let root = mods_dir.join("mods");
+        let gid = self.active_game().id;
+
+        // 库里已知的 staging 路径
+        let known: std::collections::HashMap<String, (String, String)> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT id, name, staging_dir FROM mods_item WHERE game_id=?1")
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([gid], |r| {
+                        Ok((
+                            r.get::<_, String>(2)?,
+                            (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                        ))
+                    })
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows)
+            })?
+            .into_iter()
+            .collect();
+
+        // 孤儿目录：磁盘上存在但库里没这条
+        let mut orphans = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let key = p.to_string_lossy().to_string();
+                if known.contains_key(&key) {
+                    continue;
+                }
+                let (files, bytes) = count_tree(&p);
+                orphans.push(json!({
+                    "dir": e.file_name().to_string_lossy(),
+                    "path": key,
+                    "files": files,
+                    "bytes": bytes,
+                }));
+            }
+        }
+
+        // 失效：库里有记录但 staging 目录没了
+        let missing: Vec<Value> = known
+            .iter()
+            .filter(|(path, _)| !std::path::Path::new(path).exists())
+            .map(|(_, (id, name))| json!({ "id": id, "name": name }))
+            .collect();
+
+        // 可选：把孤儿目录收编成 MOD（用户手动拷进来的包）
+        let mut adopted = 0usize;
+        if args.get("adopt").and_then(|v| v.as_bool()).unwrap_or(false) {
+            for o in &orphans {
+                let path = o["path"].as_str().unwrap_or_default().to_string();
+                let name = o["dir"].as_str().unwrap_or("未命名").to_string();
+                if self.adopt_dir(&path, &name, gid).is_ok() {
+                    adopted += 1;
+                }
+            }
+            if adopted > 0 {
+                self.changed("mod");
+            }
+        }
+
+        Ok(json!({ "orphans": orphans, "missing": missing, "adopted": adopted }))
+    }
+
+    /// 把一个磁盘目录收编成 MOD 记录（重扫用）
+    fn adopt_dir(&self, dir: &str, name: &str, gid: &str) -> Result<(), KernelError> {
+        let root = std::path::Path::new(dir);
+        let files = collect_files(root);
+        let id = new_id("mod");
+        let now = now_millis();
+        let bytes: u64 = files.iter().map(|(_, s, _)| *s).sum();
+        self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let prio: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(priority), 0) + 1 FROM mods_item WHERE game_id=?1",
+                    [gid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            conn.execute(
+                "INSERT INTO mods_item (id, name, version, author, source_url, notes, enabled, priority,
+                    category_id, install_kind, file_count, bytes, staging_dir, created_at, updated_at, game_id)
+                 VALUES (?1,?2,'','','','',1,?3,NULL,'hardlink',?4,?5,?6,?7,?7,?8)",
+                params![id, name, prio, files.len() as i64, bytes as i64, dir, now, gid],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            for (rel, size, hash) in &files {
+                conn.execute(
+                    "INSERT OR REPLACE INTO mods_file (mod_id, rel_path, content_hash, size) VALUES (?1,?2,?3,?4)",
+                    params![id, rel, format!("{hash:016x}"), *size as i64],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            conn.execute("COMMIT", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// 导出清单：按**名字**引用（跨机器迁移不该依赖本机 id）
+    fn manifest_export(&self) -> Result<Value, KernelError> {
+        let gid = self.active_game().id;
+        let (mods, cats, groups, overrides) = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT m.name, m.version, m.author, m.source_url, m.notes, m.enabled, m.priority,
+                            COALESCE(c.name, ''), m.id
+                     FROM mods_item m LEFT JOIN mods_category c ON c.id = m.category_id
+                     WHERE m.game_id=?1 ORDER BY m.priority, m.name",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mods = stmt
+                .query_map([gid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)? == 1,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT it.mod_id, t.name FROM mods_item_tag it JOIN mods_tag t ON t.id = it.tag_id",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let groups = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT w.name, l.name FROM mods_override o
+                       JOIN mods_item w ON w.id = o.winner_id
+                       JOIN mods_item l ON l.id = o.loser_id
+                      WHERE o.game_id=?1",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let overrides = stmt
+                .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok((mods, Vec::<String>::new(), groups, overrides))
+        })?;
+        let _ = cats;
+
+        let items: Vec<Value> = mods
+            .iter()
+            .map(|(name, version, author, src, notes, enabled, prio, cat, id)| {
+                let gs: Vec<String> = groups
+                    .iter()
+                    .filter(|(mid, _)| mid == id)
+                    .map(|(_, n)| n.clone())
+                    .collect();
+                json!({
+                    "name": name, "version": version, "author": author, "sourceUrl": src,
+                    "notes": notes, "enabled": enabled, "priority": prio,
+                    "category": cat, "groups": gs,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "kind": "consolekit.mods.manifest",
+            "version": 1,
+            "game": gid,
+            "exportedAt": now_millis(),
+            "mods": items,
+            "overrides": overrides
+                .iter()
+                .map(|(w, l)| json!({ "winner": w, "loser": l }))
+                .collect::<Vec<_>>(),
+        }))
+    }
+
+    /// 导入清单：按名字匹配已有 MOD → 恢复元数据/优先级/启用/分类/组/覆盖规则；
+    /// 匹配不到的只报告，不凭空造记录（文件不在，造出来也没用）
+    fn manifest_import(&self, args: &Value) -> Result<Value, KernelError> {
+        let path = str_arg(args, "path")?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| KernelError::Module(format!("读不了清单文件：{e}")))?;
+        let doc: Value = serde_json::from_str(&text)
+            .map_err(|e| KernelError::Module(format!("清单不是合法 JSON：{e}")))?;
+        if doc.get("kind").and_then(|v| v.as_str()) != Some("consolekit.mods.manifest") {
+            return Err(KernelError::Module(
+                "这不是 ConsoleKit 的 MOD 清单（kind 不符）".into(),
+            ));
+        }
+        let gid = self.active_game().id;
+
+        // 现有 MOD：小写名字 → id
+        let by_name: std::collections::HashMap<String, String> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT id, name FROM mods_item WHERE game_id=?1")
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([gid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows
+                    .into_iter()
+                    .map(|(id, n)| (n.to_lowercase(), id))
+                    .collect())
+            })?;
+
+        let mut matched = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        let mut cats_created = 0usize;
+        let mut groups_created = 0usize;
+
+        for m in doc.get("mods").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+            let name = m.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let Some(id) = by_name.get(&name.to_lowercase()).cloned() else {
+                missing.push(name);
+                continue;
+            };
+            // 分类：按名字找，没有就建
+            let cat_name = m.get("category").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let cat_id = if cat_name.is_empty() {
+                None
+            } else {
+                match self.find_or_create_category(&cat_name, gid)? {
+                    (cid, true) => {
+                        cats_created += 1;
+                        Some(cid)
+                    }
+                    (cid, false) => Some(cid),
+                }
+            };
+            let enabled = m.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let prio = m.get("priority").and_then(|v| v.as_i64()).unwrap_or(1);
+            let version = m.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let author = m.get("author").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let src = m.get("sourceUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let notes = m.get("notes").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            self.db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE mods_item SET version=?1, author=?2, source_url=?3, notes=?4,
+                        enabled=?5, priority=?6, category_id=?7, updated_at=?8
+                      WHERE id=?9 AND game_id=?10",
+                    params![version, author, src, notes, i64::from(enabled), prio, cat_id, now_millis(), id, gid],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(())
+            })?;
+            // 组
+            for g in m.get("groups").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                let gname = g.as_str().unwrap_or_default();
+                if gname.is_empty() {
+                    continue;
+                }
+                let (gid_tag, created) = self.find_or_create_tag(gname, gid)?;
+                if created {
+                    groups_created += 1;
+                }
+                let _ = self.db.with_conn(|conn| {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO mods_item_tag (mod_id, tag_id) VALUES (?1, ?2)",
+                        params![id, gid_tag],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))
+                });
+            }
+            matched += 1;
+        }
+
+        // 覆盖规则：按名字映射回 id
+        let mut overrides = 0usize;
+        for o in doc.get("overrides").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+            let w = o.get("winner").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            let l = o.get("loser").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            let (Some(wid), Some(lid)) = (by_name.get(&w), by_name.get(&l)) else {
+                continue;
+            };
+            let _ = self.db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO mods_override (game_id, winner_id, loser_id, created_at)
+                     VALUES (?1,?2,?3,?4)",
+                    params![gid, wid, lid, now_millis()],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+            });
+            overrides += 1;
+        }
+
+        self.changed("mod");
+        Ok(json!({
+            "matched": matched, "missing": missing,
+            "categoriesCreated": cats_created, "groupsCreated": groups_created,
+            "overrides": overrides,
+        }))
+    }
+
+    fn find_or_create_category(&self, name: &str, gid: &str) -> Result<(String, bool), KernelError> {
+        let existing: Option<String> = self.db.with_conn(|conn| {
+            let found = conn
+                .query_row(
+                    "SELECT id FROM mods_category WHERE name=?1 AND game_id=?2",
+                    params![name, gid],
+                    |r| r.get(0),
+                )
+                .ok();
+            Ok(found)
+        })?;
+        if let Some(id) = existing {
+            return Ok((id, false));
+        }
+        let id = new_id("cat");
+        self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mods_category (id, name, sort, color, game_id) VALUES (?1,?2,?3,?4,?5)",
+                params![id, name, 0i64, 0i64, gid],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        Ok((id, true))
+    }
+
+    fn find_or_create_tag(&self, name: &str, gid: &str) -> Result<(String, bool), KernelError> {
+        let existing: Option<String> = self.db.with_conn(|conn| {
+            let found = conn
+                .query_row(
+                    "SELECT id FROM mods_tag WHERE name=?1 AND game_id=?2",
+                    params![name, gid],
+                    |r| r.get(0),
+                )
+                .ok();
+            Ok(found)
+        })?;
+        if let Some(id) = existing {
+            return Ok((id, false));
+        }
+        let id = new_id("tag");
+        self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mods_tag (id, name, color, game_id) VALUES (?1,?2,?3,?4)",
+                params![id, name, 0i64, gid],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        Ok((id, true))
     }
 
     // ---------------- Nexus（nxm 链接下载） ----------------
@@ -2714,6 +3143,18 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.mod_create_empty(&args)
             }),
+            wrap("mods_rescan", {
+                let h = self.handle.clone();
+                move |args| h.mods_rescan(&args)
+            }),
+            wrap("manifest_export", {
+                let h = self.handle.clone();
+                move |_| h.manifest_export()
+            }),
+            wrap("manifest_import", {
+                let h = self.handle.clone();
+                move |args| h.manifest_import(&args)
+            }),
             wrap("mod_update", {
                 let h = self.handle.clone();
                 move |args| h.mod_update(&args)
@@ -4029,6 +4470,122 @@ mod tests {
         assert!(r2.get("cancelled").is_none(), "取消标记没复位：{r2}");
         assert_eq!(r2["failed"], 0);
         assert!(game.join("r6/scripts/g29.reds").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 重扫：孤儿目录能发现、能收编；staging 丢了要报"失效"
+    #[test]
+    fn rescan_finds_orphans_and_missing() {
+        let (db, reg, _game, base) = setup_with_game("scan");
+        let store = base.join("store");
+        let p = base.join("a.zip");
+        make_zip(&p, &[("r6/scripts/a.reds", b"A")]);
+        let m = call(&db, &reg, "install_zip", json!({ "path": p.to_string_lossy(), "name": "A" }))
+            .unwrap();
+        let id = m["id"].as_str().unwrap().to_string();
+
+        // 手工塞一个"库里没有"的目录（模拟崩溃/手动拷贝）
+        let orphan = store.join("mods").join("manual-copy");
+        std::fs::create_dir_all(orphan.join("r6/scripts")).unwrap();
+        std::fs::write(orphan.join("r6/scripts/x.reds"), b"X").unwrap();
+
+        let r = call(&db, &reg, "mods_rescan", json!({})).unwrap();
+        assert_eq!(r["orphans"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["orphans"][0]["dir"], "manual-copy");
+        assert_eq!(r["orphans"][0]["files"], 1);
+        assert_eq!(r["missing"].as_array().unwrap().len(), 0);
+
+        // 收编
+        let r2 = call(&db, &reg, "mods_rescan", json!({ "adopt": true })).unwrap();
+        assert_eq!(r2["adopted"], 1, "{r2}");
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert!(list["items"].as_array().unwrap().iter().any(|i| i["name"] == "manual-copy"));
+
+        // 删掉 A 的 staging → 下次重扫应报失效
+        std::fs::remove_dir_all(store.join("mods").join(&id)).unwrap();
+        let r3 = call(&db, &reg, "mods_rescan", json!({})).unwrap();
+        let miss = r3["missing"].as_array().unwrap();
+        assert_eq!(miss.len(), 1);
+        assert_eq!(miss[0]["id"], id.as_str());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 清单：导出 → 改乱 → 导入，元数据/优先级/分类/组/覆盖规则都要回来
+    #[test]
+    fn manifest_roundtrip_restores_config() {
+        let (db, reg, _game, base) = setup_with_game("manifest");
+        let mut ids = Vec::new();
+        for name in ["A", "B"] {
+            let p = base.join(format!("{name}.zip"));
+            make_zip(&p, &[(&format!("r6/scripts/{name}.reds"), name.as_bytes())]);
+            let m = call(&db, &reg, "install_zip", json!({ "path": p.to_string_lossy(), "name": name }))
+                .unwrap();
+            ids.push(m["id"].as_str().unwrap().to_string());
+        }
+        // 配一套非默认状态
+        call(&db, &reg, "mod_update", json!({
+            "id": ids[0], "version": "1.2.3", "author": "作者A", "notes": "备注", "sourceUrl": "https://x"
+        })).unwrap();
+        call(&db, &reg, "mod_set_priority", json!({ "id": ids[0], "priority": 42 })).unwrap();
+        call(&db, &reg, "mod_set_enabled", json!({ "id": ids[1], "enabled": false })).unwrap();
+        let cat = call(&db, &reg, "category_save", json!({ "name": "视觉" })).unwrap();
+        call(&db, &reg, "mod_bulk_set_category", json!({
+            "ids": [ids[0]], "categoryId": cat["id"].as_str().unwrap()
+        })).unwrap();
+        let g = call(&db, &reg, "tag_save", json!({ "name": "画质组" })).unwrap();
+        call(&db, &reg, "mod_bulk_add_group", json!({
+            "ids": [ids[0]], "groupId": g["id"].as_str().unwrap()
+        })).unwrap();
+        call(&db, &reg, "override_set", json!({ "id": ids[0], "loserIds": [ids[1]] })).unwrap();
+
+        let doc = call(&db, &reg, "manifest_export", json!({})).unwrap();
+        assert_eq!(doc["kind"], "consolekit.mods.manifest");
+        let file = base.join("manifest.json");
+        std::fs::write(&file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        // 改乱：清元数据、优先级，并把分类/组/规则都删掉（模拟换机器后重建）
+        call(&db, &reg, "mod_update", json!({ "id": ids[0], "version": "", "author": "" })).unwrap();
+        call(&db, &reg, "mod_set_priority", json!({ "id": ids[0], "priority": 1 })).unwrap();
+        call(&db, &reg, "category_remove", json!({ "id": cat["id"] })).unwrap();
+        call(&db, &reg, "tag_remove", json!({ "id": g["id"] })).unwrap();
+        call(&db, &reg, "override_set", json!({ "id": ids[0], "loserIds": [] })).unwrap();
+
+        let r = call(&db, &reg, "manifest_import", json!({ "path": file.to_string_lossy() })).unwrap();
+        assert_eq!(r["matched"], 2, "{r}");
+        assert_eq!(r["missing"].as_array().unwrap().len(), 0);
+        assert_eq!(r["categoriesCreated"], 1, "分类被删过，导入时应重建：{r}");
+        assert_eq!(r["groupsCreated"], 1, "组被删过，导入时应重建：{r}");
+        assert_eq!(r["overrides"], 1);
+
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let a = list["items"].as_array().unwrap().iter().find(|i| i["id"] == ids[0].as_str()).unwrap();
+        assert_eq!(a["version"], "1.2.3");
+        assert_eq!(a["author"], "作者A");
+        assert_eq!(a["priority"], 42);
+        assert_eq!(a["overrideOut"], 1, "覆盖规则要回来");
+        let cat_name = {
+            let list = call(&db, &reg, "category_list", json!({})).unwrap();
+            let cid = a["categoryId"].as_str().unwrap_or("");
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == cid)
+                .map(|c| c["name"].as_str().unwrap_or("").to_string())
+                .unwrap_or_default()
+        };
+        assert_eq!(cat_name, "视觉", "分类要按名字恢复");
+        let tags = call(&db, &reg, "tag_list", json!({})).unwrap();
+        assert_eq!(tags["items"][0]["name"], "画质组");
+        assert_eq!(tags["items"][0]["count"], 1);
+
+        // 不是我们的清单要拒绝
+        let bad = base.join("bad.json");
+        std::fs::write(&bad, "{\"kind\":\"other\"}").unwrap();
+        let e = call(&db, &reg, "manifest_import", json!({ "path": bad.to_string_lossy() })).unwrap_err();
+        assert!(e.to_string().contains("清单"), "{e}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

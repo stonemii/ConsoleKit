@@ -315,12 +315,24 @@ export const useModsStore = defineStore('mods', {
     },
 
     /** 改元信息：名字 / 分类（传空串移回未分类）/ 备注 / 版本 / 来源 */
+    /** 改元数据（名字/分类/版本/作者/来源/备注） */
     async updateMod(
       id: string,
-      patch: { name?: string; categoryId?: string; version?: string; notes?: string; sourceUrl?: string }
+      patch: {
+        name?: string
+        categoryId?: string
+        version?: string
+        author?: string
+        notes?: string
+        sourceUrl?: string
+      }
     ) {
-      await ipc('mods', 'mod_update', { id, ...patch } as Record<string, unknown>)
+      const r = await ipc<{ ok: boolean; updated: number }>('mods', 'mod_update', {
+        id,
+        ...patch,
+      })
       await this.load()
+      return r
     },
 
     /** 开关：后端会顺手做增量部署，所以这里必须重新 load 才能看到 deployedFiles 变化 */
@@ -367,6 +379,35 @@ export const useModsStore = defineStore('mods', {
         enabled: boolean
         sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
       }>('mods', 'group_set_enabled', { id, enabled })
+      await this.load()
+      return r
+    },
+
+    /** 磁盘重扫：孤儿目录 / 失效记录；adopt=true 时把孤儿收编成 MOD */
+    async rescan(adopt = false) {
+      const r = await ipc<{
+        orphans: Array<{ dir: string; path: string; files: number; bytes: number }>
+        missing: Array<{ id: string; name: string }>
+        adopted: number
+      }>('mods', 'mods_rescan', { adopt })
+      if (adopt) await this.load()
+      return r
+    },
+
+    /** 导出清单（JSON 文本，交给保存对话框） */
+    async exportManifest() {
+      return await ipc<Record<string, unknown>>('mods', 'manifest_export')
+    },
+
+    /** 导入清单（按名字匹配已有 MOD） */
+    async importManifest(path: string) {
+      const r = await ipc<{
+        matched: number
+        missing: string[]
+        categoriesCreated: number
+        groupsCreated: number
+        overrides: number
+      }>('mods', 'manifest_import', { path })
       await this.load()
       return r
     },
