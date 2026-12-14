@@ -1790,7 +1790,7 @@ impl ModsHandle {
     fn install_inspect(&self, args: &Value) -> Result<Value, KernelError> {
         let path = str_arg(args, "path")?;
         let profile = self.active_game();
-        let (files, wrapper) = engine::inspect_zip(Path::new(&path), profile.roots)?;
+        let (files, wrapper) = engine::inspect_archive(Path::new(&path), profile.roots)?;
         let mut roots: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         for f in &files {
             let root = f.rel.split('/').next().unwrap_or("").to_lowercase();
@@ -1818,7 +1818,7 @@ impl ModsHandle {
         let (game, mods_dir) = self.dirs()?;
         let _ = game;
         let profile = self.active_game();
-        let (files, wrapper) = engine::inspect_zip(Path::new(&path), profile.roots)?;
+        let (files, wrapper) = engine::inspect_archive(Path::new(&path), profile.roots)?;
         if files.is_empty() {
             return Err(KernelError::Module("压缩包里没有文件".into()));
         }
@@ -1836,7 +1836,7 @@ impl ModsHandle {
         let staging = mods_dir.join("mods").join(&id);
         // 解压失败要清掉半截目录：否则库里没有这条 MOD，磁盘上却留一堆文件，
         // 用户只能自己去翻 mods/ 目录删（这种"看不见的垃圾"最难排查）
-        let extracted = match engine::extract_zip(Path::new(&path), &staging, wrapper.as_deref()) {
+        let extracted = match engine::extract_archive(Path::new(&path), &staging, wrapper.as_deref()) {
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&staging);
@@ -3852,6 +3852,51 @@ mod tests {
             .unwrap_err();
         assert!(e.to_string().contains("没选"), "{e}");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 7z：安装、落点、剥壳、卸载回滚都要和 zip 一样
+    #[test]
+    fn install_sevenz_like_zip() {
+        let (db, reg, game, base) = setup_with_game("7z");
+        // 用 sevenz-rust 现场压一个 7z（带一层壳目录）
+        let src = base.join("src");
+        std::fs::create_dir_all(src.join("MyMod-1.0/r6/scripts")).unwrap();
+        std::fs::write(src.join("MyMod-1.0/r6/scripts/a.reds"), b"SEVENZ").unwrap();
+        std::fs::create_dir_all(src.join("MyMod-1.0/archive/pc/mod")).unwrap();
+        std::fs::write(src.join("MyMod-1.0/archive/pc/mod/a.archive"), b"ARCH").unwrap();
+        let seven = base.join("pkg.7z");
+        sevenz_rust::compress_to_path(&src, &seven).unwrap();
+
+        // 预览：能认出来、能剥壳
+        let prev = call(&db, &reg, "install_inspect", json!({ "path": seven.to_string_lossy() })).unwrap();
+        assert_eq!(prev["files"], 2, "{prev}");
+        assert_eq!(prev["wrapper"], "MyMod-1.0");
+
+        // 安装 + 部署
+        let m = call(&db, &reg, "install_zip", json!({ "path": seven.to_string_lossy() })).unwrap();
+        let id = m["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/a.reds")).unwrap(),
+            "SEVENZ"
+        );
+        assert!(game.join("archive/pc/mod/a.archive").exists());
+
+        // 卸载：文件清干净
+        call(&db, &reg, "uninstall", json!({ "id": id })).unwrap();
+        assert!(!game.join("r6/scripts/a.reds").exists(), "卸载后不该留文件");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 不认识的格式要给出可操作的提示，而不是一句"解压失败"
+    #[test]
+    fn unknown_archive_format_is_explained() {
+        let (db, reg, _game, base) = setup_with_game("fmt");
+        let rar = base.join("x.rar");
+        std::fs::write(&rar, b"Rar!\x1a\x07\x00dummy").unwrap();
+        let e = call(&db, &reg, "install_inspect", json!({ "path": rar.to_string_lossy() })).unwrap_err();
+        assert!(e.to_string().contains("rar"), "{e}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

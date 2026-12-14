@@ -12,3 +12,5 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # Nexus 下载：阻塞式 HTTP + MD5 校验（只读 + 写文件，够用且依赖少）
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 md5 = "0.7"
+# 7z 解压（Nexus 上大量包是 7z；zip 之外的第二个真实需求）
+sevenz-rust = "0.6"

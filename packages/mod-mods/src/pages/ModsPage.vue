@@ -550,7 +550,7 @@ async function pickZips() {
     return
   }
   try {
-    const paths = await shellPickFiles('MOD 压缩包（可多选）', 'zip')
+    const paths = await shellPickFiles('MOD 压缩包（可多选）', 'zip,7z')
     if (!paths?.length) return
     await addPaths(paths)
   } catch (e) {
@@ -571,13 +571,14 @@ async function addPaths(paths: string[]) {
   }
   const added: PendItem[] = paths.map((path) => {
     const name = baseName(path)
-    const notZip = !/\.zip$/i.test(path)
+    const rar = /\.rar$/i.test(path)
+    const ok = /\.(zip|7z)$/i.test(path)
     return {
       path,
       name,
-      status: notZip ? 'error' : 'inspecting',
-      error: notZip ? '只支持 .zip；7z / rar 请先解压后重新打包为 zip' : undefined,
-      checked: !notZip,
+      status: !ok ? 'error' : 'inspecting',
+      error: rar ? 'rar 暂不支持：解压后重新打包为 zip 或 7z 即可' : !ok ? '只支持 zip / 7z' : undefined,
+      checked: ok,
     }
   })
   pending.value = [...pending.value.filter((p) => p.status !== 'error'), ...added]
@@ -959,7 +960,7 @@ function kb(n: number): string {
         <button
           class="btn ghost"
           type="button"
-          title="可一次选多个 zip；也可以直接把文件拖进窗口"
+          title="可一次选多个 zip / 7z；也可以直接把文件拖进窗口"
           @click="pickZips"
         >
           安装 MOD
@@ -1141,7 +1142,7 @@ function kb(n: number): string {
         <div v-if="!filtered.length" class="empty">
           这个分类下还没有 MOD。
           <p class="empty-sub">
-            点右上角「安装 MOD」一次导入多个压缩包（也可以把 zip 拖进窗口），
+            点右上角「安装 MOD」一次导入多个压缩包（zip / 7z，也可以直接拖进窗口），
             或从 N 网链接安装。装完会自动部署，省一步。
           </p>
         </div>
@@ -1601,7 +1602,7 @@ function kb(n: number): string {
         <div class="drop-box">
           <div class="drop-icon">⇩</div>
           <div class="drop-title">松开即可加入安装队列</div>
-          <div class="drop-sub">支持一次拖多个 .zip；7z / rar 请先转成 zip</div>
+          <div class="drop-sub">支持一次拖多个 zip / 7z</div>
         </div>
       </div>
     </Teleport>

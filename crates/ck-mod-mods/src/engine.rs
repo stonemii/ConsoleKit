@@ -181,6 +181,145 @@ pub fn extract_zip(
     Ok(out)
 }
 
+
+/// 压缩包类型：按扩展名 + 魔数双判（扩展名可以骗人）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveKind {
+    Zip,
+    SevenZ,
+}
+
+pub fn detect_kind(path: &Path) -> Result<ArchiveKind, KernelError> {
+    let mut head = [0u8; 8];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .map_err(|e| KernelError::Module(format!("打开压缩包失败：{e}")))?;
+    let h = &head[..n];
+    if h.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        return Ok(ArchiveKind::SevenZ);
+    }
+    if h.starts_with(b"PK\x03\x04") || h.starts_with(b"PK\x05\x06") {
+        return Ok(ArchiveKind::Zip);
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "7z" => Ok(ArchiveKind::SevenZ),
+        "zip" => Ok(ArchiveKind::Zip),
+        "rar" => Err(KernelError::Module(
+            "rar 暂不支持：请解压后重新打包为 zip 或 7z".into(),
+        )),
+        other => Err(KernelError::Module(format!(
+            "不认识的压缩格式（.{other}）：请用 zip 或 7z"
+        ))),
+    }
+}
+
+/// 7z 的条目列表（与 inspect_zip 对齐：剥壳前的相对路径 + 原始大小）
+fn sevenz_entries(path: &Path) -> Result<Vec<(String, u64)>, KernelError> {
+    use sevenz_rust::{Password, SevenZReader};
+    let reader = SevenZReader::open(path, Password::empty())
+        .map_err(|e| KernelError::Module(format!("不是有效的 7z：{e}")))?;
+    let mut out = Vec::new();
+    for entry in reader.archive().files.iter() {
+        if entry.is_directory() {
+            continue;
+        }
+        if let Some(rel) = sanitize_rel(entry.name()) {
+            out.push((rel, entry.size()));
+        }
+    }
+    Ok(out)
+}
+
+/// 统一的"看一眼"入口：zip / 7z 都走这里
+pub fn inspect_archive(
+    path: &Path,
+    roots: &[&str],
+) -> Result<(Vec<PlannedFile>, Option<String>), KernelError> {
+    match detect_kind(path)? {
+        ArchiveKind::Zip => inspect_zip(path, roots),
+        ArchiveKind::SevenZ => {
+            let entries = sevenz_entries(path)?;
+            let names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
+            let size_map: HashMap<String, u64> = entries.into_iter().collect();
+            let (stripped, wrapper) = strip_wrapper(&names, roots);
+            let files = stripped
+                .into_iter()
+                .map(|rel| PlannedFile {
+                    size: *size_map.get(&rel).unwrap_or(&0),
+                    rel,
+                    hash: String::new(),
+                })
+                .collect();
+            Ok((files, wrapper))
+        }
+    }
+}
+
+/// 统一的解压入口
+pub fn extract_archive(
+    path: &Path,
+    dest: &Path,
+    wrapper: Option<&str>,
+) -> Result<Vec<PlannedFile>, KernelError> {
+    match detect_kind(path)? {
+        ArchiveKind::Zip => extract_zip(path, dest, wrapper),
+        ArchiveKind::SevenZ => extract_sevenz(path, dest, wrapper),
+    }
+}
+
+fn extract_sevenz(
+    path: &Path,
+    dest: &Path,
+    wrapper: Option<&str>,
+) -> Result<Vec<PlannedFile>, KernelError> {
+    use sevenz_rust::{Password, SevenZReader};
+    let mut reader = SevenZReader::open(path, Password::empty())
+        .map_err(|e| KernelError::Module(format!("不是有效的 7z：{e}")))?;
+    std::fs::create_dir_all(dest)
+        .map_err(|e| KernelError::Module(format!("创建 staging 失败：{e}")))?;
+
+    let mut out = Vec::new();
+    reader
+        .for_each_entries(|entry, rd| {
+            if entry.is_directory() {
+                return Ok(true);
+            }
+            let Some(mut rel) = sanitize_rel(entry.name()) else {
+                return Ok(true);
+            };
+            if let Some(w) = wrapper {
+                match rel.strip_prefix(&format!("{w}/")) {
+                    Some(s) => rel = s.to_string(),
+                    None => return Ok(true),
+                }
+            }
+            let target = dest.join(&rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    sevenz_rust::Error::Other(format!("创建目录失败：{e}").into())
+                })?;
+            }
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            std::io::Read::read_to_end(rd, &mut buf)
+                .map_err(|e| sevenz_rust::Error::Other(format!("解压 {rel} 失败：{e}").into()))?;
+            std::fs::write(&target, &buf).map_err(|e| {
+                sevenz_rust::Error::Other(format!("写入 {rel} 失败：{e}").into())
+            })?;
+            out.push(PlannedFile {
+                rel,
+                size: buf.len() as u64,
+                hash: format!("{:016x}", fnv1a64(&buf)),
+            });
+            Ok(true)
+        })
+        .map_err(|e| KernelError::Module(format!("解压 7z 失败：{e}")))?;
+    Ok(out)
+}
+
 /// 部署计划：每个目标路径的候选（按优先级升序）与胜者
 pub struct Plan {
     /// rel_path → 候选列表（第 0 个是胜者）
