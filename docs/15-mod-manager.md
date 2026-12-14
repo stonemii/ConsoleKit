@@ -285,6 +285,28 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
 - 导入：按名字匹配已有 MOD 后恢复配置；分类/组不存在就按名字新建；
   匹配不到的只报告（文件不在，凭空造记录没意义）；`kind` 不符直接拒绝
 
+## 10.7.4 列表性能与键盘
+
+**虚拟滚动**：超过 80 条只渲染可视窗口 + 上下各 6 行缓冲，200 条时 DOM 里只有 ~20 行。
+顺带修了一个真 bug：`.list-pane` 原来是 `overflow: hidden` 且没有内层滚动容器，
+行超出高度就被裁掉、**根本滚不动**——大库实际是不可用的。
+
+**拖动与虚拟滚动**：落点判定改用 `elementFromPoint(...).closest('.row')` + `data-idx`，
+不再依赖 DOM 顺序（窗口里只有一部分行，顺序 ≠ 列表顺序）。行内所有索引用全局 `vStart + idx`。
+
+**键盘**（列表聚焦时）
+| 键 | 行为 |
+|---|---|
+| ↑ / ↓ | 移动选中并滚动到可见 |
+| 空格 | 切换当前行启用状态 |
+| Delete / Backspace | 卸载（走确认框） |
+| Ctrl/Cmd + A | 进入多选并全选 |
+| Esc | 退出多选 / 清空搜索 |
+
+**可访问性**：`role=listbox/option` + `aria-selected` + `aria-activedescendant`，
+开关是 `role=switch` + `aria-checked` + 可用空格/回车切换，图标按钮补 `aria-label`，
+焦点态用 `:focus-visible` 描边。
+
 ## 10.8 N 网（Nexus Mods）集成
 
 ### 三条路径，先做免费能走的那条

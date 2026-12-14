@@ -75,6 +75,23 @@ const scanResult = ref<{
   missing: Array<{ id: string; name: string }>
   adopted: number
 } | null>(null)
+/** 虚拟滚动：超过阈值才启用，小库没必要上 */
+const rowsEl = ref<HTMLElement | null>(null)
+const scrollTop = ref(0)
+const viewH = ref(600)
+const ROW_H = 36
+const V_THRESHOLD = 80
+const virtualOn = computed(() => filtered.value.length > V_THRESHOLD)
+const vStart = computed(() =>
+  virtualOn.value ? Math.max(0, Math.floor(scrollTop.value / ROW_H) - 6) : 0
+)
+const vEnd = computed(() =>
+  virtualOn.value
+    ? Math.min(filtered.value.length, Math.ceil((scrollTop.value + viewH.value) / ROW_H) + 6)
+    : filtered.value.length
+)
+const shownRows = computed(() => filtered.value.slice(vStart.value, vEnd.value))
+
 /** 部署进度（后端按 25 个一批推） */
 const deployProgress = ref<{ done: number; total: number } | null>(null)
 const deployPct = computed(() => {
@@ -211,6 +228,10 @@ onMounted(async () => {
   syncForm()
   if (selectedId.value) void loadTree(selectedId.value)
   void setupDrop()
+  if (rowsEl.value) viewH.value = rowsEl.value.clientHeight
+  window.addEventListener('resize', () => {
+    if (rowsEl.value) viewH.value = rowsEl.value.clientHeight
+  })
   // 冲突数据先拉一次：文件树要靠它把"被覆盖的文件"标出来
   void store.conflicts().then((c) => (conflicts.value = c)).catch(() => {})
 })
@@ -336,24 +357,15 @@ function onRowPointerMove(e: PointerEvent) {
       store.flash('info', '已切到「按优先级」显示，继续拖动即可调整顺序')
     }
   }
-  const rows = Array.from(document.querySelectorAll('.list-pane .row')) as HTMLElement[]
-  if (!rows.length) return
-  const y = e.clientY
-  let idx = rows.findIndex((r) => {
-    const b = r.getBoundingClientRect()
-    return y >= b.top && y <= b.bottom
-  })
-  let after = false
-  if (idx < 0) {
-    const first = rows[0].getBoundingClientRect()
-    idx = y < first.top ? 0 : rows.length - 1
-    after = y > first.top
-  } else {
-    const b = rows[idx].getBoundingClientRect()
-    after = y > b.top + b.height / 2
-  }
-  dropAt.value = { idx: Math.max(0, Math.min(rows.length - 1, idx)), after }
-  dragTo.value = dropAt.value.idx
+  // 用命中的行元素取全局索引：虚拟滚动后 DOM 里只有窗口内那几行，顺序不再等于列表顺序
+  const el = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)?.closest(
+    '.row'
+  ) as HTMLElement | null
+  if (!el || el.dataset.idx === undefined) return
+  const idx = Number(el.dataset.idx)
+  const b = el.getBoundingClientRect()
+  dropAt.value = { idx, after: e.clientY > b.top + b.height / 2 }
+  dragTo.value = idx
 }
 
 async function onRowPointerUp() {
@@ -871,6 +883,56 @@ async function importManifest() {
   }
 }
 
+function onRowsScroll(e: Event) {
+  scrollTop.value = (e.target as HTMLElement).scrollTop
+}
+
+/** 键盘：↑↓ 选中、空格切开关、Delete 卸载、Ctrl+A 全选、Esc 退出多选/清搜索 */
+function onListKey(e: KeyboardEvent) {
+  const list = filtered.value
+  if (!list.length) return
+  const cur = Math.max(0, list.findIndex((x) => x.id === selectedId.value))
+  const mod = e.metaKey || e.ctrlKey
+  if (mod && e.key.toLowerCase() === 'a') {
+    e.preventDefault()
+    if (!selMode.value) enterSelMode()
+    picked.value = list.map((x) => x.id)
+    return
+  }
+  if (e.key === 'Escape') {
+    if (selMode.value) exitSelMode()
+    else if (q.value) q.value = ''
+    return
+  }
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault()
+    const next = Math.min(list.length - 1, Math.max(0, cur + (e.key === 'ArrowDown' ? 1 : -1)))
+    selectedId.value = list[next].id
+    scrollRowIntoView(next)
+    return
+  }
+  if (e.key === ' ') {
+    e.preventDefault()
+    const it = list[cur]
+    if (it) void toggle(it)
+    return
+  }
+  if (e.key === 'Delete' || e.key === 'Backspace') {
+    e.preventDefault()
+    if (selected.value) askUninstall()
+  }
+}
+
+/** 让第 idx 行进入可视区（虚拟滚动时按行高算，不依赖 DOM 是否存在） */
+function scrollRowIntoView(idx: number) {
+  const el = rowsEl.value
+  if (!el) return
+  const top = idx * ROW_H
+  const bottom = top + ROW_H
+  if (top < el.scrollTop) el.scrollTop = top
+  else if (bottom > el.scrollTop + el.clientHeight) el.scrollTop = bottom - el.clientHeight
+}
+
 /** 打开「从 N 网链接安装」 */
 function openNxm(url = '') {
   nxmUrl.value = url
@@ -1209,7 +1271,13 @@ function kb(n: number): string {
       <!-- 中：列表 -->
       <section class="list-pane">
         <div class="list-search">
-          <input v-model="q" type="search" placeholder="搜索名字 / 作者 / 备注" spellcheck="false" />
+          <input
+            v-model="q"
+            type="search"
+            placeholder="搜索名字 / 作者 / 备注"
+            title="快捷键：↑↓ 选择 · 空格 启停 · Delete 卸载 · Ctrl/Cmd+A 全选 · Esc 退出多选"
+            spellcheck="false"
+          />
           <label class="sort-pick" title="只改变显示顺序，不影响谁覆盖谁（加载顺序是数据）">
             <span>显示</span>
             <select :value="sortMode" @change="setSortMode(($event.target as HTMLSelectElement).value as SortMode)">
@@ -1306,26 +1374,42 @@ function kb(n: number): string {
           </p>
         </div>
         <div
-          v-for="(it, idx) in filtered"
+          ref="rowsEl"
+          class="rows-scroll"
+          role="listbox"
+          tabindex="0"
+          aria-label="MOD 列表"
+          :aria-activedescendant="selectedId ? 'mod-row-' + selectedId : undefined"
+          @scroll.passive="onRowsScroll"
+          @keydown="onListKey"
+        >
+        <div v-if="virtualOn && vStart > 0" class="v-pad" :style="{ height: vStart * ROW_H + 'px' }" />
+        <div
+          v-for="(it, idx) in shownRows"
           :key="it.id"
+          :id="'mod-row-' + it.id"
+          :data-idx="vStart + idx"
+          role="option"
+          :aria-selected="it.id === selectedId"
           class="row"
           :class="{
             on: it.id === selectedId,
             picked: picked.includes(it.id),
             off: !it.enabled,
-            dragging: dragging && dragFrom === idx,
-            'drop-before': dragging && dropAt?.idx === idx && !dropAt.after,
-            'drop-after': dragging && dropAt?.idx === idx && dropAt.after,
+            dragging: dragging && dragFrom === vStart + idx,
+            'drop-before': dragging && dropAt?.idx === vStart + idx && !dropAt.after,
+            'drop-after': dragging && dropAt?.idx === vStart + idx && dropAt.after,
           }"
-          @click="onRowPick(it, idx, $event)"
+          @click="onRowPick(it, vStart + idx, $event)"
           @contextmenu.prevent="openCtx($event, it)"
-          @pointerdown="onRowPointerDown($event, it, idx)"
+          @pointerdown="onRowPointerDown($event, it, vStart + idx)"
         >
           <span
             v-if="selMode"
             class="pick"
             :class="{ on: picked.includes(it.id) }"
             :title="picked.includes(it.id) ? '取消勾选' : '勾选'"
+            :aria-label="picked.includes(it.id) ? '取消勾选' : '勾选'"
             >{{ picked.includes(it.id) ? '✓' : '' }}</span
           >
           <span v-else class="grip" title="按住拖动调整优先级（整行都可以拖）">⋮⋮</span>
@@ -1381,14 +1465,27 @@ function kb(n: number): string {
             </span>
           </span>
           <span class="col-up">
-            <button class="mini" type="button" title="上移（更优先）" @click.stop="move(it.id, -1)">↑</button>
+            <button class="mini" type="button" title="上移（更优先）" aria-label="上移" @click.stop="move(it.id, -1)">↑</button>
           </span>
           <span class="col-down">
-            <button class="mini" type="button" title="下移" @click.stop="move(it.id, 1)">↓</button>
+            <button class="mini" type="button" title="下移" aria-label="下移" @click.stop="move(it.id, 1)">↓</button>
           </span>
           <span class="col-on">
-            <span class="switch" :class="{ on: it.enabled }" @click.stop="toggle(it)" />
+            <span
+              class="switch"
+              :class="{ on: it.enabled }"
+              role="switch"
+              :aria-checked="it.enabled"
+              :aria-label="`启用 ${it.name}`"
+              tabindex="0"
+              @click.stop="toggle(it)"
+              @keydown.space.prevent.stop="toggle(it)"
+              @keydown.enter.prevent.stop="toggle(it)"
+            />
           </span>
+        </div>
+        <!-- 虚拟滚动：上下留白撑出真实高度，只渲染可见区间 -->
+        <div v-if="virtualOn" class="v-pad" :style="{ height: (filtered.length - vEnd) * ROW_H + 'px' }" />
         </div>
       </section>
 
@@ -1983,6 +2080,26 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.rows-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  outline: none;
+}
+.rows-scroll:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ck-accent);
+}
+.v-pad {
+  flex: none;
+}
+.row:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ck-accent);
+}
+.switch:focus-visible {
+  outline: 2px solid var(--ck-accent);
+  outline-offset: 2px;
+}
+
 .d-meta2 {
   display: flex;
   align-items: center;
