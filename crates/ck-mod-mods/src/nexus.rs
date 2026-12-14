@@ -108,7 +108,7 @@ fn ua() -> String {
     format!("ConsoleKit/{} (mod manager)", env!("CARGO_PKG_VERSION"))
 }
 
-fn get_json(api: &ureq::Agent, url: &str, api_key: &str) -> Result<serde_json::Value, KernelError> {
+pub(crate) fn get_json(api: &ureq::Agent, url: &str, api_key: &str) -> Result<serde_json::Value, KernelError> {
     let resp = api
         .get(url)
         .set("apikey", api_key)
@@ -220,6 +220,58 @@ pub fn download(
         md5_actual,
         bytes: total,
     })
+}
+
+
+/// 最新 MAIN 文件：(file_id, version, file_name)
+///
+/// 只看 `category_name == "MAIN"`：OPTIONAL/MISC 文件更新不代表本体有新版，
+/// 拿它们比会天天提示"有新版本"。
+pub fn latest_main(
+    api_base: &str,
+    api_key: &str,
+    game: &str,
+    mod_id: i64,
+) -> Result<(i64, String, String), KernelError> {
+    let api = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .build();
+    let url = format!("{api_base}/v1/games/{game}/mods/{mod_id}/files.json");
+    let v = get_json(&api, &url, api_key)?;
+    let files = v
+        .get("files")
+        .and_then(|f| f.as_array())
+        .ok_or_else(|| bad("files.json 结构不认识"))?;
+    let mut best: Option<(i64, i64, String, String)> = None; // (ts, file_id, version, name)
+    for f in files {
+        let cat = f.get("category_name").and_then(|x| x.as_str()).unwrap_or("");
+        if !cat.eq_ignore_ascii_case("MAIN") && !cat.is_empty() {
+            continue;
+        }
+        let file_id = f.get("file_id").and_then(|x| x.as_i64()).unwrap_or(0);
+        if file_id == 0 {
+            continue;
+        }
+        let ts = f.get("uploaded_timestamp").and_then(|x| x.as_i64()).unwrap_or(0);
+        let version = f
+            .get("mod_version")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| f.get("version").and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let name = f
+            .get("file_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if best.as_ref().map(|b| ts > b.0).unwrap_or(true) {
+            best = Some((ts, file_id, version, name));
+        }
+    }
+    let (_, file_id, version, name) = best.ok_or_else(|| bad(format!("MOD {mod_id} 没有 MAIN 文件")))?;
+    Ok((file_id, version, name))
 }
 
 #[cfg(test)]

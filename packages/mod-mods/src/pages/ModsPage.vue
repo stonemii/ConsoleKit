@@ -64,6 +64,19 @@ const dropHover = ref(false)
 const selMode = ref(false)
 const picked = ref<string[]>([])
 let lastPickIdx = -1
+/** 依赖声明 */
+const requires = ref<Array<{ name: string; inLibrary: boolean; enabled: boolean }>>([])
+const reqOpen = ref(false)
+const reqDraft = ref('')
+/** 依赖体检 / 更新检查结果 */
+const reqIssues = ref<Awaited<ReturnType<typeof store.checkRequires>> | null>(null)
+const reqIssueOpen = ref(false)
+const updOpen = ref(false)
+const updBusy = ref(false)
+const updResult = ref<Awaited<ReturnType<typeof store.checkUpdates>> | null>(null)
+/** nxm 下载来源：安装时要带进 MOD 记录，更新检查靠它 */
+const nexusByPath = new Map<string, { game: string; modId: number; fileId: number }>()
+
 /** 元数据编辑 */
 const editOpen = ref(false)
 const editForm = ref({ name: '', version: '', author: '', sourceUrl: '', notes: '' })
@@ -237,7 +250,15 @@ onMounted(async () => {
 })
 
 watch(selectedId, (id) => {
-  if (id) void loadTree(id)
+  if (!id) {
+    requires.value = []
+    return
+  }
+  void loadTree(id)
+  void store
+    .requireList(id)
+    .then((r) => (requires.value = r))
+    .catch(() => (requires.value = []))
 })
 
 const currentGameNotes = computed(() => {
@@ -580,6 +601,19 @@ async function toggle(it: ModRow) {
     const d = r.sync.detail
     const delta = d ? `（+${d.added} / -${d.removed} 个文件）` : ''
     store.flash('info', next ? `已启用并写入游戏目录${delta}` : `已停用并从游戏目录移除${delta}`)
+    // 启用后顺手检查依赖：缺前置时进游戏才崩，代价太大
+    if (next) {
+      const chk = await store.checkRequires().catch(() => null)
+      if (chk) {
+        const bad = [...chk.missing, ...chk.disabled].filter((x) => x.modId === it.id)
+        if (bad.length) {
+          store.flash(
+            'error',
+            `「${it.name}」缺 ${bad.length} 个前置：${bad.map((b) => b.require).join('、')}`
+          )
+        }
+      }
+    }
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -685,7 +719,12 @@ async function confirmInstallAll() {
     for (const [i, item] of list.entries()) {
       installingText.value = `安装中 ${i + 1}/${list.length} · ${item.name}`
       try {
-        const r = await store.installZip(item.path, item.name, installCat.value)
+        const r = await store.installZip(
+          item.path,
+          item.name,
+          installCat.value,
+          nexusByPath.get(item.path)
+        )
         lastId = r.id
         ok++
       } catch {
@@ -803,6 +842,51 @@ function jumpToConflict(rel: string, modId: string) {
   treeQ.value = rel
   treeFocus.value = rel
   store.flash('info', `已定位到 ${rel}`)
+}
+
+async function openRequire() {
+  const it = selected.value
+  if (!it) return
+  reqDraft.value = requires.value.map((r) => r.name).join('\n')
+  reqOpen.value = true
+}
+
+async function saveRequire() {
+  const it = selected.value
+  if (!it) return
+  const names = reqDraft.value
+    .split('\n')
+    .map((x) => x.trim())
+    .filter(Boolean)
+  try {
+    await store.requireSet(it.id, names)
+    requires.value = await store.requireList(it.id)
+    reqOpen.value = false
+    store.flash('info', names.length ? `已记录 ${names.length} 个依赖` : '已清空依赖')
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function runRequireCheck() {
+  try {
+    reqIssues.value = await store.checkRequires()
+    reqIssueOpen.value = true
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function runUpdateCheck() {
+  updBusy.value = true
+  try {
+    updResult.value = await store.checkUpdates()
+    updOpen.value = true
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    updBusy.value = false
+  }
 }
 
 function openEdit() {
@@ -952,6 +1036,7 @@ async function doNxmDownload() {
   nxmError.value = ''
   try {
     const r = await store.nxmDownload(url)
+    nexusByPath.set(r.path, { game: r.game, modId: r.modId, fileId: r.fileId })
     nxmOpen.value = false
     nxmUrl.value = ''
     if (r.md5Ok === false) store.flash('error', 'MD5 对不上：文件可能损坏，建议重新下载')
@@ -1552,6 +1637,22 @@ function kb(n: number): string {
             数值越小越优先（赛博朋克 2077 里先加载者胜）。可以填任意整数，也允许重复——重复时按名字排。
           </p>
           <div class="d-row">
+            <span class="k">依赖</span>
+            <span class="v wrap">
+              <span v-if="!requires.length" class="muted nowrap">未声明</span>
+              <span
+                v-for="r in requires"
+                :key="r.name"
+                class="pill"
+                :class="{ danger: r.inLibrary && !r.enabled, warn: !r.inLibrary }"
+                :title="r.inLibrary ? (r.enabled ? '已装且启用' : '已装但被停用') : '库里没有（可能是框架或手动安装）'"
+              >
+                {{ r.name }}
+              </span>
+              <button class="mini" type="button" @click="openRequire">设置…</button>
+            </span>
+          </div>
+          <div class="d-row">
             <span class="k">覆盖规则</span>
             <span class="v">
               <span class="muted nowrap">
@@ -1701,6 +1802,77 @@ function kb(n: number): string {
       </template>
     </Modal>
 
+    <!-- 依赖声明 -->
+    <Modal :open="reqOpen" title="依赖（每行一个）" @close="reqOpen = false">
+      <p class="dlg-hint">
+        填 MOD 的名字。库里有就自动校验启用状态；库里没有也不算错——可能是框架或手动装的前置。
+      </p>
+      <textarea
+        v-model="reqDraft"
+        class="req-input"
+        rows="6"
+        spellcheck="false"
+        placeholder="Cyber Engine Tweaks&#10;redscript&#10;某个前置 MOD 的名字"
+      />
+      <template #foot>
+        <button class="btn ghost" type="button" @click="reqOpen = false">取消</button>
+        <button class="btn primary" type="button" @click="saveRequire">保存</button>
+      </template>
+    </Modal>
+
+    <!-- 依赖体检 -->
+    <Modal :open="reqIssueOpen" wide :layer="60" title="依赖体检" @close="reqIssueOpen = false">
+      <p class="dlg-hint">只看启用中的 MOD。缺失要装，被停用只要打开——处理方式不同，所以分开列。</p>
+      <div class="scan-block">
+        <div class="scan-title">缺失的前置 · {{ reqIssues?.missing.length ?? 0 }}</div>
+        <div v-if="!reqIssues?.missing.length" class="tree-more">没有缺失</div>
+        <div v-for="(m, i) in reqIssues?.missing ?? []" :key="'x' + i" class="scan-row">
+          <span class="scan-name">{{ m.mod }}</span>
+          <span class="muted">需要 {{ m.require }}（没装）</span>
+        </div>
+      </div>
+      <div class="scan-block">
+        <div class="scan-title">被停用的前置 · {{ reqIssues?.disabled.length ?? 0 }}</div>
+        <div v-if="!reqIssues?.disabled.length" class="tree-more">没有被停用的</div>
+        <div v-for="(m, i) in reqIssues?.disabled ?? []" :key="'d' + i" class="scan-row">
+          <span class="scan-name">{{ m.mod }}</span>
+          <span class="muted">需要 {{ m.require }}（已停用）</span>
+        </div>
+      </div>
+      <template #foot>
+        <button class="btn ghost" type="button" @click="reqIssueOpen = false">关闭</button>
+      </template>
+    </Modal>
+
+    <!-- 更新检查 -->
+    <Modal :open="updOpen" wide :layer="60" title="N 网更新检查" @close="updOpen = false">
+      <p class="dlg-hint">
+        只查记录了 N 网来源的 MOD。免费账号不能自动下载，所以这里只提示版本并给出下载页。
+      </p>
+      <div class="scan-title">
+        {{ updResult?.updates ?? 0 }} 个有新版 / 共查 {{ updResult?.checked ?? 0 }} 个
+      </div>
+      <div v-if="!updResult?.items.length" class="tree-more">没有记录了 N 网来源的 MOD</div>
+      <div v-for="u in updResult?.items ?? []" :key="u.id" class="scan-row">
+        <span class="scan-name">{{ u.name }}</span>
+        <span class="muted">
+          <template v-if="u.hasUpdate">→ v{{ u.latestVersion || '?' }}（{{ u.latestFileName }}）</template>
+          <template v-else>已是最新</template>
+        </span>
+        <button class="mini" type="button" @click="openUrl(u.page)">下载页</button>
+      </div>
+      <div v-if="updResult?.failed.length" class="scan-block">
+        <div class="scan-title">查不到的 · {{ updResult.failed.length }}</div>
+        <div v-for="(f, i) in updResult.failed" :key="'f' + i" class="scan-row">
+          <span class="scan-name">{{ f.name }}</span>
+          <span class="muted">{{ f.error }}</span>
+        </div>
+      </div>
+      <template #foot>
+        <button class="btn ghost" type="button" @click="updOpen = false">关闭</button>
+      </template>
+    </Modal>
+
     <!-- 磁盘重扫结果 -->
     <Modal :open="scanOpen" wide :layer="60" title="磁盘重扫" @close="scanOpen = false">
       <p class="dlg-hint">
@@ -1797,6 +1969,11 @@ function kb(n: number): string {
         </button>
         <button class="btn ghost sm" type="button" @click="exportManifest">导出清单</button>
         <button class="btn ghost sm" type="button" @click="importManifest">导入清单</button>
+        <span class="center-sep" />
+        <button class="btn ghost sm" type="button" @click="runRequireCheck">依赖体检</button>
+        <button class="btn ghost sm" type="button" :disabled="updBusy" @click="runUpdateCheck">
+          {{ updBusy ? '检查中…' : '检查更新' }}
+        </button>
         <span class="muted" v-if="drift">
           {{ drift.drifted ? `漂移 ${drift.drifted}` : '无漂移' }} · 正常 {{ drift.ok }}
         </span>
@@ -2080,6 +2257,23 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.req-input {
+  width: 100%;
+  padding: 8px;
+  font-family: var(--ck-mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 1.7;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  resize: vertical;
+  outline: none;
+}
+.req-input:focus {
+  border-color: var(--ck-accent);
+}
+
 .rows-scroll {
   flex: 1;
   min-height: 0;

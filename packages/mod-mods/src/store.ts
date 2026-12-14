@@ -315,6 +315,51 @@ export const useModsStore = defineStore('mods', {
     },
 
     /** 改元信息：名字 / 分类（传空串移回未分类）/ 备注 / 版本 / 来源 */
+    /** 某条 MOD 的依赖声明 + 它们在库里的状态 */
+    async requireList(id: string) {
+      const r = await ipc<{
+        items: Array<{ name: string; inLibrary: boolean; enabled: boolean }>
+      }>('mods', 'require_list', { id })
+      return r.items ?? []
+    },
+
+    /** 整体替换依赖声明（按名字） */
+    async requireSet(id: string, names: string[]) {
+      const r = await ipc<{ count: number }>('mods', 'require_set', { id, names })
+      await this.load()
+      return r
+    },
+
+    /** 全库依赖体检（只看启用中的 MOD） */
+    async checkRequires() {
+      return await ipc<{
+        missing: Array<{ modId: string; mod: string; require: string }>
+        disabled: Array<{ modId: string; mod: string; require: string }>
+        ok: boolean
+      }>('mods', 'mods_check_requires')
+    },
+
+    /** 检查有 N 网来源的 MOD 是否有新版 */
+    async checkUpdates() {
+      return await ipc<{
+        checked: number
+        updates: number
+        items: Array<{
+          id: string
+          name: string
+          game: string
+          modId: number
+          currentFileId: number | null
+          latestFileId: number
+          latestVersion: string
+          latestFileName: string
+          hasUpdate: boolean
+          page: string
+        }>
+        failed: Array<{ id: string; name: string; error: string }>
+      }>('mods', 'nexus_check_updates')
+    },
+
     /** 改元数据（名字/分类/版本/作者/来源/备注） */
     async updateMod(
       id: string,
@@ -508,11 +553,16 @@ export const useModsStore = defineStore('mods', {
       return await ipc<InstallPreview>('mods', 'install_inspect', { path })
     },
 
-    async installZip(path: string, name?: string, categoryId?: string | null) {
+    async installZip(
+      path: string,
+      name?: string,
+      categoryId?: string | null,
+      nexus?: { game: string; modId: number; fileId: number }
+    ) {
       const r = await ipc<{ id: string; files: number; archives: number; resources: number }>(
         'mods',
         'install_zip',
-        { path, name, categoryId: categoryId ?? undefined }
+        { path, name, categoryId: categoryId ?? undefined, nexus }
       )
       await this.load()
       return r

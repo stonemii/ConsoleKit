@@ -162,6 +162,18 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         "UPDATE mods_tag SET enabled = 1;",
     ),
     (
+        12,
+        // 依赖声明（按名字，允许指向"不在本库里的前置"，比如框架）+ N 网来源（更新检查要用）
+        "CREATE TABLE IF NOT EXISTS mods_require (
+            mod_id       TEXT NOT NULL,
+            require_name TEXT NOT NULL,
+            PRIMARY KEY (mod_id, require_name)
+        );
+        ALTER TABLE mods_item ADD COLUMN nexus_game TEXT NOT NULL DEFAULT '';
+        ALTER TABLE mods_item ADD COLUMN nexus_mod_id INTEGER;
+        ALTER TABLE mods_item ADD COLUMN nexus_file_id INTEGER;",
+    ),
+    (
         11,
         // 两两覆盖规则：winner 的文件覆盖 loser 的同路径文件，其它文件互不影响。
         // 与 priority 的区别：priority 是全局顺序，这个是点对点的局部关系。
@@ -1360,6 +1372,141 @@ impl ModsHandle {
         Ok((id, true))
     }
 
+    // ---------------- 依赖声明与体检 ----------------
+
+    /// 某条 MOD 声明的依赖，以及它们在库里的状态
+    fn require_list(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let gid = self.active_game().id;
+        let rows = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT r.require_name,
+                            m.id AS hit_id, COALESCE(m.enabled, 0) AS hit_enabled
+                       FROM mods_require r
+                       LEFT JOIN mods_item m ON m.game_id=?2 AND lower(m.name) = lower(r.require_name)
+                      WHERE r.mod_id=?1
+                      ORDER BY r.require_name",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![id, gid], |r| {
+                    Ok(json!({
+                        "name": r.get::<_, String>(0)?,
+                        // 库里能找到 = 本管理器装过；找不到不一定是错（可能是框架/手动装的）
+                        "inLibrary": r.get::<_, Option<String>>(1)?.is_some(),
+                        "enabled": r.get::<_, Option<i64>>(2)?.unwrap_or(0) == 1,
+                    }))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        Ok(json!({ "items": rows }))
+    }
+
+    /// 整体替换某条 MOD 的依赖声明
+    fn require_set(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let names: Vec<String> = args
+            .get("names")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 依赖是按**名字**匹配的，所以自依赖要拿自己的名字比（之前错拿 id 比，永远比不中）
+        let own = self.db.with_conn(|conn| {
+            let n = conn
+                .query_row("SELECT name FROM mods_item WHERE id=?1", params![id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .ok();
+            Ok(n)
+        })?;
+        if let Some(own) = own {
+            if names.iter().any(|n| n.eq_ignore_ascii_case(&own)) {
+                return Err(KernelError::Module("不能依赖自己".into()));
+            }
+        }
+        if names.iter().any(|n| n.eq_ignore_ascii_case(id.as_str())) {
+            return Err(KernelError::Module("不能依赖自己".into()));
+        }
+        self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_require WHERE mod_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            for n in &names {
+                conn.execute(
+                    "INSERT OR IGNORE INTO mods_require (mod_id, require_name) VALUES (?1,?2)",
+                    params![id, n],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            conn.execute("COMMIT", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        self.changed("mod");
+        Ok(json!({ "id": id, "count": names.len() }))
+    }
+
+    /// 全库依赖体检：只看**启用中**的 MOD，缺失/被停用的依赖都算问题
+    fn mods_check_requires(&self) -> Result<Value, KernelError> {
+        let gid = self.active_game().id;
+        let rows = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT m.id, m.name, r.require_name,
+                            dep.id AS dep_id, COALESCE(dep.enabled, 0) AS dep_enabled
+                       FROM mods_require r
+                       JOIN mods_item m ON m.id = r.mod_id
+                       LEFT JOIN mods_item dep
+                              ON dep.game_id = m.game_id AND lower(dep.name) = lower(r.require_name)
+                      WHERE m.game_id=?1 AND m.enabled=1
+                      ORDER BY m.priority, m.name",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([gid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i64>>(4)?.unwrap_or(0) == 1,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+
+        let mut missing_pairs: Vec<Value> = Vec::new();
+        let mut disabled_pairs: Vec<Value> = Vec::new();
+        for (id, name, dep, dep_id, dep_enabled) in rows {
+            match dep_id {
+                None => missing_pairs.push(json!({ "modId": id, "mod": name, "require": dep })),
+                Some(_) if !dep_enabled => {
+                    disabled_pairs.push(json!({ "modId": id, "mod": name, "require": dep }))
+                }
+                _ => {}
+            }
+        }
+        Ok(json!({
+            "missing": missing_pairs,
+            "disabled": disabled_pairs,
+            "ok": missing_pairs.is_empty() && disabled_pairs.is_empty(),
+        }))
+    }
+
     // ---------------- Nexus（nxm 链接下载） ----------------
 
     /// N 网 key 状态：只回"有没有"和尾 4 位，key 本身不回前端
@@ -1380,6 +1527,66 @@ impl ModsHandle {
         let key = opt_str(args, "key").unwrap_or_default();
         self.set_setting("nexusApiKey", key.trim())?;
         Ok(self.nexus_status())
+    }
+
+    /// 检查更新：只查记录了 N 网来源的 MOD，比 MAIN 文件的 file_id
+    fn nexus_check_updates(&self) -> Result<Value, KernelError> {
+        let key = self.setting("nexusApiKey").unwrap_or_default();
+        if key.trim().is_empty() {
+            return Err(KernelError::Module("还没填 N 网 API key（设置 → N 网）".into()));
+        }
+        let gid = self.active_game().id;
+        let rows: Vec<(String, String, String, i64, Option<i64>)> = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, nexus_game, nexus_mod_id, nexus_file_id FROM mods_item
+                      WHERE game_id=?1 AND nexus_mod_id IS NOT NULL ORDER BY priority, name",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([gid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+
+        let mut items = Vec::new();
+        let mut failed = Vec::new();
+        for (id, name, game, mod_id, cur_file) in rows {
+            let g = if game.is_empty() {
+                gid.to_string()
+            } else {
+                game.clone()
+            };
+            match nexus::latest_main("https://api.nexusmods.com", &key, &g, mod_id) {
+                Ok((file_id, version, file_name)) => {
+                    let has = cur_file.map(|c| c != file_id).unwrap_or(true);
+                    items.push(json!({
+                        "id": id, "name": name, "game": g, "modId": mod_id,
+                        "currentFileId": cur_file, "latestFileId": file_id,
+                        "latestVersion": version, "latestFileName": file_name,
+                        "hasUpdate": has,
+                        "page": format!("https://www.nexusmods.com/{g}/mods/{mod_id}?tab=files"),
+                    }));
+                }
+                Err(e) => failed.push(json!({ "id": id, "name": name, "error": e.to_string() })),
+            }
+        }
+        Ok(json!({
+            "checked": items.len(),
+            "updates": items.iter().filter(|i| i["hasUpdate"] == true).count(),
+            "items": items,
+            "failed": failed,
+        }))
     }
 
     /// 处理一条 nxm 链接：换直链 → 下载 → MD5 校验 → 返回本地路径（交给安装流程）
@@ -2321,6 +2528,11 @@ impl ModsHandle {
             .as_str()
             .unwrap_or(DEPLOY_HARDLINK)
             .to_string();
+        // 从 nxm 下载来的包带上来源：更新检查要靠 nexus_mod_id
+        let nexus = args.get("nexus").cloned().unwrap_or(Value::Null);
+        let nx_game = nexus.get("game").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let nx_mod = nexus.get("modId").and_then(|v| v.as_i64());
+        let nx_file = nexus.get("fileId").and_then(|v| v.as_i64());
         let staging_str = staging.to_string_lossy().to_string();
         let gid_install = self.active_game().id;
         self.db.with_conn(|conn| {
@@ -2329,8 +2541,9 @@ impl ModsHandle {
                 .unwrap_or(1);
             conn.execute(
                 "INSERT INTO mods_item (id, name, category_id, empty, priority, install_kind,
-                    staging_dir, file_count, bytes, created_at, updated_at, game_id)
-                 VALUES (?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?9,?10)",
+                    staging_dir, file_count, bytes, created_at, updated_at, game_id,
+                    nexus_game, nexus_mod_id, nexus_file_id)
+                 VALUES (?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13)",
                 params![
                     id,
                     name,
@@ -2341,7 +2554,10 @@ impl ModsHandle {
                     extracted.len() as i64,
                     bytes as i64,
                     now,
-                    gid_install
+                    gid_install,
+                    nx_game,
+                    nx_mod,
+                    nx_file
                 ],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -3115,6 +3331,18 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.mod_bulk_add_group(&args)
             }),
+            wrap("require_list", {
+                let h = self.handle.clone();
+                move |args| h.require_list(&args)
+            }),
+            wrap("require_set", {
+                let h = self.handle.clone();
+                move |args| h.require_set(&args)
+            }),
+            wrap("mods_check_requires", {
+                let h = self.handle.clone();
+                move |_| h.mods_check_requires()
+            }),
             wrap("nexus_status", {
                 let h = self.handle.clone();
                 move |_| Ok(h.nexus_status())
@@ -3122,6 +3350,10 @@ impl DomainModule for ModsModule {
             wrap("nexus_set_key", {
                 let h = self.handle.clone();
                 move |args| h.nexus_set_key(&args)
+            }),
+            wrap("nexus_check_updates", {
+                let h = self.handle.clone();
+                move |_| h.nexus_check_updates()
             }),
             wrap("nxm_download", {
                 let h = self.handle.clone();
@@ -4588,6 +4820,109 @@ mod tests {
         assert!(e.to_string().contains("清单"), "{e}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 依赖体检：缺失与被停用要分开报（处理方式不同——前者要装，后者只要开）
+    #[test]
+    fn requires_report_missing_and_disabled() {
+        let (db, reg, _game, base) = setup_with_game("req");
+        let a = call(&db, &reg, "mod_create_empty", json!({ "name": "前置 A" })).unwrap();
+        let b = call(&db, &reg, "mod_create_empty", json!({ "name": "依赖者 B" })).unwrap();
+        let ia = a["id"].as_str().unwrap().to_string();
+        let ib = b["id"].as_str().unwrap().to_string();
+
+        call(
+            &db,
+            &reg,
+            "require_set",
+            json!({ "id": ib, "names": ["前置 A", "根本没装的东西"] }),
+        )
+        .unwrap();
+
+        // 前置 A 是启用的 → 只有"根本没装"算缺失
+        let r = call(&db, &reg, "mods_check_requires", json!({})).unwrap();
+        assert_eq!(r["missing"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["missing"][0]["require"], "根本没装的东西");
+        assert_eq!(r["disabled"].as_array().unwrap().len(), 0);
+
+        // 把 A 停用 → 变成"被停用的依赖"
+        call(&db, &reg, "mod_set_enabled", json!({ "id": ia, "enabled": false })).unwrap();
+        let r = call(&db, &reg, "mods_check_requires", json!({})).unwrap();
+        assert_eq!(r["missing"].as_array().unwrap().len(), 1);
+        assert_eq!(r["disabled"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["disabled"][0]["require"], "前置 A");
+
+        // 依赖者自己停用 → 不再算问题（停用的 MOD 不影响游戏）
+        call(&db, &reg, "mod_set_enabled", json!({ "id": ib, "enabled": false })).unwrap();
+        let r = call(&db, &reg, "mods_check_requires", json!({})).unwrap();
+        assert_eq!(r["missing"].as_array().unwrap().len(), 0, "{r}");
+        assert_eq!(r["disabled"].as_array().unwrap().len(), 0);
+
+        // 不能依赖自己
+        call(&db, &reg, "mod_set_enabled", json!({ "id": ib, "enabled": true })).unwrap();
+        let e = call(&db, &reg, "require_set", json!({ "id": ib, "names": ["依赖者 B"] })).unwrap_err();
+        assert!(e.to_string().contains("自己"), "{e}");
+
+        // require_list 回显状态
+        let l = call(&db, &reg, "require_list", json!({ "id": ib })).unwrap();
+        let items = l["items"].as_array().unwrap();
+        let a_row = items.iter().find(|i| i["name"] == "前置 A").unwrap();
+        assert_eq!(a_row["inLibrary"], true);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 更新检查：本地假 N 网返回 MAIN 文件，比对 file_id 决定是否有新版
+    #[test]
+    fn nexus_update_check_flags_newer_file() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        // 三次请求：mod 107 有新版（MAIN 9999），mod 108 还是旧文件（MAIN 5）
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let body = if line.contains("mods/107/") {
+                    r#"{"files":[
+                        {"file_id":11,"category_name":"OPTIONAL","uploaded_timestamp":200,"mod_version":"9.9","file_name":"extra.zip"},
+                        {"file_id":9999,"category_name":"MAIN","uploaded_timestamp":100,"mod_version":"2.0","file_name":"main.zip"}
+                    ]}"#
+                } else {
+                    r#"{"files":[{"file_id":5,"category_name":"MAIN","uploaded_timestamp":100,"mod_version":"1.0","file_name":"m.zip"}]}"#
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(body.as_bytes()).unwrap();
+                sock.flush().unwrap();
+            }
+        });
+
+        // 直接测 nexus::latest_main（命令里写死了 api.nexusmods.com，不适合打本地）
+        let (file_id, version, name) =
+            nexus::latest_main(&base_url, "k", "cyberpunk2077", 107).unwrap();
+        assert_eq!(file_id, 9999, "应取 MAIN 而不是时间更新的 OPTIONAL");
+        assert_eq!(version, "2.0");
+        assert_eq!(name, "main.zip");
+
+        let (f2, _, _) = nexus::latest_main(&base_url, "k", "cyberpunk2077", 108).unwrap();
+        assert_eq!(f2, 5);
+        server.join().unwrap();
     }
 
     #[test]
