@@ -52,6 +52,13 @@ const installingAll = ref(false)
 const installingText = ref('')
 /** 拖文件进窗口时的整屏提示 */
 const dropHover = ref(false)
+/** 多选模式：开启后点行 = 勾选，而不是选中看详情 */
+const selMode = ref(false)
+const picked = ref<string[]>([])
+let lastPickIdx = -1
+/** 批量操作的"归类/加组"目标 */
+const bulkCat = ref<string>('')
+const bulkGroup = ref<string>('')
 /** N 网链接安装：粘贴 nxm:// 或由协议处理器带进来 */
 const nxmOpen = ref(false)
 const nxmUrl = ref('')
@@ -658,6 +665,76 @@ function closeInstall() {
   pending.value = []
 }
 
+function enterSelMode() {
+  selMode.value = true
+  // 不预勾当前选中行：否则用户的"第一次点击"看起来像取消勾选
+  picked.value = []
+  lastPickIdx = -1
+}
+
+function exitSelMode() {
+  selMode.value = false
+  picked.value = []
+  lastPickIdx = -1
+}
+
+/** 点行：多选模式下切换勾选，支持 Shift 连选 */
+function onRowPick(it: ModRow, idx: number, e: MouseEvent) {
+  if (!selMode.value) {
+    selectedId.value = it.id
+    return
+  }
+  const list = filtered.value
+  if (e.shiftKey && lastPickIdx >= 0) {
+    const [a, b] = [lastPickIdx, idx].sort((x, y) => x - y)
+    const range = list.slice(a, b + 1).map((x) => x.id)
+    picked.value = [...new Set([...picked.value, ...range])]
+  } else {
+    picked.value = picked.value.includes(it.id)
+      ? picked.value.filter((x) => x !== it.id)
+      : [...picked.value, it.id]
+  }
+  lastPickIdx = idx
+}
+
+async function bulkToggle(enabled: boolean) {
+  if (!picked.value.length) return
+  try {
+    const r = await store.bulkSetEnabled(picked.value, enabled)
+    if (!r.sync.synced) {
+      store.flash('error', `状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
+    } else {
+      const d = r.sync.detail
+      store.flash(
+        'info',
+        `已${enabled ? '启用' : '停用'} ${r.affected} 个 MOD${d ? `（+${d.added} / -${d.removed} 文件）` : ''}`
+      )
+    }
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function bulkApplyCategory() {
+  if (!picked.value.length) return
+  try {
+    const r = await store.bulkSetCategory(picked.value, bulkCat.value || null)
+    store.flash('info', `已把 ${r.affected} 个 MOD 归到${bulkCat.value ? '指定分类' : '未分类'}`)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function bulkApplyGroup() {
+  if (!picked.value.length || !bulkGroup.value) return
+  try {
+    const r = await store.bulkAddGroup(picked.value, bulkGroup.value)
+    store.flash('info', `已把 ${r.affected} 个 MOD 加进该组`)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
 /** 打开「从 N 网链接安装」 */
 function openNxm(url = '') {
   nxmUrl.value = url
@@ -890,6 +967,15 @@ function kb(n: number): string {
         <button class="btn ghost" type="button" title="从 N 网链接下载（nxm://）" @click="openNxm()">
           N 网
         </button>
+        <button
+          class="btn ghost"
+          :class="{ on: selMode }"
+          type="button"
+          title="多选后批量启用/停用/归类/加组"
+          @click="selMode ? exitSelMode() : enterSelMode()"
+        >
+          {{ selMode ? '退出多选' : '多选' }}
+        </button>
         <button class="btn primary" type="button" :disabled="deploying" @click="doDeploy">
           {{ deploying ? '部署中…' : '部署' }}
         </button>
@@ -1008,6 +1094,35 @@ function kb(n: number): string {
           </div>
         </div>
 
+        <!-- 多选操作条：勾选后才有意义，所以只在多选模式下出现 -->
+        <div v-if="selMode" class="bulk-bar">
+          <span class="bulk-count">已选 {{ picked.length }} 个</span>
+          <button class="btn ghost sm" type="button" :disabled="!picked.length" @click="bulkToggle(true)">
+            启用
+          </button>
+          <button class="btn ghost sm" type="button" :disabled="!picked.length" @click="bulkToggle(false)">
+            停用
+          </button>
+          <span class="bulk-sep" />
+          <select v-model="bulkCat" class="bulk-select" title="批量归类">
+            <option value="">未分类</option>
+            <option v-for="c in store.categories" :key="c.id" :value="c.id">{{ c.name }}</option>
+          </select>
+          <button class="btn ghost sm" type="button" :disabled="!picked.length" @click="bulkApplyCategory">
+            归类
+          </button>
+          <span class="bulk-sep" />
+          <select v-model="bulkGroup" class="bulk-select" title="批量加进 MOD 组">
+            <option value="">选 MOD组…</option>
+            <option v-for="g in store.tags" :key="g.id" :value="g.id">{{ g.name }}</option>
+          </select>
+          <button class="btn ghost sm" type="button" :disabled="!picked.length || !bulkGroup" @click="bulkApplyGroup">
+            加入组
+          </button>
+          <span class="bulk-sep" />
+          <button class="btn ghost sm" type="button" @click="picked = []">清空</button>
+        </div>
+
         <div class="list-head">
           <span class="col-drag" title="按住拖动调整优先级">拖动</span>
           <span
@@ -1036,16 +1151,24 @@ function kb(n: number): string {
           class="row"
           :class="{
             on: it.id === selectedId,
+            picked: picked.includes(it.id),
             off: !it.enabled,
             dragging: dragging && dragFrom === idx,
             'drop-before': dragging && dropAt?.idx === idx && !dropAt.after,
             'drop-after': dragging && dropAt?.idx === idx && dropAt.after,
           }"
-          @click="selectedId = it.id"
+          @click="onRowPick(it, idx, $event)"
           @contextmenu.prevent="openCtx($event, it)"
           @pointerdown="onRowPointerDown($event, it, idx)"
         >
-          <span class="grip" title="按住拖动调整优先级（整行都可以拖）">⋮⋮</span>
+          <span
+            v-if="selMode"
+            class="pick"
+            :class="{ on: picked.includes(it.id) }"
+            :title="picked.includes(it.id) ? '取消勾选' : '勾选'"
+            >{{ picked.includes(it.id) ? '✓' : '' }}</span
+          >
+          <span v-else class="grip" title="按住拖动调整优先级（整行都可以拖）">⋮⋮</span>
           <span class="col-pri">
             <input
               v-if="prioEditId === it.id"
@@ -1583,6 +1706,67 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.pick {
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--ck-line-strong);
+  border-radius: 3px;
+  font-size: 10px;
+  color: var(--ck-accent);
+  cursor: pointer;
+}
+.pick.on {
+  border-color: var(--ck-accent);
+  background: var(--ck-accent-soft);
+}
+.row.picked {
+  background: var(--ck-accent-soft);
+  box-shadow: inset 2px 0 0 var(--ck-accent);
+}
+.bulk-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  flex-wrap: wrap;
+}
+.bulk-count {
+  font-size: 11px;
+  color: var(--ck-on-surface-2);
+  margin-right: 4px;
+}
+.bulk-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--ck-line);
+  margin: 0 2px;
+}
+.bulk-select {
+  height: 22px;
+  padding: 0 5px;
+  font-size: 10px;
+  border-radius: var(--ck-radius-s);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel);
+  color: var(--ck-on-surface);
+  outline: none;
+}
+.btn.ghost.on {
+  color: var(--ck-accent);
+  border-color: var(--ck-accent);
+  background: var(--ck-accent-soft);
+}
+.btn.sm {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 10px;
+}
+
 .d-empty {
   height: 100%;
   display: flex;

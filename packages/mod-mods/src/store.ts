@@ -367,6 +367,33 @@ export const useModsStore = defineStore('mods', {
       return r
     },
 
+    /** 批量启用/停用：只同步一次部署 */
+    async bulkSetEnabled(ids: string[], enabled: boolean) {
+      const r = await ipc<{
+        affected: number
+        sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
+      }>('mods', 'mod_bulk_set_enabled', { ids, enabled })
+      await this.load()
+      return r
+    },
+
+    /** 批量归类（categoryId 为 null = 未分类） */
+    async bulkSetCategory(ids: string[], categoryId: string | null) {
+      const r = await ipc<{ affected: number }>('mods', 'mod_bulk_set_category', {
+        ids,
+        categoryId,
+      })
+      await this.load()
+      return r
+    },
+
+    /** 批量加入一个 MOD 组 */
+    async bulkAddGroup(ids: string[], groupId: string) {
+      const r = await ipc<{ affected: number }>('mods', 'mod_bulk_add_group', { ids, groupId })
+      await this.load()
+      return r
+    },
+
     /** 保存 N 网 API key（空串 = 清除） */
     async setNexusKey(key: string) {
       this.nexus = await ipc<{ hasKey: boolean; keyHint: string }>('mods', 'nexus_set_key', { key })

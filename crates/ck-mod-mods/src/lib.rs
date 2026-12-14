@@ -814,6 +814,112 @@ impl ModsHandle {
         Ok(json!({ "id": id, "enabled": enabled, "sync": sync }))
     }
 
+    // ---------------- 批量操作 ----------------
+
+    /// 批量启用/停用。**只同步一次**部署——逐条开关在 50 个 MOD 时会同步 50 次。
+    fn mod_bulk_set_enabled(&self, args: &Value) -> Result<Value, KernelError> {
+        let ids: Vec<String> = args
+            .get("ids")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Err(KernelError::Module("没选 MOD".into()));
+        }
+        let enabled = args
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| KernelError::Module("missing enabled".into()))?;
+        let gid = self.active_game().id;
+        let now = now_millis();
+        let n = self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mut n = 0usize;
+            for id in &ids {
+                n += conn
+                    .execute(
+                        "UPDATE mods_item SET enabled=?1, updated_at=?2 WHERE id=?3 AND game_id=?4",
+                        params![i64::from(enabled), now, id, gid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            conn.execute("COMMIT", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(n)
+        })?;
+        self.changed("mod");
+        let sync = match self.sync_deploy(if enabled { "bulk-on" } else { "bulk-off" }) {
+            Ok(v) => json!({ "synced": true, "detail": v }),
+            Err(e) => json!({ "synced": false, "error": e.to_string() }),
+        };
+        Ok(json!({ "affected": n, "enabled": enabled, "sync": sync }))
+    }
+
+    /// 批量归类（categoryId 空 = 未分类）
+    fn mod_bulk_set_category(&self, args: &Value) -> Result<Value, KernelError> {
+        let ids: Vec<String> = args
+            .get("ids")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Err(KernelError::Module("没选 MOD".into()));
+        }
+        let cat = opt_str(args, "categoryId").filter(|s| !s.is_empty());
+        let gid = self.active_game().id;
+        let now = now_millis();
+        let n = self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mut n = 0usize;
+            for id in &ids {
+                n += conn
+                    .execute(
+                        "UPDATE mods_item SET category_id=?1, updated_at=?2 WHERE id=?3 AND game_id=?4",
+                        params![cat, now, id, gid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            conn.execute("COMMIT", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(n)
+        })?;
+        self.changed("mod");
+        Ok(json!({ "affected": n }))
+    }
+
+    /// 批量加进一个 MOD 组（只加不减，移除组请用 mod_set_tags）
+    fn mod_bulk_add_group(&self, args: &Value) -> Result<Value, KernelError> {
+        let ids: Vec<String> = args
+            .get("ids")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        let group = str_arg(args, "groupId")?;
+        if ids.is_empty() {
+            return Err(KernelError::Module("没选 MOD".into()));
+        }
+        let n = self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mut n = 0usize;
+            for id in &ids {
+                n += conn
+                    .execute(
+                        "INSERT OR IGNORE INTO mods_item_tag (mod_id, tag_id) VALUES (?1, ?2)",
+                        params![id, group],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            conn.execute("COMMIT", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(n)
+        })?;
+        self.changed("tag");
+        Ok(json!({ "affected": n }))
+    }
+
     // ---------------- Nexus（nxm 链接下载） ----------------
 
     /// N 网 key 状态：只回"有没有"和尾 4 位，key 本身不回前端
@@ -2517,6 +2623,18 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.mod_set_tags(&args)
             }),
+            wrap("mod_bulk_set_enabled", {
+                let h = self.handle.clone();
+                move |args| h.mod_bulk_set_enabled(&args)
+            }),
+            wrap("mod_bulk_set_category", {
+                let h = self.handle.clone();
+                move |args| h.mod_bulk_set_category(&args)
+            }),
+            wrap("mod_bulk_add_group", {
+                let h = self.handle.clone();
+                move |args| h.mod_bulk_add_group(&args)
+            }),
             wrap("nexus_status", {
                 let h = self.handle.clone();
                 move |_| Ok(h.nexus_status())
@@ -3659,6 +3777,81 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.to_string().contains("API key"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 批量操作：一次改多条、部署只同步一次
+    #[test]
+    fn bulk_operations_sync_once() {
+        let (db, reg, game, base) = setup_with_game("bulk");
+        let mut ids = Vec::new();
+        for name in ["A", "B", "C"] {
+            let p = base.join(format!("{name}.zip"));
+            make_zip(&p, &[(&format!("r6/scripts/{name}.reds"), name.as_bytes())]);
+            let m = call(&db, &reg, "install_zip", json!({ "path": p.to_string_lossy(), "name": name }))
+                .unwrap();
+            ids.push(m["id"].as_str().unwrap().to_string());
+        }
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        assert!(game.join("r6/scripts/A.reds").exists());
+
+        // 批量停用 A、B
+        let off = call(
+            &db,
+            &reg,
+            "mod_bulk_set_enabled",
+            json!({ "ids": [ids[0], ids[1]], "enabled": false }),
+        )
+        .unwrap();
+        assert_eq!(off["affected"], 2);
+        assert_eq!(off["sync"]["synced"], true, "{off}");
+        assert!(!game.join("r6/scripts/A.reds").exists());
+        assert!(!game.join("r6/scripts/B.reds").exists());
+        assert!(game.join("r6/scripts/C.reds").exists(), "没选中的不该动");
+
+        // 批量归类
+        let cat = call(&db, &reg, "category_save", json!({ "name": "批量组" })).unwrap();
+        let cid = cat["id"].as_str().unwrap().to_string();
+        call(
+            &db,
+            &reg,
+            "mod_bulk_set_category",
+            json!({ "ids": [ids[0], ids[2]], "categoryId": cid }),
+        )
+        .unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let by = |id: &str| {
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by(&ids[0])["categoryId"], cid);
+        assert_eq!(by(&ids[2])["categoryId"], cid);
+        assert!(by(&ids[1])["categoryId"].is_null(), "C 不该被归类");
+
+        // 批量加组
+        let g = call(&db, &reg, "tag_save", json!({ "name": "批量组" })).unwrap();
+        let gid = g["id"].as_str().unwrap().to_string();
+        let added = call(
+            &db,
+            &reg,
+            "mod_bulk_add_group",
+            json!({ "ids": ids.clone(), "groupId": gid }),
+        )
+        .unwrap();
+        assert_eq!(added["affected"], 3);
+        let tags = call(&db, &reg, "tag_list", json!({})).unwrap();
+        assert_eq!(tags["items"][0]["count"], 3);
+
+        // 空 ids 要拒绝
+        let e = call(&db, &reg, "mod_bulk_set_enabled", json!({ "ids": [], "enabled": true }))
+            .unwrap_err();
+        assert!(e.to_string().contains("没选"), "{e}");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
