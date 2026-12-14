@@ -7,7 +7,7 @@
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ConfirmDialog, PageHeader, Skeleton } from '@ck/ui'
+import { ConfirmDialog, Modal, PageHeader, Skeleton } from '@ck/ui'
 import { ipc, listenTopic, onDragDrop, shellPickFiles } from '@ck/kernel'
 import {
   useModsStore,
@@ -1026,7 +1026,8 @@ function kb(n: number): string {
         <div v-if="!filtered.length" class="empty">
           这个分类下还没有 MOD。
           <p class="empty-sub">
-            点右上角「安装 MOD」导入压缩包；也可以先建一个空 MOD 占位。
+            点右上角「安装 MOD」一次导入多个压缩包（也可以把 zip 拖进窗口），
+            或从 N 网链接安装。装完会自动部署，省一步。
           </p>
         </div>
         <div
@@ -1212,7 +1213,12 @@ function kb(n: number): string {
             </button>
           </div>
         </template>
-        <div v-else class="d-empty">选一个 MOD 看详情</div>
+        <div v-else class="d-empty">
+          <div class="d-empty-title">选一个 MOD 看详情</div>
+          <p class="d-empty-sub">
+            点左边任意一行即可。这里会显示它的文件清单、所属 MOD组、覆盖规则与优先级。
+          </p>
+        </div>
 
         <div class="d-new">
           <input
@@ -1247,45 +1253,42 @@ function kb(n: number): string {
     </Teleport>
 
     <!-- 覆盖设置：只影响同路径文件 -->
-    <Teleport to="body">
-      <div v-if="ovOpen" class="scrim" @click.self="ovOpen = false">
-        <div class="dlg wide">
-          <div class="dlg-head">
-            <h2>覆盖选项 · {{ ovMod?.name }}</h2>
-            <button class="x" type="button" @click="ovOpen = false">✕</button>
-          </div>
-          <p class="dlg-hint">
-            勾选表示「本 MOD 覆盖它」：两者有同一个文件时用本 MOD 的版本；
-            没冲突的文件两边各自照常生效。会成环的组合不能勾。
-          </p>
-          <div class="ov-list">
-            <button
-              v-for="r in ovRows"
-              :key="r.id"
-              class="ov-row"
-              :class="{ on: ovPicked.includes(r.id), blocked: r.coversMe, none: r.sharedFiles === 0 }"
-              type="button"
-              @click="toggleOvPick(r)"
-            >
-              <span class="ov-check">{{ ovPicked.includes(r.id) ? '✓' : '' }}</span>
-              <span class="ov-name">{{ r.name }}</span>
-              <span class="ov-shared">
-                <template v-if="r.sharedFiles">{{ r.sharedFiles }} 个同路径文件</template>
-                <template v-else>无冲突</template>
-              </span>
-              <span v-if="r.coversMe" class="ov-warn">它覆盖本 MOD</span>
-            </button>
-            <div v-if="!ovRows.length" class="tree-more">没有其它 MOD 可配置</div>
-          </div>
-          <div class="dlg-foot">
-            <button class="btn ghost" type="button" @click="ovOpen = false">取消</button>
-            <button class="btn primary" type="button" :disabled="ovSaving" @click="saveOverride">
-              {{ ovSaving ? '保存中…' : `保存（${ovPicked.length}）` }}
-            </button>
-          </div>
-        </div>
+        <Modal
+      :open="ovOpen"
+      wide
+      :title="`覆盖选项 · ${ovMod?.name ?? ''}`"
+      @close="ovOpen = false"
+    >
+      <p class="dlg-hint">
+        勾选表示「本 MOD 覆盖它」：两者有同一个文件时用本 MOD 的版本；
+        没冲突的文件两边各自照常生效。会成环的组合不能勾。
+      </p>
+      <div class="ov-list">
+        <button
+          v-for="r in ovRows"
+          :key="r.id"
+          class="ov-row"
+          :class="{ on: ovPicked.includes(r.id), blocked: r.coversMe, none: r.sharedFiles === 0 }"
+          type="button"
+          @click="toggleOvPick(r)"
+        >
+          <span class="ov-check">{{ ovPicked.includes(r.id) ? '✓' : '' }}</span>
+          <span class="ov-name">{{ r.name }}</span>
+          <span class="ov-shared">
+            <template v-if="r.sharedFiles">{{ r.sharedFiles }} 个同路径文件</template>
+            <template v-else>无冲突</template>
+          </span>
+          <span v-if="r.coversMe" class="ov-warn">它覆盖本 MOD</span>
+        </button>
+        <div v-if="!ovRows.length" class="tree-more">没有其它 MOD 可配置</div>
       </div>
-    </Teleport>
+      
+      <template #foot><button class="btn ghost" type="button" @click="ovOpen = false">取消</button>
+        <button class="btn primary" type="button" :disabled="ovSaving" @click="saveOverride">
+          {{ ovSaving ? '保存中…' : `保存（${ovPicked.length}）` }}
+        </button>
+        </template>
+    </Modal>
 
     <ConfirmDialog
       :open="confirmUninstallOpen"
@@ -1299,200 +1302,175 @@ function kb(n: number): string {
     />
 
     <!-- 部署中心：加载顺序 / 前置体检 / Profile -->
-    <Teleport to="body">
-      <div v-if="centerOpen" class="scrim" @click.self="centerOpen = false">
-        <div class="dlg wide">
-          <div class="dlg-head">
-            <h2>部署中心</h2>
-            <button class="x" type="button" @click="centerOpen = false">✕</button>
-          </div>
-
-          <div class="center-actions">
-            <button class="btn ghost sm" type="button" :disabled="deploying" @click="doDeploy">重新部署</button>
-            <button class="btn ghost sm" type="button" @click="doUndeploy">清除部署</button>
-            <button class="btn ghost sm" type="button" @click="checkDrift">检查漂移</button>
-            <span class="muted" v-if="drift">
-              {{ drift.drifted ? `漂移 ${drift.drifted}` : '无漂移' }} · 正常 {{ drift.ok }}
-            </span>
-          </div>
-
-          <div class="center-block">
-            <div class="block-title">前置框架</div>
-            <div class="fw-grid">
-              <div v-for="f in frameworks?.items ?? []" :key="f.name" class="fw-row">
-                <span class="fw-dot" :class="{ ok: f.present }" />
-                <span class="fw-name">{{ f.name }}</span>
-                <span class="fw-path mono">{{ f.path }}</span>
-              </div>
-            </div>
-            <p v-for="w in frameworks?.warnings ?? []" :key="w" class="warn-line">{{ w }}</p>
-          </div>
-
-          <div v-if="frameworks?.notes" class="game-note">{{ frameworks.notes }}</div>
-
-          <div class="center-block">
-            <div class="block-title">
-              archive 加载顺序
-              <span class="muted">（靠前 = 先加载 = 胜；写入 archive/pc/mod/modlist.txt）</span>
-            </div>
-            <div v-if="store.settings?.loadOrderKind === 'none'" class="tree-more">
-              这款游戏没有可干预的加载顺序（纯文件覆盖型），此处不适用。
-            </div>
-            <div v-else-if="!loadOrder?.archives.length" class="tree-more">当前没有部署 archive</div>
-            <div class="order-list">
-              <div v-for="(a, i) in loadOrder?.archives ?? []" :key="a.file" class="order-row">
-                <span class="order-idx">{{ i + 1 }}</span>
-                <span class="order-file mono">{{ a.file }}</span>
-                <span class="pill">{{ a.mod }}</span>
-              </div>
-            </div>
-            <div v-if="loadOrder?.redmods.length" class="redmod-note">
-              REDmod（{{ loadOrder.redmods.map((r) => r.folder).join(' / ') }}）由游戏按文件夹名 ASCII 排序，
-              且严格排在所有 archive 之后——这里的顺序无法用 modlist.txt 干预。
-            </div>
-          </div>
-
-          <div class="center-block">
-            <div class="block-title">
-              Profile（启用集合 + 优先级快照）
-              <span class="muted">· 仅 {{ store.settings?.gameName }}，各游戏分开存</span>
-            </div>
-            <div class="prof-row">
-              <input
-                v-model="profDraft"
-                class="cat-input"
-                type="text"
-                placeholder="新 Profile 名，回车保存当前状态"
-                spellcheck="false"
-                @keydown.enter.prevent="saveProfile"
-              />
-            </div>
-            <div v-for="p in profiles" :key="p.id" class="prof-item">
-              <span class="prof-name">{{ p.name }}</span>
-              <span class="muted">{{ p.enabledCount }} 启用</span>
-              <button class="mini" type="button" @click="applyProfile(p.id)">应用</button>
-              <button class="mini danger" type="button" @click="removeProfile(p.id)">删除</button>
-            </div>
-            <div v-if="!profiles.length" class="tree-more">还没有 Profile</div>
-          </div>
-
-          <div class="dlg-foot">
-            <button class="btn ghost" type="button" @click="centerOpen = false">关闭</button>
+        <Modal :open="centerOpen" wide @close="centerOpen = false" title="部署中心">
+      <div class="center-actions">
+        <button class="btn ghost sm" type="button" :disabled="deploying" @click="doDeploy">重新部署</button>
+        <button class="btn ghost sm" type="button" @click="doUndeploy">清除部署</button>
+        <button class="btn ghost sm" type="button" @click="checkDrift">检查漂移</button>
+        <span class="muted" v-if="drift">
+          {{ drift.drifted ? `漂移 ${drift.drifted}` : '无漂移' }} · 正常 {{ drift.ok }}
+        </span>
+      </div>
+      
+      <div class="center-block">
+        <div class="block-title">前置框架</div>
+        <div class="fw-grid">
+          <div v-for="f in frameworks?.items ?? []" :key="f.name" class="fw-row">
+            <span class="fw-dot" :class="{ ok: f.present }" />
+            <span class="fw-name">{{ f.name }}</span>
+            <span class="fw-path mono">{{ f.path }}</span>
           </div>
         </div>
+        <p v-for="w in frameworks?.warnings ?? []" :key="w" class="warn-line">{{ w }}</p>
       </div>
-    </Teleport>
+      
+      <div v-if="frameworks?.notes" class="game-note">{{ frameworks.notes }}</div>
+      
+      <div class="center-block">
+        <div class="block-title">
+          archive 加载顺序
+          <span class="muted">（靠前 = 先加载 = 胜；写入 archive/pc/mod/modlist.txt）</span>
+        </div>
+        <div v-if="store.settings?.loadOrderKind === 'none'" class="tree-more">
+          这款游戏没有可干预的加载顺序（纯文件覆盖型），此处不适用。
+        </div>
+        <div v-else-if="!loadOrder?.archives?.length" class="tree-more">当前没有部署 archive</div>
+        <div class="order-list">
+          <div v-for="(a, i) in loadOrder?.archives ?? []" :key="a.file" class="order-row">
+            <span class="order-idx">{{ i + 1 }}</span>
+            <span class="order-file mono">{{ a.file }}</span>
+            <span class="pill">{{ a.mod }}</span>
+          </div>
+        </div>
+        <div v-if="loadOrder?.redmods?.length" class="redmod-note">
+          REDmod（{{ loadOrder.redmods?.map((r) => r.folder).join(' / ') }}）由游戏按文件夹名 ASCII 排序，
+          且严格排在所有 archive 之后——这里的顺序无法用 modlist.txt 干预。
+        </div>
+      </div>
+      
+      <div class="center-block">
+        <div class="block-title">
+          Profile（启用集合 + 优先级快照）
+          <span class="muted">· 仅 {{ store.settings?.gameName }}，各游戏分开存</span>
+        </div>
+        <div class="prof-row">
+          <input
+            v-model="profDraft"
+            class="cat-input"
+            type="text"
+            placeholder="新 Profile 名，回车保存当前状态"
+            spellcheck="false"
+            @keydown.enter.prevent="saveProfile"
+          />
+        </div>
+        <div v-for="p in profiles" :key="p.id" class="prof-item">
+          <span class="prof-name">{{ p.name }}</span>
+          <span class="muted">{{ p.enabledCount }} 启用</span>
+          <button class="mini" type="button" @click="applyProfile(p.id)">应用</button>
+          <button class="mini danger" type="button" @click="removeProfile(p.id)">删除</button>
+        </div>
+        <div v-if="!(profiles?.length)" class="tree-more">还没有 Profile</div>
+      </div>
+      
+      
+      <template #foot><button class="btn ghost" type="button" @click="centerOpen = false">关闭</button>
+        </template>
+    </Modal>
 
     <!-- 从 N 网链接安装：粘贴 nxm:// 或由浏览器协议处理器带进来 -->
-    <Teleport to="body">
-      <div v-if="nxmOpen" class="scrim" @click.self="nxmOpen = false">
-        <div class="dlg">
-          <div class="dlg-head">
-            <h2>从 N 网下载</h2>
-            <button class="x" type="button" @click="nxmOpen = false">✕</button>
-          </div>
-          <p class="dlg-hint">
-            在 N 网页面点「Mod Manager Download」，把弹出的
-            <code class="mono">nxm://…</code> 链接粘到下面。下载完会自动进安装队列。
-          </p>
-          <textarea
-            v-model="nxmUrl"
-            class="nxm-input"
-            rows="3"
-            spellcheck="false"
-            placeholder="nxm://cyberpunk2077/mods/107/files/3231?key=…&expires=…"
-          />
-          <p v-if="!store.nexus.hasKey" class="warn-line">
-            还没填 API key —— 到「设置 → N 网」填一个（免费账号也有）。
-          </p>
-          <p v-if="nxmError" class="warn-line">{{ nxmError }}</p>
-          <p class="dlg-hint">
-            只有链接自带 key/expires 才能下（这是免费账号的合法路径）；应用内直接搜下载需要 Premium。
-          </p>
-          <div class="dlg-foot">
-            <button class="btn ghost" type="button" @click="nxmOpen = false">取消</button>
-            <button class="btn primary" type="button" :disabled="nxmBusy || !nxmUrl.trim()" @click="doNxmDownload">
-              {{ nxmBusy ? '下载中…' : '下载并加入队列' }}
-            </button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
+        <Modal :open="nxmOpen" @close="nxmOpen = false" title="从 N 网下载">
+      <p class="dlg-hint">
+        在 N 网页面点「Mod Manager Download」，把弹出的
+        <code class="mono">nxm://…</code> 链接粘到下面。下载完会自动进安装队列。
+      </p>
+      <textarea
+        v-model="nxmUrl"
+        class="nxm-input"
+        rows="3"
+        spellcheck="false"
+        placeholder="nxm://cyberpunk2077/mods/107/files/3231?key=…&expires=…"
+      />
+      <p v-if="!store.nexus.hasKey" class="warn-line">
+        还没填 API key —— 到「设置 → N 网」填一个（免费账号也有）。
+      </p>
+      <p v-if="nxmError" class="warn-line">{{ nxmError }}</p>
+      <p class="dlg-hint">
+        只有链接自带 key/expires 才能下（这是免费账号的合法路径）；应用内直接搜下载需要 Premium。
+      </p>
+      
+      <template #foot><button class="btn ghost" type="button" @click="nxmOpen = false">取消</button>
+        <button class="btn primary" type="button" :disabled="nxmBusy || !nxmUrl.trim()" @click="doNxmDownload">
+          {{ nxmBusy ? '下载中…' : '下载并加入队列' }}
+        </button>
+        </template>
+    </Modal>
 
     <!-- 安装：批量队列（可多选 / 可拖入），坏包只标记自己 -->
-    <Teleport to="body">
-      <div v-if="pending.length" class="scrim" @click.self="closeInstall">
-        <div class="dlg wide">
-          <div class="dlg-head">
-            <h2>安装 MOD<span v-if="pending.length > 1" class="muted"> · {{ pending.length }} 个包</span></h2>
-            <button class="x" type="button" @click="closeInstall">✕</button>
-          </div>
-
-          <p class="dlg-hint">
-            安装只解压到 MOD 库，不碰游戏目录。下面的落点预览是从包里实际读出来的，不是猜的。
-          </p>
-
-          <div class="pend-list">
-            <div
-              v-for="it in pending"
-              :key="it.path"
-              class="pend-row"
-              :class="it.status"
-              @click="it.status === 'ok' && (it.checked = !it.checked)"
-            >
-              <span class="pend-check" :class="{ on: it.checked }">
-                {{ it.status === 'ok' ? (it.checked ? '✓' : '') : it.status === 'error' ? '✕' : '…' }}
+        <Modal :open="pending.length > 0" wide @close="closeInstall">
+      <template #title>安装 MOD<span v-if="pending.length > 1" class="muted"> · {{ pending.length }} 个包</span></template>
+      <p class="dlg-hint">
+        安装只解压到 MOD 库，不碰游戏目录。下面的落点预览是从包里实际读出来的，不是猜的。
+      </p>
+      
+      <div class="pend-list">
+        <div
+          v-for="it in pending"
+          :key="it.path"
+          class="pend-row"
+          :class="it.status"
+          @click="it.status === 'ok' && (it.checked = !it.checked)"
+        >
+          <span class="pend-check" :class="{ on: it.checked }">
+            {{ it.status === 'ok' ? (it.checked ? '✓' : '') : it.status === 'error' ? '✕' : '…' }}
+          </span>
+          <div class="pend-main">
+            <div class="pend-name">
+              {{ it.name }}
+              <span v-if="it.dup" class="pill warn" :title="`已有同名 MOD：${it.dup}`">同名</span>
+              <span v-if="it.preview?.wrapper" class="pill" :title="`外层目录 ${it.preview.wrapper}/ 会被剥掉`">
+                剥一层壳
               </span>
-              <div class="pend-main">
-                <div class="pend-name">
-                  {{ it.name }}
-                  <span v-if="it.dup" class="pill warn" :title="`已有同名 MOD：${it.dup}`">同名</span>
-                  <span v-if="it.preview?.wrapper" class="pill" :title="`外层目录 ${it.preview.wrapper}/ 会被剥掉`">
-                    剥一层壳
-                  </span>
-                </div>
-                <div v-if="it.status === 'inspecting'" class="pend-sub">正在读取压缩包…</div>
-                <div v-else-if="it.status === 'error'" class="pend-sub err">{{ it.error }}</div>
-                <div v-else class="pend-sub">
-                  {{ it.preview?.files }} 个文件 · {{ kb(it.preview?.bytes ?? 0) }}
-                  <template v-for="r in it.preview?.roots ?? []" :key="r.root">
-                    <span class="pend-root">{{ r.root }}/</span>
-                  </template>
-                  <span v-if="it.preview?.unknownRoot" class="pend-warn">⚠ 有文件不在已知落点</span>
-                </div>
-              </div>
             </div>
-          </div>
-
-          <div class="pend-opts">
-            <label class="opt">
-              <span>分类</span>
-              <select v-model="installCat">
-                <option :value="null">未分类</option>
-                <option v-for="c in store.categories" :key="c.id" :value="c.id">{{ c.name }}</option>
-              </select>
-            </label>
-            <label class="opt">
-              <input v-model="autoDeployAfter" type="checkbox" />
-              <span>装完自动部署</span>
-            </label>
-          </div>
-
-          <div class="dlg-foot">
-            <span v-if="installingText" class="muted">{{ installingText }}</span>
-            <button class="btn ghost" type="button" :disabled="installingAll" @click="closeInstall">取消</button>
-            <button
-              class="btn primary"
-              type="button"
-              :disabled="installingAll || !pendingChecked.length"
-              @click="confirmInstallAll"
-            >
-              {{ installingAll ? '处理中…' : `安装选中的 ${pendingChecked.length} 个` }}
-            </button>
+            <div v-if="it.status === 'inspecting'" class="pend-sub">正在读取压缩包…</div>
+            <div v-else-if="it.status === 'error'" class="pend-sub err">{{ it.error }}</div>
+            <div v-else class="pend-sub">
+              {{ it.preview?.files }} 个文件 · {{ kb(it.preview?.bytes ?? 0) }}
+              <template v-for="r in it.preview?.roots ?? []" :key="r.root">
+                <span class="pend-root">{{ r.root }}/</span>
+              </template>
+              <span v-if="it.preview?.unknownRoot" class="pend-warn">⚠ 有文件不在已知落点</span>
+            </div>
           </div>
         </div>
       </div>
-    </Teleport>
+      
+      <div class="pend-opts">
+        <label class="opt">
+          <span>分类</span>
+          <select v-model="installCat">
+            <option :value="null">未分类</option>
+            <option v-for="c in store.categories" :key="c.id" :value="c.id">{{ c.name }}</option>
+          </select>
+        </label>
+        <label class="opt">
+          <input v-model="autoDeployAfter" type="checkbox" />
+          <span>装完自动部署</span>
+        </label>
+      </div>
+      
+      
+      <template #foot><span v-if="installingText" class="muted">{{ installingText }}</span>
+        <button class="btn ghost" type="button" :disabled="installingAll" @click="closeInstall">取消</button>
+        <button
+          class="btn primary"
+          type="button"
+          :disabled="installingAll || !pendingChecked.length"
+          @click="confirmInstallAll"
+        >
+          {{ installingAll ? '处理中…' : `安装选中的 ${pendingChecked.length} 个` }}
+        </button>
+        </template>
+    </Modal>
 
     <!-- 拖文件进窗口时的整屏提示 -->
     <Teleport to="body">
@@ -1506,121 +1484,126 @@ function kb(n: number): string {
     </Teleport>
 
     <!-- 冲突中心：路径级 + 资源级 -->
-    <Teleport to="body">
-      <div v-if="conflictsOpen" class="scrim" @click.self="conflictsOpen = false">
-        <div class="dlg wide">
-          <div class="dlg-head">
-            <h2>冲突</h2>
-            <button class="x" type="button" @click="conflictsOpen = false">✕</button>
-          </div>
-          <div class="conf-tabs">
-            <span class="pill">同路径文件 {{ conflicts?.pathLevel.total ?? 0 }}</span>
-            <span class="pill">归档内资源 {{ conflicts?.resourceLevel.total ?? 0 }}</span>
-          </div>
-
-          <div class="conf-list">
-            <div class="conf-title">同路径文件（两边都部署到同一路径，靠前的胜）</div>
-            <div v-if="!conflicts?.pathLevel.items.length" class="tree-more">没有此类冲突</div>
-            <div v-for="c in conflicts?.pathLevel.items ?? []" :key="c.rel" class="conf-row">
-              <code class="mono conf-rel">{{ c.rel }}</code>
-              <span v-if="c.byRule" class="pill" title="这处冲突的胜负由「覆盖规则」决定">规则</span>
-              <span class="chain">
-                <template v-for="(m, i) in c.chain" :key="m.modId">
-                  <span v-if="i" class="arrow">→</span>
-                  <span class="pill" :class="{ win: i === 0 }">{{ m.name }}</span>
-                </template>
-              </span>
-            </div>
-          </div>
-
-          <div class="conf-list">
-            <div class="conf-title">
-              归档内资源（同一资源哈希被多个 MOD 修改；CP2077 里是「先加载者生效」）
-            </div>
-            <div v-if="!conflicts?.resourceLevel.items.length" class="tree-more">没有此类冲突</div>
-            <div v-for="r in conflicts?.resourceLevel.items ?? []" :key="r.hash" class="conf-row">
-              <code class="mono conf-rel">0x{{ r.hash.slice(0, 12) }}…</code>
-              <span class="conf-mods">
-                <span class="muted">{{ r.mods }}</span>
-                <span v-if="r.archives" class="conf-arch mono">{{ r.archives }}</span>
-              </span>
-            </div>
-            <p class="dlg-hint">
-              archive 索引里只存 64 位哈希、不存路径，所以这里显示哈希；同一哈希即同一资源。
-            </p>
-          </div>
-
-          <div class="dlg-foot">
-            <button class="btn ghost" type="button" @click="conflictsOpen = false">关闭</button>
-          </div>
+        <Modal :open="conflictsOpen" wide @close="conflictsOpen = false" title="冲突">
+      <div class="conf-tabs">
+        <span class="pill">同路径文件 {{ conflicts?.pathLevel.total ?? 0 }}</span>
+        <span class="pill">归档内资源 {{ conflicts?.resourceLevel.total ?? 0 }}</span>
+      </div>
+      
+      <div class="conf-list">
+        <div class="conf-title">同路径文件（两边都部署到同一路径，靠前的胜）</div>
+        <div v-if="!conflicts?.pathLevel.items.length" class="tree-more">没有此类冲突</div>
+        <div v-for="c in conflicts?.pathLevel.items ?? []" :key="c.rel" class="conf-row">
+          <code class="mono conf-rel">{{ c.rel }}</code>
+          <span v-if="c.byRule" class="pill" title="这处冲突的胜负由「覆盖规则」决定">规则</span>
+          <span class="chain">
+            <template v-for="(m, i) in c.chain" :key="m.modId">
+              <span v-if="i" class="arrow">→</span>
+              <span class="pill" :class="{ win: i === 0 }">{{ m.name }}</span>
+            </template>
+          </span>
         </div>
       </div>
-    </Teleport>
+      
+      <div class="conf-list">
+        <div class="conf-title">
+          归档内资源（同一资源哈希被多个 MOD 修改；CP2077 里是「先加载者生效」）
+        </div>
+        <div v-if="!conflicts?.resourceLevel.items.length" class="tree-more">没有此类冲突</div>
+        <div v-for="r in conflicts?.resourceLevel.items ?? []" :key="r.hash" class="conf-row">
+          <code class="mono conf-rel">0x{{ r.hash.slice(0, 12) }}…</code>
+          <span class="conf-mods">
+            <span class="muted">{{ r.mods }}</span>
+            <span v-if="r.archives" class="conf-arch mono">{{ r.archives }}</span>
+          </span>
+        </div>
+        <p class="dlg-hint">
+          archive 索引里只存 64 位哈希、不存路径，所以这里显示哈希；同一哈希即同一资源。
+        </p>
+      </div>
+      
+      
+      <template #foot><button class="btn ghost" type="button" @click="conflictsOpen = false">关闭</button>
+        </template>
+    </Modal>
 
     <!-- 设置抽屉 -->
-    <Teleport to="body">
-      <div v-if="settingsOpen" class="scrim" @click.self="settingsOpen = false">
-        <div class="dlg">
-          <div class="dlg-head">
-            <h2>MOD 设置</h2>
-            <button class="x" type="button" @click="settingsOpen = false">✕</button>
-          </div>
-          <label class="field">
-            <span>游戏（各游戏的目录与 MOD 库分开存）</span>
-            <select :value="store.settings?.gameId ?? 'cyberpunk2077'" @change="switchGame">
-              <option v-for="g in store.games" :key="g.id" :value="g.id">{{ g.name }}</option>
-            </select>
-          </label>
-          <p v-if="currentGameNotes" class="dlg-hint">{{ currentGameNotes }}</p>
-          <label class="field">
-            <span>游戏目录（{{ store.settings?.gameName }} 根目录）</span>
-            <input v-model="form.gameDir" type="text" placeholder="D:\Steam\steamapps\common\Cyberpunk 2077" spellcheck="false" />
-          </label>
-          <label class="field">
-            <span>MOD 库目录（存放解压后的文件，不写进游戏目录）</span>
-            <input v-model="form.modsDir" type="text" spellcheck="false" />
-          </label>
-          <label class="field">
-            <span>安装方式</span>
-            <select v-model="form.installKind">
-              <option value="hardlink">硬链接（要求与游戏同盘，省空间）</option>
-              <option value="copy">复制替换（跨盘也能用，占双倍空间）</option>
-            </select>
-          </label>
-          <p class="dlg-hint">
-            跨盘时硬链接会失败（EXDEV），部署时会自动降级为复制并提示。
-          </p>
-          <div class="d-row vtop">
-            <span class="k">N 网 key</span>
-            <span class="v wrap">
-              <input
-                v-model="keyDraft"
-                class="tag-input"
-                type="password"
-                placeholder="粘贴 personal API key"
-                spellcheck="false"
-              />
-              <button class="mini" type="button" @click="saveNexusKey">保存</button>
-              <span class="muted">
-                {{ store.nexus.hasKey ? `已保存 ${store.nexus.keyHint}` : '未设置' }}
-              </span>
-            </span>
-          </div>
-          <p class="d-hint">
-            免费账号也有 key：N 网 → 设置 → API Access。它只用于换下载直链，不会上传到别处。
-          </p>
-
-          <div class="dlg-foot">
-            <button class="btn ghost" type="button" @click="settingsOpen = false">取消</button>
-            <button class="btn primary" type="button" @click="saveSettings">保存</button>
-          </div>
-        </div>
+        <Modal :open="settingsOpen" @close="settingsOpen = false" title="MOD 设置">
+      <label class="field">
+        <span>游戏（各游戏的目录与 MOD 库分开存）</span>
+        <select :value="store.settings?.gameId ?? 'cyberpunk2077'" @change="switchGame">
+          <option v-for="g in store.games" :key="g.id" :value="g.id">{{ g.name }}</option>
+        </select>
+      </label>
+      <p v-if="currentGameNotes" class="dlg-hint">{{ currentGameNotes }}</p>
+      <label class="field">
+        <span>游戏目录（{{ store.settings?.gameName }} 根目录）</span>
+        <input v-model="form.gameDir" type="text" placeholder="D:\Steam\steamapps\common\Cyberpunk 2077" spellcheck="false" />
+      </label>
+      <label class="field">
+        <span>MOD 库目录（存放解压后的文件，不写进游戏目录）</span>
+        <input v-model="form.modsDir" type="text" spellcheck="false" />
+      </label>
+      <label class="field">
+        <span>安装方式</span>
+        <select v-model="form.installKind">
+          <option value="hardlink">硬链接（要求与游戏同盘，省空间）</option>
+          <option value="copy">复制替换（跨盘也能用，占双倍空间）</option>
+        </select>
+      </label>
+      <p class="dlg-hint">
+        跨盘时硬链接会失败（EXDEV），部署时会自动降级为复制并提示。
+      </p>
+      <div class="d-row vtop">
+        <span class="k">N 网 key</span>
+        <span class="v wrap">
+          <input
+            v-model="keyDraft"
+            class="tag-input"
+            type="password"
+            placeholder="粘贴 personal API key"
+            spellcheck="false"
+          />
+          <button class="mini" type="button" @click="saveNexusKey">保存</button>
+          <span class="muted">
+            {{ store.nexus.hasKey ? `已保存 ${store.nexus.keyHint}` : '未设置' }}
+          </span>
+        </span>
       </div>
-    </Teleport>
+      <p class="d-hint">
+        免费账号也有 key：N 网 → 设置 → API Access。它只用于换下载直链，不会上传到别处。
+      </p>
+      
+      
+      <template #foot><button class="btn ghost" type="button" @click="settingsOpen = false">取消</button>
+        <button class="btn primary" type="button" @click="saveSettings">保存</button>
+        </template>
+    </Modal>
   </div>
 </template>
 
 <style scoped>
+.d-empty {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px 18px;
+  text-align: center;
+}
+.d-empty-title {
+  font-size: 12px;
+  color: var(--ck-on-surface-2);
+}
+.d-empty-sub {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.7;
+  color: var(--ck-on-surface-3);
+}
+
 .nxm-input {
   width: 100%;
   padding: 8px 10px;
@@ -1719,7 +1702,7 @@ function kb(n: number): string {
   padding: 0 4px;
 }
 .pend-warn {
-  color: var(--ck-warning, #b6861f);
+  color: var(--ck-warning);
 }
 .pend-opts {
   display: flex;
@@ -1918,12 +1901,12 @@ function kb(n: number): string {
 }
 .ov-warn {
   font-size: 9px;
-  color: var(--ck-warning, #b6861f);
+  color: var(--ck-warning);
   flex: none;
 }
 .tag-chip.rule {
-  background: color-mix(in srgb, var(--ck-warning, #b6861f) 16%, transparent);
-  color: var(--ck-warning, #b6861f);
+  background: color-mix(in srgb, var(--ck-warning) 16%, transparent);
+  color: var(--ck-warning);
 }
 
 .switch.sm.mixed {
@@ -2067,7 +2050,7 @@ function kb(n: number): string {
   opacity: 0.55;
 }
 .warn-hint {
-  color: var(--ck-warning, #b6861f);
+  color: var(--ck-warning);
 }
 
 .grip {
@@ -2146,8 +2129,8 @@ function kb(n: number): string {
   color: var(--ck-accent);
 }
 .tag-power.off {
-  background: color-mix(in srgb, var(--ck-success, #2f9e6b) 16%, transparent);
-  color: var(--ck-success, #2f9e6b);
+  background: color-mix(in srgb, var(--ck-success) 16%, transparent);
+  color: var(--ck-success);
 }
 .tag-pick {
   font-size: 10px;
@@ -2298,7 +2281,7 @@ function kb(n: number): string {
   flex: none;
 }
 .fw-dot.ok {
-  background: var(--ck-success, #2f9e6b);
+  background: var(--ck-success);
 }
 .fw-name {
   color: var(--ck-on-surface);
@@ -2365,13 +2348,10 @@ function kb(n: number): string {
 .drift-bar {
   padding: 8px 12px;
   border-radius: var(--ck-radius-m);
-  background: color-mix(in srgb, var(--ck-warning, #b6861f) 14%, transparent);
-  color: var(--ck-warning, #b6861f);
+  background: color-mix(in srgb, var(--ck-warning) 14%, transparent);
+  color: var(--ck-warning);
   font-size: 11px;
   line-height: 1.6;
-}
-.dlg.wide {
-  width: 560px;
 }
 .install-sum {
   display: flex;
@@ -2402,7 +2382,7 @@ function kb(n: number): string {
   margin: 0;
   font-size: 11px;
   line-height: 1.6;
-  color: var(--ck-warning, #b6861f);
+  color: var(--ck-warning);
 }
 .conf-tabs {
   display: flex;
@@ -2445,8 +2425,8 @@ function kb(n: number): string {
   font-size: 10px;
 }
 .chain .pill.win {
-  background: color-mix(in srgb, var(--ck-success, #2f9e6b) 18%, transparent);
-  color: var(--ck-success, #2f9e6b);
+  background: color-mix(in srgb, var(--ck-success) 18%, transparent);
+  color: var(--ck-success);
 }
 .arrow {
   color: var(--ck-on-surface-3);
@@ -2498,8 +2478,8 @@ function kb(n: number): string {
   padding: 0 4px;
   margin-left: 5px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--ck-warning, #b6861f) 18%, transparent);
-  color: var(--ck-warning, #b6861f);
+  background: color-mix(in srgb, var(--ck-warning) 18%, transparent);
+  color: var(--ck-warning);
   font-size: 9px;
   font-weight: 600;
 }
@@ -2532,7 +2512,7 @@ function kb(n: number): string {
   width: 6px;
   height: 6px;
   border-radius: 3px;
-  background: var(--ck-success, #2f9e6b);
+  background: var(--ck-success);
 }
 .mods-bar.warn .dot {
   background: var(--ck-danger);
@@ -2724,8 +2704,8 @@ function kb(n: number): string {
   color: var(--ck-on-surface-2);
 }
 .pill.warn {
-  background: color-mix(in srgb, var(--ck-warning, #b6861f) 16%, transparent);
-  color: var(--ck-warning, #b6861f);
+  background: color-mix(in srgb, var(--ck-warning) 16%, transparent);
+  color: var(--ck-warning);
 }
 .pill.danger {
   background: color-mix(in srgb, var(--ck-danger) 14%, transparent);
@@ -2842,40 +2822,6 @@ function kb(n: number): string {
   font-size: 11px;
   color: var(--ck-on-surface-3);
 }
-.scrim {
-  position: fixed;
-  inset: 0;
-  z-index: 900;
-  display: grid;
-  place-items: center;
-  background: rgba(10, 14, 22, 0.42);
-}
-.dlg {
-  width: 460px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 16px 18px 14px;
-  border-radius: var(--ck-radius-l);
-  background: var(--ck-panel);
-  border: 1px solid var(--ck-line-strong);
-}
-.dlg-head {
-  display: flex;
-  align-items: center;
-}
-.dlg-head h2 {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-}
-.dlg-head .x {
-  margin-left: auto;
-  border: none;
-  background: transparent;
-  color: var(--ck-on-surface-3);
-  cursor: pointer;
-}
 .field {
   display: flex;
   flex-direction: column;
@@ -2898,11 +2844,5 @@ function kb(n: number): string {
   margin: 0;
   font-size: 10px;
   color: var(--ck-on-surface-3);
-}
-.dlg-foot {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
-  margin-top: 4px;
 }
 </style>
