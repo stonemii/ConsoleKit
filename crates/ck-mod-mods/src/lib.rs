@@ -162,6 +162,11 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         "UPDATE mods_tag SET enabled = 1;",
     ),
     (
+        13,
+        // 部署时留一份「启用集合 + 优先级」快照：出问题能回到那一次的状态
+        "ALTER TABLE mods_deploy_log ADD COLUMN snapshot TEXT NOT NULL DEFAULT '';",
+    ),
+    (
         12,
         // 依赖声明（按名字，允许指向"不在本库里的前置"，比如框架）+ N 网来源（更新检查要用）
         "CREATE TABLE IF NOT EXISTS mods_require (
@@ -1370,6 +1375,199 @@ impl ModsHandle {
             Ok(())
         })?;
         Ok((id, true))
+    }
+
+    // ---------------- 部署历史 / 回滚 / 重复检测 ----------------
+
+    /// 当前启用集合 + 优先级，作为快照（回滚用）
+    fn snapshot_state(&self) -> Result<String, KernelError> {
+        let gid = self.active_game().id;
+        let items: Vec<Value> = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT id, name, enabled, priority FROM mods_item WHERE game_id=?1")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([gid], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "enabled": r.get::<_, i64>(2)? == 1,
+                        "priority": r.get::<_, i64>(3)?,
+                    }))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        Ok(serde_json::to_string(&items).unwrap_or_else(|_| "[]".into()))
+    }
+
+    /// 部署历史（倒序）：只回摘要，不回整份快照
+    fn deploy_history(&self) -> Result<Value, KernelError> {
+        let rows = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, at, kind, ok, detail, snapshot FROM mods_deploy_log
+                      ORDER BY id DESC LIMIT 30",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let snap: String = r.get(5)?;
+                    let parsed: Vec<Value> = serde_json::from_str(&snap).unwrap_or_default();
+                    let enabled = parsed
+                        .iter()
+                        .filter(|x| x["enabled"].as_bool().unwrap_or(false))
+                        .count();
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "at": r.get::<_, i64>(1)?,
+                        "kind": r.get::<_, String>(2)?,
+                        "ok": r.get::<_, i64>(3)? == 1,
+                        "detail": r.get::<_, String>(4)?,
+                        "mods": parsed.len(),
+                        "enabled": enabled,
+                        "rollbackable": !parsed.is_empty(),
+                    }))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        Ok(json!({ "items": rows }))
+    }
+
+    /// 回到某次部署：按快照恢复启用集合与优先级，再重新部署一次
+    fn deploy_rollback(&self, args: &Value) -> Result<Value, KernelError> {
+        let log_id = args
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| KernelError::Module("缺 id".into()))?;
+        let snap: String = self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT snapshot FROM mods_deploy_log WHERE id=?1",
+                [log_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| KernelError::Db(format!("找不到这条部署记录：{e}")))
+        })?;
+        let items: Vec<Value> = serde_json::from_str(&snap)
+            .map_err(|e| KernelError::Module(format!("快照损坏：{e}")))?;
+        if items.is_empty() {
+            return Err(KernelError::Module(
+                "这条记录没有状态快照（老版本记录），无法回滚".into(),
+            ));
+        }
+        let now = now_millis();
+        let gid = self.active_game().id;
+        let mut applied = 0usize;
+        let mut missing = 0usize;
+        self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            for it in &items {
+                let id = it["id"].as_str().unwrap_or_default();
+                let enabled = it["enabled"].as_bool().unwrap_or(false);
+                let prio = it["priority"].as_i64().unwrap_or(1);
+                let n = conn
+                    .execute(
+                        "UPDATE mods_item SET enabled=?1, priority=?2, updated_at=?3
+                          WHERE id=?4 AND game_id=?5",
+                        params![i64::from(enabled), prio, now, id, gid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                if n > 0 {
+                    applied += 1;
+                } else {
+                    missing += 1; // MOD 已经被卸载了，跳过（不复活文件）
+                }
+            }
+            conn.execute("COMMIT", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        let out = self.deploy()?;
+        self.changed("mod");
+        Ok(json!({
+            "applied": applied, "missing": missing, "deploy": out,
+        }))
+    }
+
+    /// 重复检测：整包重复（文件集合完全一致）与单文件重复
+    fn mods_find_duplicates(&self) -> Result<Value, KernelError> {
+        let gid = self.active_game().id;
+        let rows: Vec<(String, String, String, String)> = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT m.id, m.name, f.rel_path, f.content_hash
+                       FROM mods_item m JOIN mods_file f ON f.mod_id = m.id
+                      WHERE m.game_id=?1 ORDER BY m.name, f.rel_path",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([gid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+
+        // 每条 MOD 的"文件集合指纹"：排序后的 rel|hash 再哈希一次
+        let mut by_mod: std::collections::BTreeMap<String, (String, Vec<u8>)> =
+            std::collections::BTreeMap::new();
+        // 同一个 (rel, hash) 出现在多个 MOD 中 = 完全相同的文件
+        let mut same_file: std::collections::BTreeMap<(String, String), Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (id, name, rel, hash) in rows {
+            let e = by_mod.entry(id.clone()).or_insert((name, Vec::new()));
+            e.1.extend_from_slice(format!("{rel}|{hash}\n").as_bytes());
+            same_file.entry((rel, hash)).or_default().push(id);
+        }
+
+        // 整包重复：指纹相同的 MOD 归一组
+        let mut sig: std::collections::BTreeMap<u64, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for (id, (name, bytes)) in &by_mod {
+            sig.entry(engine::fnv1a64(bytes))
+                .or_default()
+                .push((id.clone(), name.clone()));
+        }
+        let whole: Vec<Value> = sig
+            .into_values()
+            .filter(|g| g.len() > 1)
+            .map(|g| {
+                json!({
+                    "mods": g.into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        // 单文件重复：只列"不同 MOD 之间"的，同 MOD 内重复无意义
+        let mut cross: Vec<Value> = Vec::new();
+        for ((rel, hash), mut ids) in same_file {
+            ids.sort();
+            ids.dedup();
+            if ids.len() > 1 {
+                cross.push(json!({ "rel": rel, "hash": hash, "modIds": ids }));
+            }
+        }
+        cross.sort_by_key(|v| std::cmp::Reverse(v["modIds"].as_array().map(|a| a.len()).unwrap_or(0)));
+        cross.truncate(200);
+
+        Ok(json!({
+            "wholeGroups": whole,
+            "sameFiles": cross,
+            "sameFileCount": cross.len(),
+        }))
     }
 
     // ---------------- 依赖声明与体检 ----------------
@@ -2942,7 +3140,9 @@ impl ModsHandle {
         let detail = format!(
             "linked={linked} copied={copied} downgraded={downgraded} backup={backed_up} conflicts={conflicts} failed={failed}"
         );
-        self.log_deploy("deploy", failed == 0, &detail);
+        // 记一条带状态快照的部署记录：出问题能回到这一次
+        let snap = self.snapshot_state().unwrap_or_else(|_| "[]".into());
+        self.log_deploy_snapshot("deploy", failed == 0, &detail, &snap);
         self.changed("deploy");
         Ok(json!({
             "linked": linked, "copied": copied, "downgraded": downgraded,
@@ -3135,6 +3335,24 @@ impl ModsHandle {
             Ok(rows)
         })?;
         Ok(json!({ "items": rows }))
+    }
+
+    /// 带状态快照的部署日志（回滚靠它）
+    fn log_deploy_snapshot(&self, kind: &str, ok: bool, detail: &str, snapshot: &str) {
+        let detail: String = detail.chars().take(500).collect();
+        let _ = self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mods_deploy_log (at, kind, ok, detail, snapshot) VALUES (?1,?2,?3,?4,?5)",
+                params![now_millis(), kind, i64::from(ok), detail, snapshot],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM mods_deploy_log WHERE id NOT IN (SELECT id FROM mods_deploy_log ORDER BY id DESC LIMIT 50)",
+                [],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        });
     }
 
     fn log_deploy(&self, kind: &str, ok: bool, detail: &str) {
@@ -3330,6 +3548,18 @@ impl DomainModule for ModsModule {
             wrap("mod_bulk_add_group", {
                 let h = self.handle.clone();
                 move |args| h.mod_bulk_add_group(&args)
+            }),
+            wrap("deploy_history", {
+                let h = self.handle.clone();
+                move |_| h.deploy_history()
+            }),
+            wrap("deploy_rollback", {
+                let h = self.handle.clone();
+                move |args| h.deploy_rollback(&args)
+            }),
+            wrap("mods_find_duplicates", {
+                let h = self.handle.clone();
+                move |_| h.mods_find_duplicates()
             }),
             wrap("require_list", {
                 let h = self.handle.clone();
@@ -4823,6 +5053,104 @@ mod tests {
     }
 
     /// 依赖体检：缺失与被停用要分开报（处理方式不同——前者要装，后者只要开）
+    /// 部署历史 + 回滚：把启用集合与优先级恢复到某次部署时的样子
+    #[test]
+    fn deploy_history_rollback_restores_state() {
+        let (db, reg, game, base) = setup_with_game("roll");
+        let mut ids = Vec::new();
+        for name in ["A", "B"] {
+            let p = base.join(format!("{name}.zip"));
+            make_zip(&p, &[(&format!("r6/scripts/{name}.reds"), name.as_bytes())]);
+            let m = call(&db, &reg, "install_zip", json!({ "path": p.to_string_lossy(), "name": name }))
+                .unwrap();
+            ids.push(m["id"].as_str().unwrap().to_string());
+        }
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        call(&db, &reg, "mod_set_priority", json!({ "id": a, "priority": 5 })).unwrap();
+        // 记下部署前的真实值（B 的优先级由安装顺序决定，别写死）
+        let pre = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let b_prio = pre["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == b.as_str())
+            .unwrap()["priority"]
+            .as_i64()
+            .unwrap();
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        let first = call(&db, &reg, "deploy_history", json!({})).unwrap();
+        let first_id = first["items"][0]["id"].as_i64().unwrap();
+        assert_eq!(first["items"][0]["enabled"], 2, "{first}");
+        assert_eq!(first["items"][0]["rollbackable"], true);
+
+        // 改乱：停用 A、改 B 优先级、再部署
+        call(&db, &reg, "mod_set_enabled", json!({ "id": a, "enabled": false })).unwrap();
+        call(&db, &reg, "mod_set_priority", json!({ "id": b, "priority": 99 })).unwrap();
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        assert!(!game.join("r6/scripts/A.reds").exists());
+
+        // 回滚到第一次部署
+        let r = call(&db, &reg, "deploy_rollback", json!({ "id": first_id })).unwrap();
+        assert_eq!(r["applied"], 2, "{r}");
+        assert_eq!(r["missing"], 0);
+
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let by = |id: &str| {
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by(&a)["enabled"], true, "A 应恢复启用");
+        assert_eq!(by(&a)["priority"], 5, "优先级要回到快照值");
+        assert_eq!(by(&b)["priority"], b_prio, "B 也要回到快照值");
+        assert!(game.join("r6/scripts/A.reds").exists(), "回滚后文件要重新落盘");
+
+        // 不存在的记录要报错
+        let e = call(&db, &reg, "deploy_rollback", json!({ "id": 999999 })).unwrap_err();
+        assert!(!e.to_string().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 重复检测：整包相同的要归一组，跨 MOD 的同内容文件也要能找出来
+    #[test]
+    fn duplicates_finds_whole_and_single_file() {
+        let (db, reg, _game, base) = setup_with_game("dup");
+        // A 与 B 内容完全一样（只是名字不同）
+        for name in ["A", "B"] {
+            let p = base.join(format!("{name}.zip"));
+            make_zip(&p, &[("r6/scripts/same.reds", b"SAME")]);
+            call(&db, &reg, "install_zip", json!({ "path": p.to_string_lossy(), "name": name }))
+                .unwrap();
+        }
+        // C 只有一个文件和它们相同，另外还有一个独有的
+        let pc = base.join("C.zip");
+        make_zip(
+            &pc,
+            &[
+                ("r6/scripts/same.reds", b"SAME"),
+                ("r6/scripts/only_c.reds", b"C"),
+            ],
+        );
+        call(&db, &reg, "install_zip", json!({ "path": pc.to_string_lossy(), "name": "C" }))
+            .unwrap();
+
+        let d = call(&db, &reg, "mods_find_duplicates", json!({})).unwrap();
+        let groups = d["wholeGroups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "A/B 应是一组整包重复：{d}");
+        assert_eq!(groups[0]["mods"].as_array().unwrap().len(), 2);
+
+        let same = d["sameFiles"].as_array().unwrap();
+        let hit = same.iter().find(|f| f["rel"] == "r6/scripts/same.reds").unwrap();
+        assert_eq!(hit["modIds"].as_array().unwrap().len(), 3, "三个 MOD 都有这个文件");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn requires_report_missing_and_disabled() {
         let (db, reg, _game, base) = setup_with_game("req");

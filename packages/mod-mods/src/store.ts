@@ -315,6 +315,42 @@ export const useModsStore = defineStore('mods', {
     },
 
     /** 改元信息：名字 / 分类（传空串移回未分类）/ 备注 / 版本 / 来源 */
+    /** 部署历史（倒序，最多 30 条） */
+    async deployHistory() {
+      return await ipc<{
+        items: Array<{
+          id: number
+          at: number
+          kind: string
+          ok: boolean
+          detail: string
+          mods: number
+          enabled: number
+          rollbackable: boolean
+        }>
+      }>('mods', 'deploy_history')
+    },
+
+    /** 回到某次部署的状态并重新部署 */
+    async deployRollback(id: number) {
+      const r = await ipc<{ applied: number; missing: number; deploy: DeployResult }>(
+        'mods',
+        'deploy_rollback',
+        { id }
+      )
+      await this.load()
+      return r
+    },
+
+    /** 重复检测：整包重复 + 跨 MOD 的同内容文件 */
+    async findDuplicates() {
+      return await ipc<{
+        wholeGroups: Array<{ mods: Array<{ id: string; name: string }> }>
+        sameFiles: Array<{ rel: string; hash: string; modIds: string[] }>
+        sameFileCount: number
+      }>('mods', 'mods_find_duplicates')
+    },
+
     /** 某条 MOD 的依赖声明 + 它们在库里的状态 */
     async requireList(id: string) {
       const r = await ipc<{

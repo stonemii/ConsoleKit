@@ -64,6 +64,54 @@ const dropHover = ref(false)
 const selMode = ref(false)
 const picked = ref<string[]>([])
 let lastPickIdx = -1
+/** 部署历史 / 重复检测 */
+const histOpen = ref(false)
+const hist = ref<Array<{ id: number; at: number; kind: string; ok: boolean; detail: string; mods: number; enabled: number; rollbackable: boolean }>>([])
+const rollingBack = ref(0)
+const dupOpen = ref(false)
+const dupResult = ref<Awaited<ReturnType<typeof store.findDuplicates>> | null>(null)
+
+function fmtTime(ts: number) {
+  const d = new Date(ts)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return d.getMonth() + 1 + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+}
+
+async function openHistory() {
+  try {
+    hist.value = (await store.deployHistory()).items
+    histOpen.value = true
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function doRollback(id: number) {
+  rollingBack.value = id
+  try {
+    const r = await store.deployRollback(id)
+    drift.value = null
+    store.flash(
+      'info',
+      '已回到那次部署 · 恢复 ' + r.applied + ' 个' + (r.missing ? ' · ' + r.missing + ' 个已卸载跳过' : '')
+    )
+    hist.value = (await store.deployHistory()).items
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    rollingBack.value = 0
+  }
+}
+
+async function openDuplicates() {
+  try {
+    dupResult.value = await store.findDuplicates()
+    dupOpen.value = true
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
 /** 依赖声明 */
 const requires = ref<Array<{ name: string; inLibrary: boolean; enabled: boolean }>>([])
 const reqOpen = ref(false)
@@ -1802,6 +1850,63 @@ function kb(n: number): string {
       </template>
     </Modal>
 
+    <!-- 部署历史 -->
+    <Modal :open="histOpen" wide :layer="60" title="部署历史" @close="histOpen = false">
+      <p class="dlg-hint">
+        每条部署都会记下当时的「启用集合 + 优先级」。出问题可以回到那一次，比手动一个个改回来可靠。
+      </p>
+      <div v-if="!hist.length" class="tree-more">还没有部署记录</div>
+      <div v-for="h in hist" :key="h.id" class="scan-row">
+        <span class="scan-name">{{ fmtTime(h.at) }}</span>
+        <span class="muted">
+          {{ h.kind }} · {{ h.enabled }}/{{ h.mods }} 启用
+          <template v-if="h.detail"> · {{ h.detail }}</template>
+        </span>
+        <button
+          class="mini"
+          type="button"
+          :disabled="!h.rollbackable || rollingBack === h.id"
+          :title="h.rollbackable ? '恢复这次部署的启用与优先级，并重新部署' : '这条没有快照（老版本记录）'"
+          @click="doRollback(h.id)"
+        >
+          {{ rollingBack === h.id ? '回滚中…' : '回到这次' }}
+        </button>
+      </div>
+      <template #foot>
+        <button class="btn ghost" type="button" @click="histOpen = false">关闭</button>
+      </template>
+    </Modal>
+
+    <!-- 重复检测 -->
+    <Modal :open="dupOpen" wide :layer="60" title="重复检测" @close="dupOpen = false">
+      <p class="dlg-hint">
+        整包重复＝文件集合完全一样（多半是同一个 MOD 装了两遍）；
+        同内容文件＝不同 MOD 里有完全相同的文件（不一定是问题，但值得知道）。
+      </p>
+      <div class="scan-block">
+        <div class="scan-title">整包重复 · {{ dupResult?.wholeGroups.length ?? 0 }} 组</div>
+        <div v-if="!dupResult?.wholeGroups.length" class="tree-more">没有整包重复</div>
+        <div v-for="(g, i) in dupResult?.wholeGroups ?? []" :key="'w' + i" class="scan-row">
+          <span class="scan-name">{{ g.mods.map((m) => m.name).join('  /  ') }}</span>
+          <span class="muted">内容完全相同，建议只留一个</span>
+        </div>
+      </div>
+      <div class="scan-block">
+        <div class="scan-title">跨 MOD 的同内容文件 · {{ dupResult?.sameFileCount ?? 0 }}</div>
+        <div v-if="!dupResult?.sameFiles?.length" class="tree-more">没有重复文件</div>
+        <div v-for="f in dupResult?.sameFiles.slice(0, 60) ?? []" :key="f.rel + f.hash" class="scan-row">
+          <span class="scan-name">{{ f.rel }}</span>
+          <span class="muted">{{ f.modIds.length }} 个 MOD 都有</span>
+        </div>
+        <div v-if="(dupResult?.sameFileCount ?? 0) > 60" class="tree-more">
+          … 其余 {{ (dupResult?.sameFileCount ?? 0) - 60 }} 条
+        </div>
+      </div>
+      <template #foot>
+        <button class="btn ghost" type="button" @click="dupOpen = false">关闭</button>
+      </template>
+    </Modal>
+
     <!-- 依赖声明 -->
     <Modal :open="reqOpen" title="依赖（每行一个）" @close="reqOpen = false">
       <p class="dlg-hint">
@@ -1974,6 +2079,9 @@ function kb(n: number): string {
         <button class="btn ghost sm" type="button" :disabled="updBusy" @click="runUpdateCheck">
           {{ updBusy ? '检查中…' : '检查更新' }}
         </button>
+        <span class="center-sep" />
+        <button class="btn ghost sm" type="button" @click="openHistory">部署历史</button>
+        <button class="btn ghost sm" type="button" @click="openDuplicates">重复检测</button>
         <span class="muted" v-if="drift">
           {{ drift.drifted ? `漂移 ${drift.drifted}` : '无漂移' }} · 正常 {{ drift.ok }}
         </span>
