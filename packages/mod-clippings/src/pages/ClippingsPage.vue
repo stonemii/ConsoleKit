@@ -36,6 +36,8 @@ const pushing = ref(false)
 const diff = ref<RemoteDiff | null>(null)
 const diffOpen = ref(false)
 const diffing = ref(false)
+/** 对比失败的原因：显示在弹窗里（之前只 flash 到状态条再关弹窗，用户什么都看不到） */
+const diffError = ref('')
 const merging = ref(false)
 
 const FIELD_LABEL: Record<string, string> = {
@@ -50,15 +52,23 @@ const FIELD_LABEL: Record<string, string> = {
   type: '类型',
 }
 
+function diffErrText(e: unknown): string {
+  if (typeof e === 'string') return e
+  if (e && typeof e === 'object' && 'message' in e) return String((e as { message: unknown }).message)
+  return String(e)
+}
+
 async function openDiff() {
   diffOpen.value = true
   diffing.value = true
   diff.value = null
+  diffError.value = ''
   try {
     diff.value = await store.diffRemote()
   } catch (e) {
-    store.flash('error', String(e))
-    diffOpen.value = false
+    // 不关弹窗：把原因留在弹窗里，给「重试」入口；只 flash 状态条会被忽略
+    diffError.value = diffErrText(e)
+    store.flash('error', diffErrText(e))
   } finally {
     diffing.value = false
   }
@@ -625,6 +635,15 @@ const syncLabel = computed(() => {
 
           <div v-if="diffing" class="diff-loading">正在读取远端文件…</div>
 
+          <div v-else-if="diffError" class="diff-error" role="alert">
+            <div class="de-title">读取远端失败</div>
+            <p class="de-msg">{{ diffError }}</p>
+            <div class="de-actions">
+              <button class="btn ghost" type="button" @click="diffOpen = false">关闭</button>
+              <button class="btn primary" type="button" :disabled="diffing" @click="openDiff">重试</button>
+            </div>
+          </div>
+
           <template v-else-if="diff">
             <div class="diff-ver">
               <span>
@@ -726,7 +745,7 @@ const syncLabel = computed(() => {
             </p>
           </template>
 
-          <div class="diff-actions">
+          <div v-if="!diffError" class="diff-actions">
             <button class="btn ghost" type="button" :disabled="!diff" @click="takeRemote">
               以远端为准（丢弃本地改动）
             </button>
@@ -766,6 +785,33 @@ const syncLabel = computed(() => {
 </template>
 
 <style scoped>
+.diff-error {
+  padding: 16px 4px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.de-title {
+  font-size: 13px;
+  color: var(--ck-danger);
+}
+.de-msg {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--ck-radius-m);
+  background: var(--ck-panel-sunken);
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--ck-on-surface-2);
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+.de-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 /* 对比远端面板 */
 .diff-dialog {
   width: 640px;

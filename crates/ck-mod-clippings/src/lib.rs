@@ -122,6 +122,114 @@ fn str_arg(args: &serde_json::Value, key: &str) -> Result<String, KernelError> {
         .ok_or_else(|| KernelError::Module(format!("missing {key}")))
 }
 
+/// 找出 4 位十六进制（从 chars[start] 起），失败返回 None
+fn hex4(chars: &[char], start: usize) -> Option<u32> {
+    let mut v = 0u32;
+    for k in start..start + 4 {
+        let d = chars.get(k)?.to_digit(16)?;
+        v = v * 16 + d;
+    }
+    Some(v)
+}
+
+/// 修复 JSON 文本里的坏转义（孤立的 UTF-16 代理项、未转义的反斜杠、字符串里的裸控制字符）。
+///
+/// 只修"明确是坏的"地方；合法的 `\n` / `\u4e2d` / `\ud83d\ude00` 原样保留。
+pub(crate) fn repair_json_escapes(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut i = 0usize;
+    let mut in_str = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if !in_str {
+            out.push(c);
+            if c == '"' {
+                in_str = true;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = false;
+                out.push(c);
+                i += 1;
+            }
+            '\\' => {
+                match chars.get(i + 1).copied() {
+                    // 结尾孤立的反斜杠 → 当字面量
+                    None => {
+                        out.push_str("\\\\");
+                        i += 1;
+                    }
+                    Some('u') => {
+                        match hex4(&chars, i +2) {
+                            // `\u` 后不足 4 位或含非十六进制：把反斜杠转义，后面按普通字符抄
+                            None => {
+                                out.push_str("\\\\");
+                                i += 1;
+                            }
+                            Some(u1) => {
+                                let high = (0xD800..=0xDBFF).contains(&u1);
+                                let low = (0xDC00..=0xDFFF).contains(&u1);
+                                if high {
+                                    // 后面必须紧跟 \u 低代理，否则是孤立高代理（标题截断在 emoji 中间）
+                                    let followed_by_low = chars.get(i + 6) == Some(&'\\')
+                                        && chars.get(i + 7) == Some(&'u')
+                                        && hex4(&chars, i + 8)
+                                            .map(|u2| (0xDC00..=0xDFFF).contains(&u2))
+                                            .unwrap_or(false);
+                                    if followed_by_low {
+                                        // 合法代理对：原样抄
+                                        for ch in &chars[i..i + 12] {
+                                            out.push(*ch);
+                                        }
+                                        i += 12;
+                                    } else {
+                                        out.push_str("\\uFFFD");
+                                        i += 6;
+                                    }
+                                } else if low {
+                                    out.push_str("\\uFFFD");
+                                    i += 6;
+                                } else {
+                                    for ch in &chars[i..i + 6] {
+                                        out.push(*ch);
+                                    }
+                                    i += 6;
+                                }
+                            }
+                        }
+                    }
+                    Some('"') | Some('\\') | Some('/') | Some('b') | Some('f') | Some('n')
+                    | Some('r') | Some('t') => {
+                        out.push('\\');
+                        out.push(chars[i + 1]);
+                        i += 2;
+                    }
+                    // 非法转义（如 "C:\Users" 里的 `\U`）：反斜杠当字面量
+                    Some(_) => {
+                        out.push_str("\\\\");
+                        i += 1;
+                    }
+                }
+            }
+            // 字符串里的裸换行/控制字符：转成 \uXXXX（否则 serde 也会报错）
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 pub struct ClippingsHandle {
     db: Arc<KernelDb>,
     bus: Arc<EventBus>,
@@ -248,10 +356,36 @@ impl ClippingsHandle {
                 return Err(KernelError::Module(msg));
             }
         };
-        let body: serde_json::Value = serde_json::from_str(&payload)
-            .map_err(|e| KernelError::Module(format!("剪藏文件解析失败：{e}")))?;
+        let body = Self::parse_payload_text(&payload).map_err(|e| {
+            KernelError::Module(format!(
+                "剪藏文件解析失败：{e}（常见原因：标题被截断在 emoji 中间、或路径里有未转义的反斜杠；已自动尝试修复仍不行，可让手机端重新同步一次）"
+            ))
+        })?;
         Ok((body, repo))
     }
+
+    /// 修复 JSON 里的坏转义后再解析。
+    ///
+    /// 真实来源（线上报错 "unexpected end of hex escape at line 156 column 292"）：
+    /// 手机端存标题时按字数截断，正好截在 emoji 的代理对中间，写出 `\ud83d…`
+    /// 这种孤立高代理项；另外 Windows 路径里的 `\u`/`\U` 没转义也会这样。
+    /// Python / JS 的 JSON 解析器接受孤立代理项，所以手机端"看着没问题"；
+    /// serde_json 严格拒绝。这里只修坏转义，合法转义原样保留。
+    fn parse_payload_text(payload: &str) -> Result<serde_json::Value, serde_json::Error> {
+        match serde_json::from_str::<serde_json::Value>(payload) {
+            Ok(v) => Ok(v),
+            Err(first) => {
+                let fixed = repair_json_escapes(payload);
+                if fixed != payload {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&fixed) {
+                        return Ok(v);
+                    }
+                }
+                Err(first)
+            }
+        }
+    }
+
 
     /// 拉远端 → 解析 → 落库。返回 {added, updated, removed, total, exportedAt}
     fn refresh(&self) -> Result<serde_json::Value, KernelError> {
@@ -1273,6 +1407,58 @@ mod tests {
     }
 
     /// 端到端：HTTP 拉取 → base64 → 解析 → 落库（指向本地假仓库，不依赖外网）
+    /// 线上故障：手机端把标题截断在 emoji 代理对中间，写出孤立的 `\ud83d…`，
+    /// serde_json 拒绝（Python/JS 却接受）。修复后要能照常解析。
+
+    #[test]
+    fn repairs_truncated_emoji_surrogate_in_title() {
+        // 构造一份合法 JSON，再把标题里的占位替换成"坏转义"（字面上的反斜杠 u d 8 3 d）
+        let mut v = serde_json::json!({
+            "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-16T00:00:00.000Z",
+            "clips": [{ "id": "c1", "type": "link", "title": "@@BAD@@", "summary": "", "source": "", "url": "", "domain": "", "tags": [], "createdAt": "2026-12-16T00:00:00.000Z", "imageFileName": null, "readCount": 0 }],
+            "tags": [], "settings": {}, "images": []
+        });
+        let good = v.to_string();
+        let bad = good.replace("@@BAD@@", "标题 \\ud83d…");
+        // 确认这确实是 serde 解析不了的
+        assert!(serde_json::from_str::<serde_json::Value>(&bad).is_err(), "坏样本应无法直接解析");
+
+        let fixed = ClippingsHandle::parse_payload_text(&bad).expect("修复后应该能解析");
+        let title = fixed["clips"][0]["title"].as_str().unwrap();
+        assert!(title.starts_with("标题 "), "前面内容保留：{title}");
+        assert!(title.contains('\u{FFFD}'), "孤立代理项换成替换字符：{title:?}");
+        assert!(title.ends_with('…'), "截断省略号保留：{title:?}");
+
+        // 合法的 emoji（成对代理）与中文转义不能被改坏
+        let v2 = serde_json::json!({ "title": "😀 中文 \n 结束" });
+        let ok = v2.to_string();
+        let parsed = serde_json::from_str::<serde_json::Value>(&ok).unwrap();
+        assert_eq!(parsed["title"], v2["title"]);
+        assert_eq!(repair_json_escapes(&ok), ok, "合法 JSON 原样返回");
+
+        let _ = &mut v;
+    }
+
+    /// Windows 路径里的 `\U` / `\u` 没转义：当字面量处理而不是报错
+    #[test]
+    fn repairs_unescaped_backslash_in_paths() {
+        // 手写坏 JSON：字符串里有 C:\Users\x 与 \u12" 这种
+        let bad = r#"{"app":"clippings","path":"C:\Users\me\clip","note":"\u12","clips":[],"tags":[]}"#;
+        let v = ClippingsHandle::parse_payload_text(bad).expect("应能容错解析");
+        assert_eq!(v["path"], r"C:\Users\me\clip");
+        assert_eq!(v["note"], "\\u12");
+    }
+
+    /// 修复不能改变正常的字符串内容（含换行、引号、合法 unicode 转义）
+    #[test]
+    fn repair_preserves_valid_escapes() {
+        let src = r#"{"a":"line1\nline2 \"quoted\" \\ slash \u4e2d\ud83d\ude00"}"#;
+        let out = repair_json_escapes(src);
+        assert_eq!(out, src);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(v["a"].as_str().unwrap().contains("😀"));
+    }
+
     #[test]
     fn refresh_against_local_mock_repo() {
         let (db, module, data, cfg) = setup();
