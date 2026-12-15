@@ -126,6 +126,8 @@ const requires = ref<Array<{ name: string; inLibrary: boolean; enabled: boolean 
 const reqOpen = ref(false)
 /** 依赖选择：库里勾选的 + 历史遗留的"库里没有"的名字（只可移除，不可新增） */
 const reqQ = ref('')
+/** 依赖候选项的分类过滤：'' = 全部，'none' = 未分类，其余为分类 id */
+const reqCat = ref('')
 const reqPicked = ref<string[]>([])
 const reqExternal = ref<string[]>([])
 /** 下拉面板状态与定位（fixed 定位，避免被弹窗 body 裁掉） */
@@ -143,8 +145,9 @@ async function toggleReqDrop(e: MouseEvent) {
     return
   }
   const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
-  reqAnchor.value = { left: r.left, top: r.bottom + 4, width: Math.max(r.width, 260) }
+  reqAnchor.value = { left: r.left, top: r.bottom + 4, width: Math.max(r.width, 280) }
   reqQ.value = ''
+  reqCat.value = ''
   reqDropOpen.value = true
   await nextTick()
   reqSearchEl.value?.focus()
@@ -162,6 +165,11 @@ const reqCandidates = computed(() => {
     .filter((m) => m.id !== self)
     // 已选的不再出现在下拉里——下拉是"可添加的"，列表是"已选的"
     .filter((m) => !isReqPicked(m.name))
+    .filter((m) => {
+      if (!reqCat.value) return true
+      if (reqCat.value === 'none') return !m.categoryId
+      return m.categoryId === reqCat.value
+    })
     .filter(
       (m) =>
         !kw ||
@@ -2278,6 +2286,13 @@ function kb(n: number): string {
             spellcheck="false"
             @keydown.esc.prevent="reqDropOpen = false"
           />
+          <div class="req-filter">
+            <select v-model="reqCat" class="req-cat" aria-label="按分类过滤">
+              <option value="">全部分类</option>
+              <option value="none">未分类</option>
+              <option v-for="c in store.categories" :key="c.id" :value="c.id">{{ c.name }}</option>
+            </select>
+          </div>
           <div class="req-options">
             <div v-if="!store.items.length" class="tree-more">库里还没有 MOD</div>
             <div v-else-if="!reqCandidates.length" class="tree-more">没有匹配的 MOD</div>
@@ -2815,6 +2830,24 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.req-filter {
+  margin-bottom: 6px;
+}
+.req-cat {
+  width: 100%;
+  height: 26px;
+  padding: 0 6px;
+  font-size: 11px;
+  border-radius: var(--ck-radius-s);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  outline: none;
+}
+.req-cat:focus {
+  border-color: var(--ck-accent);
+}
+
 .req-search {
   width: 100%;
   height: 28px;
