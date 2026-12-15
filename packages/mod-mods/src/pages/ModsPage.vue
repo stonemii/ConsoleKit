@@ -160,6 +160,8 @@ const reqCandidates = computed(() => {
   const kw = reqQ.value.trim().toLowerCase()
   return store.items
     .filter((m) => m.id !== self)
+    // 已选的不再出现在下拉里——下拉是"可添加的"，列表是"已选的"
+    .filter((m) => !isReqPicked(m.name))
     .filter(
       (m) =>
         !kw ||
@@ -167,6 +169,11 @@ const reqCandidates = computed(() => {
         (m.author ?? '').toLowerCase().includes(kw)
     )
 })
+
+/** 已选名字在库里是否启用（用于列表行状态） */
+function isEnabledName(name: string): boolean {
+  return !!store.items.find((m) => m.name.toLowerCase() === name.toLowerCase())?.enabled
+}
 /** 依赖体检 / 更新检查结果 */
 const reqIssues = ref<Awaited<ReturnType<typeof store.checkRequires>> | null>(null)
 const reqIssueOpen = ref(false)
@@ -2209,30 +2216,34 @@ function kb(n: number): string {
       <p class="dlg-hint">
         从当前 MOD 库里选择前置，可多选。启用时若它们没装或被停用会提示。
       </p>
-      <div class="req-picked">
-        <span v-if="!reqPicked.length && !reqExternal.length" class="muted">还没选依赖</span>
-        <span v-for="n in reqPicked" :key="'p' + n" class="pill req-chip">
-          {{ n }}
-          <button class="chip-x" type="button" :aria-label="`移除 ${n}`" @click.stop="toggleReqPick(n)">
+      <div class="req-list">
+        <div v-if="!reqPicked.length && !reqExternal.length" class="req-empty">还没选依赖</div>
+        <div v-for="n in reqPicked" :key="'p' + n" class="req-item">
+          <span class="req-name">{{ n }}</span>
+          <span class="req-state" :class="{ off: !isEnabledName(n) }">
+            {{ isEnabledName(n) ? '启用中' : '已停用' }}
+          </span>
+          <button class="chip-x" type="button" :aria-label="`移除 ${n}`" @click="toggleReqPick(n)">
             ✕
           </button>
-        </span>
-        <span
+        </div>
+        <div
           v-for="n in reqExternal"
           :key="'e' + n"
-          class="pill req-chip warn"
+          class="req-item ext"
           title="库里已找不到（历史遗留），点 ✕ 去掉"
         >
-          {{ n }}
+          <span class="req-name">{{ n }}</span>
+          <span class="req-state off">库里已找不到</span>
           <button
             class="chip-x"
             type="button"
             :aria-label="`移除 ${n}`"
-            @click.stop="reqExternal = reqExternal.filter((x) => x !== n)"
+            @click="reqExternal = reqExternal.filter((x) => x !== n)"
           >
             ✕
           </button>
-        </span>
+        </div>
       </div>
       <button
         class="req-trigger"
@@ -2819,34 +2830,51 @@ function kb(n: number): string {
 .req-search:focus {
   border-color: var(--ck-accent);
 }
-.req-picked {
+.req-list {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  min-height: 26px;
-  padding: 6px 8px;
+  flex-direction: column;
+  max-height: 168px;
+  overflow-y: auto;
   margin-bottom: 8px;
   border: 1px solid var(--ck-line);
   border-radius: var(--ck-radius-m);
   background: var(--ck-panel-sunken);
 }
-.req-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.req-empty {
+  padding: 12px 10px;
   font-size: 11px;
+  color: var(--ck-on-surface-3);
+  text-align: center;
+}
+.req-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--ck-line);
+}
+.req-item:last-child {
+  border-bottom: none;
+}
+.req-item.ext .req-name {
+  color: var(--ck-warning);
 }
 .chip-x {
   border: none;
   background: transparent;
-  color: inherit;
-  font-size: 9px;
+  color: var(--ck-on-surface-3);
   cursor: pointer;
-  padding: 0 1px;
-  opacity: 0.65;
+  border-radius: var(--ck-radius-s);
+  line-height: 1;
 }
 .chip-x:hover {
-  opacity: 1;
+  color: var(--ck-danger);
+  background: color-mix(in srgb, var(--ck-danger) 12%, transparent);
+}
+.req-item .chip-x {
+  font-size: 10px;
+  padding: 3px 4px;
 }
 .req-trigger {
   width: 100%;
