@@ -7,6 +7,8 @@
 import { defineStore } from 'pinia'
 import { ipc } from '@ck/kernel'
 
+let undoTimer: ReturnType<typeof setTimeout> | null = null
+
 export type InstallKind = 'hardlink' | 'copy'
 
 export interface ModRow {
@@ -203,6 +205,8 @@ export const useModsStore = defineStore('mods', {
     error: '',
     notice: '',
     noticeTone: 'info' as 'info' | 'error',
+    /** 可撤销操作的"撤销"入口（例如误点启停、误归类） */
+    noticeUndo: null as null | { label: string; run: () => void | Promise<void> },
   }),
 
   getters: {
@@ -223,12 +227,28 @@ export const useModsStore = defineStore('mods', {
   },
 
   actions: {
-    flash(tone: 'info' | 'error', msg: string) {
+    flash(tone: 'info' | 'error', msg: string, undo?: { label: string; run: () => void | Promise<void> }) {
       this.noticeTone = tone
       this.notice = msg
+      this.noticeUndo = undo ?? null
+      if (undoTimer) clearTimeout(undoTimer)
+      if (undo) {
+        // 有撤销入口的提示留久一点（9s），不然后悔之前就没了
+        undoTimer = setTimeout(() => {
+          if (this.notice === msg) this.clearNotice()
+        }, 9000)
+      }
     },
     clearNotice() {
       this.notice = ''
+      this.noticeUndo = null
+      if (undoTimer) clearTimeout(undoTimer)
+    },
+    async runUndo() {
+      const u = this.noticeUndo
+      if (!u) return
+      this.clearNotice()
+      await u.run()
     },
 
     async load() {

@@ -64,6 +64,15 @@ const dropHover = ref(false)
 const selMode = ref(false)
 const picked = ref<string[]>([])
 let lastPickIdx = -1
+/** 部署中心当前页签：部署 / 库维护 */
+const centerTab = ref<'deploy' | 'maint'>('deploy')
+/** 顶栏「更多」菜单 */
+const moreOpen = ref(false)
+/** 批量安装进度与取消（取消 = 当前这个装完就停，已装的保留） */
+const installCancel = ref(false)
+const installDone = ref(0)
+/** 多选模式下不在详情里显示单条（避免误以为操作的是它） */
+
 /** 部署历史 / 重复检测 */
 const histOpen = ref(false)
 const hist = ref<Array<{ id: number; at: number; kind: string; ok: boolean; detail: string; mods: number; enabled: number; rollbackable: boolean }>>([])
@@ -160,6 +169,10 @@ const deployPct = computed(() => {
   if (!p || !p.total) return 0
   return Math.min(100, Math.round((p.done / p.total) * 100))
 })
+/** 文件清单折叠态：默认只显示"共 N 个文件 · 含冲突 M 个"，点开看明细 */
+const treeOpen = ref(false)
+/** 冲突面板是否只看某个 MOD 相关的（从列表冲突列点进来） */
+const confFocusMod = ref('')
 /** 详情里的文件搜索（冲突跳转也会用它定位） */
 const treeQ = ref('')
 /** 冲突跳转时高亮的那个文件 */
@@ -180,6 +193,23 @@ const conflictedRels = computed(() => {
   const set = new Set<string>()
   for (const c of conflicts.value?.pathLevel.items ?? []) set.add(c.rel)
   return set
+})
+
+/** 多选里启用的数量 */
+const pickedOn = computed(
+  () => store.items.filter((m) => picked.value.includes(m.id) && m.enabled).length
+)
+
+/** 当前详情里被别的 MOD 也提供的文件数（列表冲突列/树头用） */
+const conflictInSel = computed(() =>
+  tree.value.filter((f) => conflictedRels.value.has(f.rel)).length
+)
+
+/** 冲突面板展示的条目：从某行点进来时只看相关的 */
+const confPathItems = computed(() => {
+  const all = conflicts.value?.pathLevel.items ?? []
+  if (!confFocusMod.value) return all
+  return all.filter((c) => c.chain.some((m) => m.modId === confFocusMod.value))
 })
 
 const treeShown = computed(() => {
@@ -293,9 +323,19 @@ onMounted(async () => {
   window.addEventListener('resize', () => {
     if (rowsEl.value) viewH.value = rowsEl.value.clientHeight
   })
-  // 冲突数据先拉一次：文件树要靠它把"被覆盖的文件"标出来
-  void store.conflicts().then((c) => (conflicts.value = c)).catch(() => {})
+
 })
+
+// 冲突数据懒加载：列表内容真的变了才拉（防抖），不再一进页面就查全库
+watch(
+  () =>
+    store.items
+      .map((m) => `${m.id}:${m.overwrites}:${m.overwrittenBy}:${m.enabled}:${m.priority}`)
+      .join(','),
+  (sig) => {
+    if (sig) scheduleConflictsRefresh()
+  }
+)
 
 watch(selectedId, (id) => {
   if (!id) {
@@ -303,6 +343,7 @@ watch(selectedId, (id) => {
     return
   }
   void loadTree(id)
+  if (!conflicts.value) scheduleConflictsRefresh()
   void store
     .requireList(id)
     .then((r) => (requires.value = r))
@@ -574,7 +615,13 @@ async function commitPrio(it: ModRow) {
       store.flash('error', `顺序已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
       return
     }
-    store.flash('info', `「${it.name}」的优先级设为 ${r.priority}`)
+    store.flash('info', `「${it.name}」的优先级设为 ${r.priority}`, {
+      label: '撤销',
+      run: async () => {
+        await store.setPriority(it.id, it.priority)
+        store.flash('info', `已撤销：优先级恢复为 ${it.priority}`)
+      },
+    })
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -648,7 +695,17 @@ async function toggle(it: ModRow) {
     }
     const d = r.sync.detail
     const delta = d ? `（+${d.added} / -${d.removed} 个文件）` : ''
-    store.flash('info', next ? `已启用并写入游戏目录${delta}` : `已停用并从游戏目录移除${delta}`)
+    store.flash(
+      'info',
+      next ? `已启用并写入游戏目录${delta}` : `已停用并从游戏目录移除${delta}`,
+      {
+        label: '撤销',
+        run: async () => {
+          await store.setEnabled(it.id, !next)
+          store.flash('info', `已撤销：${it.name} 恢复${next ? '停用' : '启用'}`)
+        },
+      }
+    )
     // 启用后顺手检查依赖：缺前置时进游戏才崩，代价太大
     if (next) {
       const chk = await store.checkRequires().catch(() => null)
@@ -760,11 +817,17 @@ async function confirmInstallAll() {
   const list = pendingChecked.value
   if (!list.length) return
   installingAll.value = true
+  installCancel.value = false
+  installDone.value = 0
   let ok = 0
   let fail = 0
   let lastId = ''
   try {
     for (const [i, item] of list.entries()) {
+      if (installCancel.value) {
+        store.flash('error', `已取消安装 · 已完成 ${ok} 个，剩余 ${list.length - ok} 个未装`)
+        break
+      }
       installingText.value = `安装中 ${i + 1}/${list.length} · ${item.name}`
       try {
         const r = await store.installZip(
@@ -775,6 +838,7 @@ async function confirmInstallAll() {
         )
         lastId = r.id
         ok++
+        installDone.value = ok
       } catch {
         fail++
       }
@@ -802,6 +866,7 @@ async function confirmInstallAll() {
   } finally {
     installingAll.value = false
     installingText.value = ''
+    installCancel.value = false
   }
 }
 
@@ -852,7 +917,14 @@ async function bulkToggle(enabled: boolean) {
       const d = r.sync.detail
       store.flash(
         'info',
-        `已${enabled ? '启用' : '停用'} ${r.affected} 个 MOD${d ? `（+${d.added} / -${d.removed} 文件）` : ''}`
+        `已${enabled ? '启用' : '停用'} ${r.affected} 个 MOD${d ? `（+${d.added} / -${d.removed} 文件）` : ''}`,
+        {
+          label: '撤销',
+          run: async () => {
+            await store.bulkSetEnabled(picked.value, !enabled)
+            store.flash('info', `已撤销：这 ${r.affected} 个 MOD 恢复${enabled ? '停用' : '启用'}`)
+          },
+        }
       )
     }
   } catch (e) {
@@ -862,9 +934,25 @@ async function bulkToggle(enabled: boolean) {
 
 async function bulkApplyCategory() {
   if (!picked.value.length) return
+  // 先记下每个人原来的分类，撤销时才能放回原处（而不是全丢到未分类）
+  const prev = picked.value
+    .map((id) => ({ id, cat: store.items.find((x) => x.id === id)?.categoryId ?? null }))
+    .filter((x) => store.items.some((m) => m.id === x.id))
+  const target = bulkCat.value || null
   try {
-    const r = await store.bulkSetCategory(picked.value, bulkCat.value || null)
-    store.flash('info', `已把 ${r.affected} 个 MOD 归到${bulkCat.value ? '指定分类' : '未分类'}`)
+    const r = await store.bulkSetCategory(picked.value, target)
+    store.flash('info', `已把 ${r.affected} 个 MOD 归到${target ? '指定分类' : '未分类'}`, {
+      label: '撤销',
+      run: async () => {
+        const byCat = new Map<string | null, string[]>()
+        for (const p of prev) {
+          const k = p.cat
+          byCat.set(k, [...(byCat.get(k) ?? []), p.id])
+        }
+        for (const [cat, ids] of byCat) await store.bulkSetCategory(ids, cat)
+        store.flash('info', '已撤销归类')
+      },
+    })
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -872,9 +960,29 @@ async function bulkApplyCategory() {
 
 async function bulkApplyGroup() {
   if (!picked.value.length || !bulkGroup.value) return
+  const groupId = bulkGroup.value
+  const groupName = store.tags.find((t) => t.id === groupId)?.name ?? '该组'
+  // 只把原来不在组里的记下来，撤销时只移这些（别把原本就在组里的踢出去）
+  const added = picked.value.filter((id) => {
+    const it = store.items.find((x) => x.id === id)
+    return it && !it.tags.some((t) => t.id === groupId)
+  })
   try {
-    const r = await store.bulkAddGroup(picked.value, bulkGroup.value)
-    store.flash('info', `已把 ${r.affected} 个 MOD 加进该组`)
+    const r = await store.bulkAddGroup(picked.value, groupId)
+    store.flash('info', `已把 ${r.affected} 个 MOD 加进「${groupName}」`, {
+      label: '撤销',
+      run: async () => {
+        for (const id of added) {
+          const it = store.items.find((x) => x.id === id)
+          if (!it) continue
+          await store.setModTags(
+            id,
+            it.tags.map((t) => t.id).filter((t) => t !== groupId)
+          )
+        }
+        store.flash('info', `已撤销：从「${groupName}」移出`)
+      },
+    })
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -889,6 +997,7 @@ function jumpToConflict(rel: string, modId: string) {
   selectedId.value = modId
   treeQ.value = rel
   treeFocus.value = rel
+  treeOpen.value = true
   store.flash('info', `已定位到 ${rel}`)
 }
 
@@ -1070,6 +1179,21 @@ function openNxm(url = '') {
   nxmUrl.value = url
   nxmError.value = ''
   nxmOpen.value = true
+  // 刚从网页复制了链接的话直接读剪贴板填上（读不到就算了，不打扰）
+  if (!url) {
+    void navigator.clipboard
+      ?.readText?.()
+      .then((t) => {
+        const v = (t ?? '').trim()
+        if (!nxmUrl.value && v.startsWith('nxm://')) nxmUrl.value = v
+      })
+      .catch(() => {})
+  }
+}
+
+/** N 网游戏页（引导用户去点 Mod Manager Download） */
+function nexusPageOf(game: string) {
+  return `https://www.nexusmods.com/${game || store.settings?.gameId || ''}/mods`
 }
 
 /** 拿 nxm 链接换文件：下载完直接进安装队列（不跳步骤） */
@@ -1236,7 +1360,8 @@ async function removeProfile(id: string) {
   }
 }
 
-async function openConflicts() {
+async function openConflicts(modId = '') {
+  confFocusMod.value = modId
   conflictsOpen.value = true
   try {
     conflicts.value = await store.conflicts()
@@ -1244,6 +1369,27 @@ async function openConflicts() {
     store.flash('error', String(e))
     conflictsOpen.value = false
   }
+}
+
+/** 依赖 pill 点击：跳到库里那个 MOD */
+function jumpToModByName(name: string) {
+  const hit = store.items.find((m) => m.name.toLowerCase() === name.toLowerCase())
+  if (!hit) return
+  selMode.value = false
+  selectedId.value = hit.id
+  treeQ.value = ''
+}
+
+/** 冲突数据刷新（防抖）：改动后自动更新角标与文件树标记 */
+let confTimer: ReturnType<typeof setTimeout> | null = null
+function scheduleConflictsRefresh() {
+  if (confTimer) clearTimeout(confTimer)
+  confTimer = setTimeout(() => {
+    void store
+      .conflicts()
+      .then((c) => (conflicts.value = c))
+      .catch(() => {})
+  }, 350)
 }
 
 async function loadTree(id: string) {
@@ -1297,9 +1443,8 @@ function kb(n: number): string {
       @back="router.push('/mods?stay=1')"
     >
       <template #actions>
-        <button class="btn ghost" type="button" @click="openSettings">设置</button>
         <button class="btn ghost" type="button" @click="openCenter">部署中心</button>
-        <button class="btn ghost" type="button" @click="openConflicts">
+        <button class="btn ghost" type="button" @click="openConflicts()">
           冲突
           <span v-if="conflicts?.pathLevel.total" class="badge-dot">{{ conflicts.pathLevel.total }}</span>
         </button>
@@ -1311,18 +1456,46 @@ function kb(n: number): string {
         >
           安装 MOD
         </button>
-        <button class="btn ghost" type="button" title="从 N 网链接下载（nxm://）" @click="openNxm()">
-          N 网
-        </button>
-        <button
-          class="btn ghost"
-          :class="{ on: selMode }"
-          type="button"
-          title="多选后批量启用/停用/归类/加组"
-          @click="selMode ? exitSelMode() : enterSelMode()"
-        >
-          {{ selMode ? '退出多选' : '多选' }}
-        </button>
+        <div class="more-wrap">
+          <button
+            class="btn ghost"
+            :class="{ on: moreOpen || selMode }"
+            type="button"
+            aria-label="更多操作"
+            :aria-expanded="moreOpen"
+            @click="moreOpen = !moreOpen"
+          >
+            {{ selMode ? '更多（多选中）' : '更多' }} ▾
+          </button>
+          <div v-if="moreOpen" class="more-mask" @click="moreOpen = false" />
+          <div v-if="moreOpen" class="more-menu" role="menu">
+            <button
+              class="ctx-item"
+              type="button"
+              role="menuitem"
+              @click="moreOpen = false; openNxm()"
+            >
+              从 N 网链接下载…
+            </button>
+            <button
+              class="ctx-item"
+              type="button"
+              role="menuitem"
+              @click="moreOpen = false; selMode ? exitSelMode() : enterSelMode()"
+            >
+              {{ selMode ? '退出多选' : '多选（批量操作）' }}
+            </button>
+            <div class="ctx-sep" />
+            <button
+              class="ctx-item"
+              type="button"
+              role="menuitem"
+              @click="moreOpen = false; openSettings()"
+            >
+              设置
+            </button>
+          </div>
+        </div>
         <div class="deploy-wrap">
           <button class="btn primary" type="button" :disabled="deploying" @click="doDeploy">
             {{ deploying ? `部署中 ${deployPct}%` : '部署' }}
@@ -1353,6 +1526,14 @@ function kb(n: number): string {
       </span>
       <template v-if="store.notice">
         <span class="note" :class="store.noticeTone">{{ store.notice }}</span>
+        <button
+          v-if="store.noticeUndo"
+          class="undo-btn"
+          type="button"
+          @click="store.runUndo()"
+        >
+          {{ store.noticeUndo.label }}
+        </button>
         <button class="bar-x" type="button" @click="store.clearNotice()">✕</button>
       </template>
     </div>
@@ -1499,12 +1680,34 @@ function kb(n: number): string {
           <span class="col-down" title="更靠后（数值 +）">下移</span>
           <span class="col-on" title="启用 / 停用">启用</span>
         </div>
+        <!-- 空态分场景：库空 / 搜索无结果 / 标签筛选空 / 分类空 说的是四件事 -->
         <div v-if="!filtered.length" class="empty">
-          这个分类下还没有 MOD。
-          <p class="empty-sub">
-            点右上角「安装 MOD」一次导入多个压缩包（zip / 7z，也可以直接拖进窗口），
-            或从 N 网链接安装。装完会自动部署，省一步。
-          </p>
+          <template v-if="!store.items.length">
+            还没有 MOD。
+            <p class="empty-sub">
+              点右上角「安装 MOD」一次导入多个压缩包（zip / 7z，也可以直接拖进窗口），
+              或从 N 网链接安装。装完会自动部署，省一步。
+            </p>
+          </template>
+          <template v-else-if="q.trim()">
+            没有匹配「{{ q.trim() }}」的 MOD
+            <p class="empty-sub">
+              搜索会查名字、作者与备注。共 {{ store.items.length }} 个 MOD，
+              <button class="link" type="button" @click="q = ''">清空搜索</button>
+            </p>
+          </template>
+          <template v-else-if="tagFilter">
+            这个 MOD 组里还没有 MOD
+            <p class="empty-sub">
+              在详情里点组标签可以把 MOD 加进组，或用「多选 → 加入组」批量加。
+            </p>
+          </template>
+          <template v-else>
+            这个分类下还没有 MOD
+            <p class="empty-sub">
+              把 MOD 拖到左侧分类上即可归类，或在详情里改分类。
+            </p>
+          </template>
         </div>
         <div
           ref="rowsEl"
@@ -1584,8 +1787,16 @@ function kb(n: number): string {
             {{ store.categories.find((c) => c.id === it.categoryId)?.name ?? '未分类' }}
           </span>
           <span class="col-conf">
-            <span v-if="it.overwrites" class="pill warn">覆盖 {{ it.overwrites }}</span>
-            <span v-if="it.overwrittenBy" class="pill danger">被覆盖 {{ it.overwrittenBy }}</span>
+            <button
+              v-if="it.overwrites || it.overwrittenBy"
+              class="conf-btn"
+              type="button"
+              title="查看与这个 MOD 相关的冲突"
+              @click.stop="openConflicts(it.id)"
+            >
+              <span v-if="it.overwrites" class="pill warn">覆盖 {{ it.overwrites }}</span>
+              <span v-if="it.overwrittenBy" class="pill danger">被覆盖 {{ it.overwrittenBy }}</span>
+            </button>
             <span v-if="!it.overwrites && !it.overwrittenBy" class="muted">—</span>
             <span
               v-if="
@@ -1624,7 +1835,17 @@ function kb(n: number): string {
 
       <!-- 右：详情 -->
       <aside class="detail-pane">
-        <template v-if="selected">
+        <div v-if="selMode" class="d-pick">
+          <div class="d-empty-title">多选模式 · 已选 {{ picked.length }} 个</div>
+          <p class="d-empty-sub">
+            勾选左侧行（Shift 可连选），用列表上方的批量条统一操作：启用 / 停用 / 归类 / 加入组。
+          </p>
+          <div class="d-pick-stat">
+            启用 {{ pickedOn }} · 停用 {{ picked.length - pickedOn }}
+          </div>
+          <button class="mini" type="button" @click="exitSelMode">退出多选</button>
+        </div>
+        <template v-else-if="selected">
           <div class="d-title">
             {{ selected.name }}
             <button class="mini" type="button" title="改版本/作者/来源/备注" @click="openEdit">
@@ -1684,19 +1905,70 @@ function kb(n: number): string {
           <p class="d-hint">
             数值越小越优先（赛博朋克 2077 里先加载者胜）。可以填任意整数，也允许重复——重复时按名字排。
           </p>
+          <template v-if="selected.empty">
+            <div class="d-hint">空占位：不部署任何文件，用来占住优先级挡位或给手改文件留容器。</div>
+          </template>
+          <template v-else>
+            <div class="d-tree-head">
+              <button
+                class="tree-toggle"
+                type="button"
+                :aria-expanded="treeOpen"
+                @click="treeOpen = !treeOpen"
+              >
+                {{ treeOpen ? '▾' : '▸' }} 文件 · {{ selectedFileCount }}
+                <span v-if="conflictInSel" class="tree-legend">含冲突 {{ conflictInSel }}</span>
+              </button>
+              <input
+                v-if="treeOpen"
+                v-model="treeQ"
+                class="tree-q"
+                type="search"
+                placeholder="筛路径"
+                spellcheck="false"
+              />
+            </div>
+            <template v-if="treeOpen">
+              <div class="tree mono">
+                <div
+                  v-for="f in treeShown"
+                  :key="f.rel"
+                  class="tree-row"
+                  :class="{ hit: f.rel === treeFocus, conf: conflictedRels.has(f.rel) }"
+                  :title="conflictedRels.has(f.rel) ? '这个文件有别的 MOD 也提供（存在覆盖）' : f.rel"
+                >
+                  <span class="tree-rel">{{ f.rel }}</span>
+                  <span class="tree-size">{{ kb(f.size) }}</span>
+                </div>
+                <div v-if="!treeShown.length && treeQ" class="tree-more">没匹配到文件</div>
+                <div v-else-if="!tree.length" class="tree-more">（正在读取…）</div>
+              </div>
+              <p v-if="conflictInSel" class="tree-legend-line">
+                橙色路径 = 有别的 MOD 也提供同一个文件（会互相覆盖）
+              </p>
+            </template>
+          </template>
           <div class="d-row">
             <span class="k">依赖</span>
             <span class="v wrap">
               <span v-if="!requires.length" class="muted nowrap">未声明</span>
-              <span
+              <button
                 v-for="r in requires"
                 :key="r.name"
-                class="pill"
+                class="pill req-pill"
                 :class="{ danger: r.inLibrary && !r.enabled, warn: !r.inLibrary }"
-                :title="r.inLibrary ? (r.enabled ? '已装且启用' : '已装但被停用') : '库里没有（可能是框架或手动安装）'"
+                type="button"
+                :title="
+                  r.inLibrary
+                    ? r.enabled
+                      ? '已装且启用 · 点一下跳到它'
+                      : '已装但被停用 · 点一下跳到它'
+                    : '库里没有（可能是框架或手动安装）'
+                "
+                @click="r.inLibrary && jumpToModByName(r.name)"
               >
                 {{ r.name }}
-              </span>
+              </button>
               <button class="mini" type="button" @click="openRequire">设置…</button>
             </span>
           </div>
@@ -1741,35 +2013,6 @@ function kb(n: number): string {
           </div>
 
 
-          <template v-if="selected.empty">
-            <div class="d-hint">空占位：不部署任何文件，用来占住优先级挡位或给手改文件留容器。</div>
-          </template>
-          <template v-else>
-            <div class="d-sub">
-              文件 · {{ selectedFileCount }}
-              <input
-                v-model="treeQ"
-                class="tree-q"
-                type="search"
-                placeholder="筛路径"
-                spellcheck="false"
-              />
-            </div>
-            <div class="tree mono">
-              <div
-                v-for="f in treeShown"
-                :key="f.rel"
-                class="tree-row"
-                :class="{ hit: f.rel === treeFocus, conf: conflictedRels.has(f.rel) }"
-                :title="conflictedRels.has(f.rel) ? '这个文件有别的 MOD 也提供（存在覆盖）' : f.rel"
-              >
-                <span class="tree-rel">{{ f.rel }}</span>
-                <span class="tree-size">{{ kb(f.size) }}</span>
-              </div>
-              <div v-if="!treeShown.length && treeQ" class="tree-more">没匹配到文件</div>
-              <div v-else-if="!tree.length" class="tree-more">（正在读取…）</div>
-            </div>
-          </template>
           <div class="d-foot">
             <button v-if="selected.empty" class="mini wide" type="button" @click="selected && remove(selected)">
               删除
@@ -2064,29 +2307,60 @@ function kb(n: number): string {
 
     <!-- 部署中心：加载顺序 / 前置体检 / Profile -->
         <Modal :open="centerOpen" wide @close="centerOpen = false" title="部署中心">
-      <div class="center-actions">
-        <button class="btn ghost sm" type="button" :disabled="deploying" @click="doDeploy">重新部署</button>
-        <button class="btn ghost sm" type="button" @click="doUndeploy">清除部署</button>
-        <button class="btn ghost sm" type="button" @click="checkDrift">检查漂移</button>
-        <span class="center-sep" />
-        <button class="btn ghost sm" type="button" :disabled="scanBusy" @click="runRescan(false)">
-          {{ scanBusy ? '重扫中…' : '重扫磁盘' }}
+      <div class="center-tabs" role="tablist">
+        <button
+          class="ctab"
+          :class="{ on: centerTab === 'deploy' }"
+          role="tab"
+          type="button"
+          @click="centerTab = 'deploy'"
+        >
+          部署
         </button>
-        <button class="btn ghost sm" type="button" @click="exportManifest">导出清单</button>
-        <button class="btn ghost sm" type="button" @click="importManifest">导入清单</button>
-        <span class="center-sep" />
-        <button class="btn ghost sm" type="button" @click="runRequireCheck">依赖体检</button>
-        <button class="btn ghost sm" type="button" :disabled="updBusy" @click="runUpdateCheck">
-          {{ updBusy ? '检查中…' : '检查更新' }}
+        <button
+          class="ctab"
+          :class="{ on: centerTab === 'maint' }"
+          role="tab"
+          type="button"
+          @click="centerTab = 'maint'"
+        >
+          库维护
         </button>
-        <span class="center-sep" />
-        <button class="btn ghost sm" type="button" @click="openHistory">部署历史</button>
-        <button class="btn ghost sm" type="button" @click="openDuplicates">重复检测</button>
-        <span class="muted" v-if="drift">
-          {{ drift.drifted ? `漂移 ${drift.drifted}` : '无漂移' }} · 正常 {{ drift.ok }}
-        </span>
       </div>
+
+      <template v-if="centerTab === 'deploy'">
+        <div class="center-actions">
+          <button class="btn ghost sm" type="button" :disabled="deploying" @click="doDeploy">重新部署</button>
+          <button class="btn ghost sm" type="button" @click="doUndeploy">清除部署</button>
+          <button class="btn ghost sm" type="button" @click="checkDrift">检查漂移</button>
+          <button class="btn ghost sm" type="button" @click="openHistory">部署历史</button>
+          <span class="muted" v-if="drift">
+            {{ drift.drifted ? `漂移 ${drift.drifted}` : '无漂移' }} · 正常 {{ drift.ok }}
+          </span>
+        </div>
+      </template>
+
+      <template v-else>
+        <div class="center-actions">
+          <button class="btn ghost sm" type="button" :disabled="scanBusy" @click="runRescan(false)">
+            {{ scanBusy ? '重扫中…' : '重扫磁盘' }}
+          </button>
+          <button class="btn ghost sm" type="button" @click="exportManifest">导出清单</button>
+          <button class="btn ghost sm" type="button" @click="importManifest">导入清单</button>
+          <span class="center-sep" />
+          <button class="btn ghost sm" type="button" @click="runRequireCheck">依赖体检</button>
+          <button class="btn ghost sm" type="button" :disabled="updBusy" @click="runUpdateCheck">
+            {{ updBusy ? '检查中…' : '检查更新' }}
+          </button>
+          <button class="btn ghost sm" type="button" @click="openDuplicates">重复检测</button>
+        </div>
+        <p class="dlg-hint">
+          重扫：对账磁盘与库；清单：导出/导入配置（不含文件本体）；
+          依赖体检与检查更新：只读检查，不改动任何东西；重复检测：找出内容相同的 MOD。
+        </p>
+      </template>
       
+      <template v-if="centerTab === 'deploy'">
       <div class="center-block">
         <div class="block-title">前置框架</div>
         <div class="fw-grid">
@@ -2146,18 +2420,28 @@ function kb(n: number): string {
         </div>
         <div v-if="!(profiles?.length)" class="tree-more">还没有 Profile</div>
       </div>
-      
-      
+      </template>
+
       <template #foot><button class="btn ghost" type="button" @click="centerOpen = false">关闭</button>
         </template>
     </Modal>
 
     <!-- 从 N 网链接安装：粘贴 nxm:// 或由浏览器协议处理器带进来 -->
         <Modal :open="nxmOpen" @close="nxmOpen = false" title="从 N 网下载">
-      <p class="dlg-hint">
-        在 N 网页面点「Mod Manager Download」，把弹出的
-        <code class="mono">nxm://…</code> 链接粘到下面。下载完会自动进安装队列。
-      </p>
+      <ol class="nxm-steps">
+        <li>
+          打开 N 网页面，找到想装的 MOD
+          <button
+            class="link"
+            type="button"
+            @click="openUrl(nexusPageOf(store.settings?.gameId ?? ''))"
+          >
+            打开 N 网 ↗
+          </button>
+        </li>
+        <li>点「Mod Manager Download」（免费账号即可）</li>
+        <li>浏览器把 <code class="mono">nxm://…</code> 交给本应用，或把链接粘到下面</li>
+      </ol>
       <textarea
         v-model="nxmUrl"
         class="nxm-input"
@@ -2166,7 +2450,9 @@ function kb(n: number): string {
         placeholder="nxm://cyberpunk2077/mods/107/files/3231?key=…&expires=…"
       />
       <p v-if="!store.nexus.hasKey" class="warn-line">
-        还没填 API key —— 到「设置 → N 网」填一个（免费账号也有）。
+        还没填 API key ——
+        <button class="link" type="button" @click="nxmOpen = false; openSettings()">去设置里填</button>
+        （免费账号也有）。
       </p>
       <p v-if="nxmError" class="warn-line">{{ nxmError }}</p>
       <p class="dlg-hint">
@@ -2235,7 +2521,26 @@ function kb(n: number): string {
       
       
       <template #foot><span v-if="installingText" class="muted">{{ installingText }}</span>
-        <button class="btn ghost" type="button" :disabled="installingAll" @click="closeInstall">取消</button>
+        <div
+          v-if="installingAll && pendingChecked.length"
+          class="inst-bar"
+          :title="`${installDone} / ${pendingChecked.length} 个已装`"
+        >
+          <span
+            class="inst-fill"
+            :style="{ width: Math.round((installDone / pendingChecked.length) * 100) + '%' }"
+          />
+        </div>
+        <button
+          v-if="installingAll"
+          class="btn ghost"
+          type="button"
+          :disabled="installCancel"
+          @click="installCancel = true"
+        >
+          {{ installCancel ? '正在停止…' : '取消安装' }}
+        </button>
+        <button v-else class="btn ghost" type="button" @click="closeInstall">取消</button>
         <button
           class="btn primary"
           type="button"
@@ -2267,9 +2572,13 @@ function kb(n: number): string {
       
       <div class="conf-list">
         <div class="conf-title">同路径文件（两边都部署到同一路径，靠前的胜）</div>
-        <div v-if="!conflicts?.pathLevel.items.length" class="tree-more">没有此类冲突</div>
+        <div v-if="confFocusMod" class="conf-focus">
+          只看与「{{ store.items.find((m) => m.id === confFocusMod)?.name ?? '该 MOD' }}」相关的冲突
+          <button class="link" type="button" @click="confFocusMod = ''">显示全部</button>
+        </div>
+        <div v-if="!confPathItems.length" class="tree-more">没有此类冲突</div>
         <div
-          v-for="c in conflicts?.pathLevel.items ?? []"
+          v-for="c in confPathItems"
           :key="c.rel"
           class="conf-row jump"
           title="点一下：跳到赢家并定位这个文件"
@@ -2365,6 +2674,182 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.d-pick {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 4px;
+}
+.d-pick-stat {
+  font-size: 11px;
+  color: var(--ck-on-surface-2);
+}
+.d-tree-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0 6px;
+}
+.tree-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  font-size: 11px;
+  color: var(--ck-on-surface-2);
+  cursor: pointer;
+}
+.tree-toggle:hover {
+  color: var(--ck-on-surface);
+}
+.tree-legend {
+  font-size: 10px;
+  color: var(--ck-warning);
+  border: 1px solid color-mix(in srgb, var(--ck-warning) 45%, transparent);
+  border-radius: 999px;
+  padding: 0 6px;
+}
+.tree-legend-line {
+  margin: 4px 0 0;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.conf-focus {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  border-radius: var(--ck-radius-s);
+  background: var(--ck-accent-soft);
+  font-size: 10px;
+  color: var(--ck-on-surface-2);
+}
+.conf-btn {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  border-radius: var(--ck-radius-s);
+}
+.conf-btn:hover {
+  outline: 1px solid var(--ck-accent);
+  outline-offset: 1px;
+}
+.req-pill {
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  cursor: pointer;
+  font-size: 10px;
+}
+.req-pill:hover {
+  border-color: var(--ck-accent);
+}
+.inst-bar {
+  width: 96px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--ck-panel-sunken);
+  overflow: hidden;
+}
+.inst-fill {
+  display: block;
+  height: 100%;
+  background: var(--ck-accent);
+  transition: width 0.2s linear;
+}
+.nxm-steps {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  font-size: 11px;
+  line-height: 1.9;
+  color: var(--ck-on-surface-2);
+}
+.nxm-steps .link,
+.warn-line .link {
+  border: none;
+  background: transparent;
+  color: var(--ck-accent);
+  font-size: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  text-decoration: underline;
+}
+
+.more-wrap {
+  position: relative;
+}
+.more-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+}
+.more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 31;
+  min-width: 168px;
+  padding: 4px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line-strong);
+  background: var(--ck-panel);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+}
+.center-tabs {
+  display: flex;
+  gap: 2px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--ck-line);
+}
+.ctab {
+  border: none;
+  background: transparent;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--ck-on-surface-3);
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.ctab.on {
+  color: var(--ck-on-surface);
+  border-bottom-color: var(--ck-accent);
+}
+
+.undo-btn {
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  font-size: 10px;
+  border-radius: var(--ck-radius-s);
+  border: 1px solid var(--ck-accent);
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+  cursor: pointer;
+}
+.undo-btn:hover {
+  filter: brightness(1.08);
+}
+.empty .link {
+  border: none;
+  background: transparent;
+  color: var(--ck-accent);
+  font-size: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  text-decoration: underline;
+}
+
 .req-input {
   width: 100%;
   padding: 8px;
