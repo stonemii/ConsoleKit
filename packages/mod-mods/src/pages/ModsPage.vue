@@ -124,7 +124,23 @@ async function openDuplicates() {
 /** 依赖声明 */
 const requires = ref<Array<{ name: string; inLibrary: boolean; enabled: boolean }>>([])
 const reqOpen = ref(false)
-const reqDraft = ref('')
+/** 依赖选择：库里勾选的 + 历史遗留的"库里没有"的名字（只可移除，不可新增） */
+const reqQ = ref('')
+const reqPicked = ref<string[]>([])
+const reqExternal = ref<string[]>([])
+/** 依赖候选：当前库里除自己外的 MOD，按搜索词过滤（名字/作者） */
+const reqCandidates = computed(() => {
+  const self = selected.value?.id ?? ''
+  const kw = reqQ.value.trim().toLowerCase()
+  return store.items
+    .filter((m) => m.id !== self)
+    .filter(
+      (m) =>
+        !kw ||
+        m.name.toLowerCase().includes(kw) ||
+        (m.author ?? '').toLowerCase().includes(kw)
+    )
+})
 /** 依赖体检 / 更新检查结果 */
 const reqIssues = ref<Awaited<ReturnType<typeof store.checkRequires>> | null>(null)
 const reqIssueOpen = ref(false)
@@ -1004,17 +1020,28 @@ function jumpToConflict(rel: string, modId: string) {
 async function openRequire() {
   const it = selected.value
   if (!it) return
-  reqDraft.value = requires.value.map((r) => r.name).join('\n')
+  // 拆成两类：库里有的按勾选回显；库里没有的（老数据/手动写的）单独列，只能移除
+  const inLib = requires.value.filter((r) => r.inLibrary).map((r) => r.name)
+  reqPicked.value = inLib
+  reqExternal.value = requires.value.filter((r) => !r.inLibrary).map((r) => r.name)
+  reqQ.value = ''
   reqOpen.value = true
+}
+
+function toggleReqPick(name: string) {
+  reqPicked.value = reqPicked.value.some((x) => x.toLowerCase() === name.toLowerCase())
+    ? reqPicked.value.filter((x) => x.toLowerCase() !== name.toLowerCase())
+    : [...reqPicked.value, name]
 }
 
 async function saveRequire() {
   const it = selected.value
   if (!it) return
-  const names = reqDraft.value
-    .split('\n')
-    .map((x) => x.trim())
-    .filter(Boolean)
+  // 保存顺序：先库里勾选的（按库里顺序），再遗留的外部名字
+  const pickedNames = store.items
+    .filter((m) => reqPicked.value.some((p) => p.toLowerCase() === m.name.toLowerCase()))
+    .map((m) => m.name)
+  const names = [...pickedNames, ...reqExternal.value]
   try {
     await store.requireSet(it.id, names)
     requires.value = await store.requireList(it.id)
@@ -2150,19 +2177,58 @@ function kb(n: number): string {
       </template>
     </Modal>
 
-    <!-- 依赖声明 -->
-    <Modal :open="reqOpen" title="依赖（每行一个）" @close="reqOpen = false">
+    <!-- 依赖声明：从库里勾选，可搜索 -->
+    <Modal :open="reqOpen" title="选择依赖" @close="reqOpen = false">
       <p class="dlg-hint">
-        填 MOD 的名字。库里有就自动校验启用状态；库里没有也不算错——可能是框架或手动装的前置。
+        从当前 MOD 库里勾选前置。启用时若它们没装或被停用会提示。
       </p>
-      <textarea
-        v-model="reqDraft"
-        class="req-input"
-        rows="6"
+      <input
+        v-model="reqQ"
+        class="req-search"
+        type="search"
+        placeholder="搜名字 / 作者"
         spellcheck="false"
-        placeholder="Cyber Engine Tweaks&#10;redscript&#10;某个前置 MOD 的名字"
       />
+      <div class="req-list">
+        <div v-if="reqExternal.length" class="req-ext">
+          <div class="tree-more">库里已找不到（保留原样，可点 ✕ 去掉）：</div>
+          <button
+            v-for="n in reqExternal"
+            :key="n"
+            class="pill req-pill warn"
+            type="button"
+            title="点一下移除"
+            @click="reqExternal = reqExternal.filter((x) => x !== n)"
+          >
+            {{ n }} ✕
+          </button>
+        </div>
+        <div v-if="!store.items.length" class="tree-more">库里还没有 MOD，没有可选的前置</div>
+        <div v-else-if="!reqCandidates.length" class="tree-more">没有匹配的 MOD</div>
+        <button
+          v-for="m in reqCandidates"
+          :key="m.id"
+          class="req-row"
+          :class="{ on: reqPicked.some((p) => p.toLowerCase() === m.name.toLowerCase()) }"
+          type="button"
+          :aria-pressed="reqPicked.some((p) => p.toLowerCase() === m.name.toLowerCase())"
+          @click="toggleReqPick(m.name)"
+        >
+          <span
+            class="pick"
+            :class="{ on: reqPicked.some((p) => p.toLowerCase() === m.name.toLowerCase()) }"
+            >{{
+              reqPicked.some((p) => p.toLowerCase() === m.name.toLowerCase()) ? '✓' : ''
+            }}</span
+          >
+          <span class="req-name">{{ m.name }}</span>
+          <span class="req-state" :class="{ off: !m.enabled }">{{
+            m.enabled ? '启用中' : '已停用'
+          }}</span>
+        </button>
+      </div>
       <template #foot>
+        <span class="req-count">已选 {{ reqPicked.length + reqExternal.length }} 个</span>
         <button class="btn ghost" type="button" @click="reqOpen = false">取消</button>
         <button class="btn primary" type="button" @click="saveRequire">保存</button>
       </template>
@@ -2674,6 +2740,74 @@ function kb(n: number): string {
 </template>
 
 <style scoped>
+.req-search {
+  width: 100%;
+  height: 28px;
+  padding: 0 9px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  outline: none;
+}
+.req-search:focus {
+  border-color: var(--ck-accent);
+}
+.req-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.req-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--ck-radius-m);
+  background: transparent;
+  color: var(--ck-on-surface);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.req-row:hover {
+  background: var(--ck-panel-sunken);
+}
+.req-row.on {
+  background: var(--ck-accent-soft);
+  border-color: color-mix(in srgb, var(--ck-accent) 45%, transparent);
+}
+.req-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.req-state {
+  font-size: 10px;
+  color: var(--ck-success);
+}
+.req-state.off {
+  color: var(--ck-on-surface-3);
+}
+.req-ext {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.req-count {
+  margin-right: auto;
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+}
+
 .d-pick {
   display: flex;
   flex-direction: column;
