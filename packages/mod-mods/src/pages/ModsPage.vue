@@ -5,7 +5,7 @@
  * 优先级语义与引擎一致：**数字小 = 靠前 = 优先**（CP2077 先加载者胜）。
  * 安装 → 部署 → 冲突 → 卸载都走同一份「部署计划」，UI 里的覆盖计数与冲突数不是估的。
  */
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ConfirmDialog, Modal, PageHeader, Skeleton } from '@ck/ui'
 import {
@@ -128,6 +128,32 @@ const reqOpen = ref(false)
 const reqQ = ref('')
 const reqPicked = ref<string[]>([])
 const reqExternal = ref<string[]>([])
+/** 下拉面板状态与定位（fixed 定位，避免被弹窗 body 裁掉） */
+const reqDropOpen = ref(false)
+const reqAnchor = ref<{ left: number; top: number; width: number } | null>(null)
+const reqSearchEl = ref<HTMLInputElement | null>(null)
+
+function isReqPicked(name: string): boolean {
+  return reqPicked.value.some((p) => p.toLowerCase() === name.toLowerCase())
+}
+
+async function toggleReqDrop(e: MouseEvent) {
+  if (reqDropOpen.value) {
+    reqDropOpen.value = false
+    return
+  }
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  reqAnchor.value = { left: r.left, top: r.bottom + 4, width: Math.max(r.width, 260) }
+  reqQ.value = ''
+  reqDropOpen.value = true
+  await nextTick()
+  reqSearchEl.value?.focus()
+}
+
+function closeRequire() {
+  reqDropOpen.value = false
+  reqOpen.value = false
+}
 /** 依赖候选：当前库里除自己外的 MOD，按搜索词过滤（名字/作者） */
 const reqCandidates = computed(() => {
   const self = selected.value?.id ?? ''
@@ -1025,6 +1051,7 @@ async function openRequire() {
   reqPicked.value = inLib
   reqExternal.value = requires.value.filter((r) => !r.inLibrary).map((r) => r.name)
   reqQ.value = ''
+  reqDropOpen.value = false
   reqOpen.value = true
 }
 
@@ -2177,59 +2204,96 @@ function kb(n: number): string {
       </template>
     </Modal>
 
-    <!-- 依赖声明：从库里勾选，可搜索 -->
-    <Modal :open="reqOpen" title="选择依赖" @close="reqOpen = false">
+    <!-- 依赖声明：下拉选择（可搜索、可多选） -->
+    <Modal :open="reqOpen" title="选择依赖" @close="closeRequire">
       <p class="dlg-hint">
-        从当前 MOD 库里勾选前置。启用时若它们没装或被停用会提示。
+        从当前 MOD 库里选择前置，可多选。启用时若它们没装或被停用会提示。
       </p>
-      <input
-        v-model="reqQ"
-        class="req-search"
-        type="search"
-        placeholder="搜名字 / 作者"
-        spellcheck="false"
-      />
-      <div class="req-list">
-        <div v-if="reqExternal.length" class="req-ext">
-          <div class="tree-more">库里已找不到（保留原样，可点 ✕ 去掉）：</div>
-          <button
-            v-for="n in reqExternal"
-            :key="n"
-            class="pill req-pill warn"
-            type="button"
-            title="点一下移除"
-            @click="reqExternal = reqExternal.filter((x) => x !== n)"
-          >
-            {{ n }} ✕
+      <div class="req-picked">
+        <span v-if="!reqPicked.length && !reqExternal.length" class="muted">还没选依赖</span>
+        <span v-for="n in reqPicked" :key="'p' + n" class="pill req-chip">
+          {{ n }}
+          <button class="chip-x" type="button" :aria-label="`移除 ${n}`" @click.stop="toggleReqPick(n)">
+            ✕
           </button>
-        </div>
-        <div v-if="!store.items.length" class="tree-more">库里还没有 MOD，没有可选的前置</div>
-        <div v-else-if="!reqCandidates.length" class="tree-more">没有匹配的 MOD</div>
-        <button
-          v-for="m in reqCandidates"
-          :key="m.id"
-          class="req-row"
-          :class="{ on: reqPicked.some((p) => p.toLowerCase() === m.name.toLowerCase()) }"
-          type="button"
-          :aria-pressed="reqPicked.some((p) => p.toLowerCase() === m.name.toLowerCase())"
-          @click="toggleReqPick(m.name)"
+        </span>
+        <span
+          v-for="n in reqExternal"
+          :key="'e' + n"
+          class="pill req-chip warn"
+          title="库里已找不到（历史遗留），点 ✕ 去掉"
         >
-          <span
-            class="pick"
-            :class="{ on: reqPicked.some((p) => p.toLowerCase() === m.name.toLowerCase()) }"
-            >{{
-              reqPicked.some((p) => p.toLowerCase() === m.name.toLowerCase()) ? '✓' : ''
-            }}</span
+          {{ n }}
+          <button
+            class="chip-x"
+            type="button"
+            :aria-label="`移除 ${n}`"
+            @click.stop="reqExternal = reqExternal.filter((x) => x !== n)"
           >
-          <span class="req-name">{{ m.name }}</span>
-          <span class="req-state" :class="{ off: !m.enabled }">{{
-            m.enabled ? '启用中' : '已停用'
-          }}</span>
-        </button>
+            ✕
+          </button>
+        </span>
       </div>
+      <button
+        class="req-trigger"
+        type="button"
+        aria-haspopup="listbox"
+        :aria-expanded="reqDropOpen"
+        @click="toggleReqDrop($event)"
+      >
+        <span>{{ reqPicked.length ? '继续添加…' : '选择 MOD…' }}</span>
+        <span class="req-caret">{{ reqDropOpen ? '▴' : '▾' }}</span>
+      </button>
+      <Teleport to="body">
+        <div v-if="reqDropOpen" class="req-mask" @click="reqDropOpen = false" />
+        <div
+          v-if="reqDropOpen && reqAnchor"
+          class="req-panel"
+          role="listbox"
+          aria-multiselectable="true"
+          aria-label="MOD 列表"
+          :style="{
+            left: reqAnchor.left + 'px',
+            top: reqAnchor.top + 'px',
+            width: reqAnchor.width + 'px',
+          }"
+        >
+          <input
+            ref="reqSearchEl"
+            v-model="reqQ"
+            class="req-search"
+            type="search"
+            placeholder="搜名字 / 作者"
+            spellcheck="false"
+            @keydown.esc.prevent="reqDropOpen = false"
+          />
+          <div class="req-options">
+            <div v-if="!store.items.length" class="tree-more">库里还没有 MOD</div>
+            <div v-else-if="!reqCandidates.length" class="tree-more">没有匹配的 MOD</div>
+            <button
+              v-for="m in reqCandidates"
+              :key="m.id"
+              class="req-row"
+              :class="{ on: isReqPicked(m.name) }"
+              type="button"
+              role="option"
+              :aria-selected="isReqPicked(m.name)"
+              @click="toggleReqPick(m.name)"
+            >
+              <span class="pick" :class="{ on: isReqPicked(m.name) }">{{
+                isReqPicked(m.name) ? '✓' : ''
+              }}</span>
+              <span class="req-name">{{ m.name }}</span>
+              <span class="req-state" :class="{ off: !m.enabled }">{{
+                m.enabled ? '启用中' : '已停用'
+              }}</span>
+            </button>
+          </div>
+        </div>
+      </Teleport>
       <template #foot>
         <span class="req-count">已选 {{ reqPicked.length + reqExternal.length }} 个</span>
-        <button class="btn ghost" type="button" @click="reqOpen = false">取消</button>
+        <button class="btn ghost" type="button" @click="closeRequire">取消</button>
         <button class="btn primary" type="button" @click="saveRequire">保存</button>
       </template>
     </Modal>
@@ -2744,7 +2808,7 @@ function kb(n: number): string {
   width: 100%;
   height: 28px;
   padding: 0 9px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
   font-size: 12px;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line);
@@ -2755,13 +2819,77 @@ function kb(n: number): string {
 .req-search:focus {
   border-color: var(--ck-accent);
 }
-.req-list {
+.req-picked {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-height: 26px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-m);
+  background: var(--ck-panel-sunken);
+}
+.req-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+}
+.chip-x {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 9px;
+  cursor: pointer;
+  padding: 0 1px;
+  opacity: 0.65;
+}
+.chip-x:hover {
+  opacity: 1;
+}
+.req-trigger {
+  width: 100%;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  font-size: 12px;
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-m);
+  background: var(--ck-panel);
+  color: var(--ck-on-surface-2);
+  cursor: pointer;
+}
+.req-trigger:hover {
+  border-color: var(--ck-accent);
+  color: var(--ck-on-surface);
+}
+.req-caret {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.req-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 69;
+}
+.req-panel {
+  position: fixed;
+  z-index: 70;
+  padding: 6px;
+  border: 1px solid var(--ck-line-strong);
+  border-radius: var(--ck-radius-m);
+  background: var(--ck-panel);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.32);
+}
+.req-options {
+  max-height: 220px;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  max-height: 260px;
-  overflow-y: auto;
-  padding-right: 2px;
+  gap: 2px;
 }
 .req-row {
   display: flex;
@@ -2781,7 +2909,6 @@ function kb(n: number): string {
 }
 .req-row.on {
   background: var(--ck-accent-soft);
-  border-color: color-mix(in srgb, var(--ck-accent) 45%, transparent);
 }
 .req-name {
   flex: 1;
@@ -2795,12 +2922,6 @@ function kb(n: number): string {
 }
 .req-state.off {
   color: var(--ck-on-surface-3);
-}
-.req-ext {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-bottom: 6px;
 }
 .req-count {
   margin-right: auto;
