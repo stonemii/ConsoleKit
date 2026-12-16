@@ -19,12 +19,29 @@ const store = useClippingsStore()
 const query = ref('')
 const activeKind = ref<'all' | 'link' | 'text' | 'image'>('all')
 const activeTag = ref('')
+/** 处理状态：pending=待处理（既没完成也没废弃），processed=已完成或已废弃 */
+const activeStatus = ref<'' | 'pending' | 'processed'>('')
+/** 收藏日期（YYYY-MM-DD，与远端按日期拆分的文件对应） */
+const activeDate = ref('')
 const selectedId = ref('')
+const confirmDelete = ref(false)
+const deleting = ref(false)
 
 const KIND_LABEL: Record<string, string> = { link: '链接', text: '文本', image: '图片' }
 
-/** 固定标签：详情里「标记完成」一键打上它 */
+/** 固定标签：详情里「标记完成」/「标记废弃」一键打上它 */
 const TAG_DONE = '已完成'
+const TAG_DISCARD = '已废弃'
+
+/** 处理状态：已完成、已废弃都算「已处理」；其余为「待处理」 */
+function isHandled(tags: string[]): boolean {
+  return tags.includes(TAG_DONE) || tags.includes(TAG_DISCARD)
+}
+
+/** 收藏日期：createdAt 的日期部分（远端就是按这个日期拆成 YYYY-MM-DD.json） */
+function dayOf(iso: string): string {
+  return /^\d{4}-\d{2}-\d{2}/.test(iso) ? iso.slice(0, 10) : 'unknown'
+}
 
 const tagEditing = ref(false)
 const tagInput = ref('')
@@ -96,8 +113,10 @@ async function takeRemote() {
   await refresh()
 }
 
-/** 本地改过、还没回写的条数（页头的提示用） */
-const dirtyCount = computed(() => store.items.filter((it) => it.editedAt > 0).length)
+/** 本地改过 / 删掉、还没回写的条数（页头的提示用） */
+const dirtyCount = computed(
+  () => store.items.filter((it) => it.editedAt > 0).length + store.pendingDeletes
+)
 
 const isDone = computed(() => selected.value?.tags.includes(TAG_DONE) ?? false)
 
@@ -106,7 +125,7 @@ const tagSuggestions = computed(() => {
   const cur = new Set(selected.value?.tags ?? [])
   return store.tags
     .map((t) => t.name)
-    .filter((n) => !cur.has(n) && n !== TAG_DONE)
+    .filter((n) => !cur.has(n) && n !== TAG_DONE && n !== TAG_DISCARD)
     .slice(0, 6)
 })
 
@@ -148,6 +167,32 @@ async function markDone() {
   if (!it || isDone.value) return
   await applyTags([...it.tags, TAG_DONE])
   store.flash('info', '已标记完成 · 记得「回写云端」同步到手机端')
+}
+
+const isDiscarded = computed(() => selected.value?.tags.includes(TAG_DISCARD) ?? false)
+
+/** 标记废弃 = 加固定标签「已废弃」（与标记完成同一套：纯标签，回写后手机端可见） */
+async function markDiscard() {
+  const it = selected.value
+  if (!it || isDiscarded.value) return
+  await applyTags([...it.tags, TAG_DISCARD])
+  store.flash('info', '已标记废弃 · 记得「回写云端」同步到手机端')
+}
+
+/** 删除：本地移除并记墓碑；回写云端时对应日期文件去掉它（手机端同步后也删掉） */
+async function doDelete() {
+  const it = selected.value
+  confirmDelete.value = false
+  if (!it || deleting.value) return
+  deleting.value = true
+  try {
+    await store.deleteClip(it.id)
+    store.flash('info', '已删除 · 记得「回写云端」同步到手机端')
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    deleting.value = false
+  }
 }
 
 /**
@@ -246,6 +291,9 @@ const pushDetail = computed(() => {
   if (pushRemoteChanged.value) {
     lines.push('⚠ 远端有手机端新推的版本：直接回写会覆盖它们，建议先「对比远端」')
   }
+  if (store.pendingDeletes) {
+    lines.push(`本地有 ${store.pendingDeletes} 条已删除：回写会把对应日期文件改成不含它们（删空的日期写成空）`)
+  }
   lines.push('注意：手机端若还有未推送的新剪藏，会在这之后被覆盖')
   return lines
 })
@@ -257,7 +305,8 @@ async function doPush() {
     confirmPush.value = false
     store.flash(
       'info',
-      `已回写 ${r.clips} 条（${r.days} 天）到 ${r.repo} · 新 ${r.created} / 改 ${r.updated} / 未变 ${r.skipped} 天`
+      `已回写 ${r.clips} 条（${r.days} 天）到 ${r.repo} · 新 ${r.created} / 改 ${r.updated} / 未变 ${r.skipped} 天` +
+        (r.deleted ? ` · 删除 ${r.deleted} 条` : '')
     )
   } catch (e) {
     store.flash('error', String(e))
@@ -270,6 +319,9 @@ const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
   return store.items.filter((it) => {
     if (activeKind.value !== 'all' && it.kind !== activeKind.value) return false
+    if (activeStatus.value === 'pending' && isHandled(it.tags)) return false
+    if (activeStatus.value === 'processed' && !isHandled(it.tags)) return false
+    if (activeDate.value && dayOf(it.createdAt) !== activeDate.value) return false
     if (activeTag.value && !it.tags.includes(activeTag.value)) return false
     if (!q) return true
     return (
@@ -289,6 +341,39 @@ const selected = computed<ClipRow | null>(
 const kindChips = computed(() =>
   (['link', 'text', 'image'] as const).filter((k) => (store.byKind[k] ?? 0) > 0)
 )
+
+/** 点标签：已完成/已废弃 是状态标签，选中它们时让位给状态筛选（避免两个筛选打架变空） */
+function pickTag(name: string) {
+  if (name === TAG_DONE || name === TAG_DISCARD) activeStatus.value = ''
+  activeTag.value = activeTag.value === name ? '' : name
+}
+
+/** 点状态：若当前选着 已完成/已废弃 标签，清掉那个标签筛选 */
+function pickStatus(v: 'pending' | 'processed') {
+  activeStatus.value = activeStatus.value === v ? '' : v
+  if (activeStatus.value && (activeTag.value === TAG_DONE || activeTag.value === TAG_DISCARD)) {
+    activeTag.value = ''
+  }
+}
+
+/** 状态计数：待处理 = 既没完成也没废弃；已处理 = 完成或废弃都算 */
+const pendingCount = computed(() => store.items.filter((it) => !isHandled(it.tags)).length)
+const processedCount = computed(() => store.items.length - pendingCount.value)
+
+const dateChips = computed(() => {
+  const map = new Map<string, number>()
+  for (const it of store.items) {
+    const d = dayOf(it.createdAt)
+    map.set(d, (map.get(d) ?? 0) + 1)
+  }
+  return [...map.entries()]
+    .map(([day, count]) => ({ day, count, label: day === 'unknown' ? '未知日期' : day }))
+    .sort((a, b) => {
+      if (a.day === 'unknown') return 1
+      if (b.day === 'unknown') return -1
+      return b.day.localeCompare(a.day)
+    })
+})
 
 const tagChips = computed(() =>
   Object.entries(store.tagCounts)
@@ -425,6 +510,35 @@ const syncLabel = computed(() => {
             placeholder="搜索标题 / 摘要 / 域名 / 标签"
             spellcheck="false"
           />
+          <div class="date-row">
+            <span class="date-label">收藏日期</span>
+            <select v-model="activeDate" class="date-select" aria-label="按收藏日期筛选">
+              <option value="">全部日期（{{ store.items.length }}）</option>
+              <option v-for="d in dateChips" :key="d.day" :value="d.day">
+                {{ d.label }}（{{ d.count }}）
+              </option>
+            </select>
+          </div>
+          <div class="chips status" role="group" aria-label="处理状态">
+            <button
+              class="chip"
+              :class="{ on: activeStatus === 'pending' }"
+              type="button"
+              title="未标记「已完成」也未标记「已废弃」的剪藏"
+              @click="pickStatus('pending')"
+            >
+              待处理 <span class="cnt">{{ pendingCount }}</span>
+            </button>
+            <button
+              class="chip"
+              :class="{ on: activeStatus === 'processed' }"
+              type="button"
+              title="「已完成」和「已废弃」都算已处理"
+              @click="pickStatus('processed')"
+            >
+              已处理 <span class="cnt">{{ processedCount }}</span>
+            </button>
+          </div>
           <div class="chips">
             <button
               class="chip"
@@ -460,7 +574,7 @@ const syncLabel = computed(() => {
               class="chip tag"
               :class="{ on: activeTag === t.name }"
               type="button"
-              @click="activeTag = activeTag === t.name ? '' : t.name"
+              @click="pickTag(t.name)"
             >
               #{{ t.name }} <span class="cnt">{{ t.count }}</span>
             </button>
@@ -509,7 +623,12 @@ const syncLabel = computed(() => {
               </template>
             </div>
             <div class="detail-tags">
-              <span v-for="t in selected.tags" :key="t" class="tag-dot" :class="{ done: t === TAG_DONE }">
+              <span
+                v-for="t in selected.tags"
+                :key="t"
+                class="tag-dot"
+                :class="{ done: t === TAG_DONE, discarded: t === TAG_DISCARD }"
+              >
                 #{{ t }}
                 <button class="tag-x" type="button" :title="`移除 ${t}`" @click.stop="removeTag(t)">×</button>
               </span>
@@ -554,7 +673,25 @@ const syncLabel = computed(() => {
             >
               {{ isDone ? '已完成' : '标记完成' }}
             </button>
+            <button
+              class="btn sm"
+              :class="isDiscarded ? 'ghost discarded' : 'primary'"
+              type="button"
+              :disabled="isDiscarded"
+              @click="markDiscard"
+            >
+              {{ isDiscarded ? '已废弃' : '标记废弃' }}
+            </button>
             <span v-if="selected.editedAt" class="edit-flag">本地已改 · 未回写</span>
+            <button
+              class="btn ghost sm act-del"
+              type="button"
+              :disabled="deleting"
+              title="删除这条剪藏（回写云端后手机端也会删掉）"
+              @click="confirmDelete = true"
+            >
+              {{ deleting ? '删除中…' : '删除' }}
+            </button>
           </div>
 
           <div class="detail-body">{{ selected.summary || '（这条剪藏没有摘要）' }}</div>
@@ -577,7 +714,7 @@ const syncLabel = computed(() => {
           <div class="empty-title">这里还没有剪藏</div>
           <p class="empty-body">
             数据来自 ClippingsAPP 推到仓库的
-            <code>{{ store.config?.path || 'clippings/backup.json' }}</code>。
+            <code>{{ syncDirOf(store.config?.path ?? '') }}/YYYY-MM-DD.json</code>。
             在手机 App 里点一次「同步到云端」，回到这里按「刷新」即可。
           </p>
           <button class="btn primary" type="button" :disabled="store.refreshing" @click="refresh">
@@ -786,6 +923,18 @@ const syncLabel = computed(() => {
       @cancel="confirmRefresh = false"
     />
 
+    <!-- 删除确认 -->
+    <ConfirmDialog
+      :open="confirmDelete"
+      title="删除这条剪藏？"
+      :description="`「${selected?.title || selected?.id || '未命名'}」会从本地库移除；回写云端后对应日期文件会去掉它，手机端同步后也会删除。`"
+      :detail="['删除会记入待同步，刷新不会把它拉回来', '未回写前可先取消']"
+      confirm-text="删除"
+      danger
+      @confirm="doDelete"
+      @cancel="confirmDelete = false"
+    />
+
     <!-- 回写确认：远端是整份快照，写下去会覆盖手机端此前的推送 -->
     <ConfirmDialog
       :open="confirmPush"
@@ -807,6 +956,47 @@ const syncLabel = computed(() => {
   color: var(--ck-on-surface-3);
 }
 <style scoped>
+.date-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.date-label {
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+  white-space: nowrap;
+}
+.date-select {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: var(--ck-radius-s);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface-2);
+  outline: none;
+}
+.date-select:focus {
+  border-color: var(--ck-accent);
+}
+.tag-dot.discarded {
+  color: var(--ck-danger, #d9534f);
+  font-weight: 600;
+}
+.detail-actions .btn.discarded {
+  color: var(--ck-danger, #d9534f);
+  border-color: color-mix(in srgb, var(--ck-danger, #d9534f) 40%, transparent);
+}
+.detail-actions .act-del {
+  margin-left: auto;
+  color: var(--ck-danger, #d9534f);
+}
+.detail-actions .act-del:hover {
+  border-color: color-mix(in srgb, var(--ck-danger, #d9534f) 45%, transparent);
+}
+
 .diff-layout {
   margin: -4px 0 8px;
   font-size: 10px;

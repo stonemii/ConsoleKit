@@ -83,6 +83,15 @@ const MIGRATIONS: &[(i64, &str)] = &[
         // 本地改过标签的时间：远端刷新是整份覆盖，得让用户知道哪些条还没回写
         "ALTER TABLE clip_items ADD COLUMN edited_at INTEGER NOT NULL DEFAULT 0;",
     ),
+    (
+        3,
+        // 本地删除的剪藏（墓碑）：回写前刷新/合并不能把它们复活；回写时把当天文件改成不含它
+        "CREATE TABLE IF NOT EXISTS clip_deleted (
+            id         TEXT PRIMARY KEY,
+            day        TEXT NOT NULL DEFAULT '',
+            deleted_at INTEGER NOT NULL
+        );",
+    ),
 ];
 
 /// 同步目录：兼容旧配置里写的 `clippings/backup.json`（整份单文件），自动取其所在目录
@@ -116,6 +125,24 @@ fn is_day_file(name: &str) -> bool {
             .chain(b[5..7].iter())
             .chain(b[8..10].iter())
             .all(|c| c.is_ascii_digit())
+}
+
+/// createdAt 字符串的日期部分（缺失/异常归到 1970-01-01，和 ClippingsAPP 分天规则一致）
+fn day_of_created(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let ok = b.len() >= 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4]
+            .iter()
+            .chain(b[5..7].iter())
+            .chain(b[8..10].iter())
+            .all(|c| c.is_ascii_digit());
+    if ok {
+        raw[..10].to_string()
+    } else {
+        "1970-01-01".to_string()
+    }
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -449,6 +476,17 @@ impl ClippingsHandle {
                 return Err(KernelError::Module(msg));
             }
 
+            // 本地已删但还没回写的：远端还带着，先滤掉，别让刷新/合并把它们复活
+            let deleted = self.pending_deleted_ids();
+            if !deleted.is_empty() {
+                clips.retain(|c| {
+                    c.get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|id| !deleted.contains(id))
+                        .unwrap_or(true)
+                });
+            }
+
             let latest = days
                 .last()
                 .map(|e| e.name.trim_end_matches(".json").to_string())
@@ -504,11 +542,22 @@ impl ClippingsHandle {
                 return Err(KernelError::Module(msg));
             }
         };
-        let body = Self::parse_payload_text(&payload).map_err(|e| {
+        let mut body = Self::parse_payload_text(&payload).map_err(|e| {
             KernelError::Module(format!(
                 "剪藏文件解析失败：{e}（常见原因：标题被截断在 emoji 中间、或路径里有未转义的反斜杠；已自动尝试修复仍不行，可让手机端重新同步一次）"
             ))
         })?;
+        let deleted = self.pending_deleted_ids();
+        if !deleted.is_empty() {
+            if let Some(arr) = body.get_mut("clips").and_then(|c| c.as_array_mut()) {
+                arr.retain(|c| {
+                    c.get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|id| !deleted.contains(id))
+                        .unwrap_or(true)
+                });
+            }
+        }
         let display = body
             .get("exportedAt")
             .and_then(|v| v.as_str())
@@ -966,6 +1015,42 @@ impl ClippingsHandle {
         })
     }
 
+    /// 删除一条剪藏（本地移除 + 记墓碑）：
+    /// 回写前刷新/合并不会复活它；回写时把该天文件改写成不含它（甚至空一天）。
+    fn clip_delete(&self, args: &serde_json::Value) -> Result<serde_json::Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let created: Option<String> = self.db.with_conn(|conn| {
+            let r = conn
+                .query_row(
+                    "SELECT created_at FROM clip_items WHERE id=?1",
+                    [&id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok();
+            Ok(r)
+        })?;
+        let Some(created) = created else {
+            return Err(KernelError::Module(format!("没有这条剪藏：{id}")));
+        };
+        let day = day_of_created(&created);
+        let now = now_millis();
+        self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO clip_deleted (id, day, deleted_at) VALUES (?1,?2,?3)",
+                rusqlite::params![id, day, now],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM clip_items WHERE id=?1", [&id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("COMMIT", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        Ok(serde_json::json!({ "id": id, "day": day, "deletedAt": now }))
+    }
+
     /// 改一条剪藏的标签。
     ///
     /// 只改本地：远端文件是整份快照，只有「回写云端」才会把它带过去（`push_remote`）。
@@ -1023,20 +1108,41 @@ impl ClippingsHandle {
     /// 每条剪藏的日期归属（`YYYY-MM-DD`，取 createdAt 的日期部分；缺失/异常归到 1970-01-01）
     fn clip_day_of(clip: &serde_json::Value) -> String {
         let raw = clip.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
-        let b = raw.as_bytes();
-        let ok = b.len() >= 10
-            && b[4] == b'-'
-            && b[7] == b'-'
-            && b[0..4]
-                .iter()
-                .chain(b[5..7].iter())
-                .chain(b[8..10].iter())
-                .all(|c| c.is_ascii_digit());
-        if ok {
-            raw[..10].to_string()
-        } else {
-            "1970-01-01".to_string()
-        }
+        day_of_created(raw)
+    }
+
+    /// 待同步的删除 id 集合（墓碑）
+    fn pending_deleted_ids(&self) -> HashSet<String> {
+        self.db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM clip_deleted")
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let ids = rows
+                    .collect::<Result<HashSet<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(ids)
+            })
+            .unwrap_or_default()
+    }
+
+    /// 待同步的删除：(id, 所在日期)
+    fn pending_deleted(&self) -> Result<Vec<(String, String)>, KernelError> {
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT id, day FROM clip_deleted ORDER BY day, id")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let out = rows
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(out)
+        })
     }
 
     /// 按 ClippingsAPP 新同步格式拆成每天一个文件：`YYYY-MM-DD.json` → payload
@@ -1085,13 +1191,14 @@ impl ClippingsHandle {
         }
 
         let (clips, tags) = self.export_snapshot()?;
-        if clips.is_empty() {
+        let pending_deleted = self.pending_deleted()?;
+        if clips.is_empty() && pending_deleted.is_empty() {
             return Err(KernelError::Module(
                 "本地还没有剪藏可回写（先「刷新」从远端拉一次）".into(),
             ));
         }
         let dir = sync_dir_of(&repo.path);
-        let days = Self::build_daily_payloads(&clips, &tags);
+        let mut days = Self::build_daily_payloads(&clips, &tags);
 
         let listing = repo.list_dir(&dir)?;
         let remote: HashMap<String, String> = listing
@@ -1099,6 +1206,37 @@ impl ClippingsHandle {
             .filter(|e| !e.is_dir && is_day_file(&e.name))
             .map(|e| (e.name, e.sha))
             .collect();
+
+        // 删除的剪藏：如果当天已经没有其它剪藏，也要写一个 clips=[] 的日期文件，
+        // 否则远端那一天还留着旧文件，下次刷新会把它复活
+        let mut deleted_days: Vec<String> = pending_deleted.iter().map(|(_, d)| d.clone()).collect();
+        deleted_days.sort();
+        deleted_days.dedup();
+        for day in &deleted_days {
+            let name = format!("{day}.json");
+            days.entry(name).or_insert_with(|| {
+                serde_json::json!({
+                    "app": "clippings",
+                    "formatVersion": 1,
+                    "kind": "day",
+                    "date": day,
+                    "clips": [],
+                    "tags": tags,
+                })
+            });
+        }
+        if days.is_empty() {
+            let _ = self.db.with_conn(|conn| {
+                conn.execute("DELETE FROM clip_deleted", [])
+                    .map_err(|e| KernelError::Db(e.to_string()))
+            });
+            return Ok(serde_json::json!({
+                "repo": repo.label(), "path": format!("{dir}/YYYY-MM-DD.json"),
+                "branch": repo.branch, "clips": clips.len(), "days": 0,
+                "created": 0, "updated": 0, "skipped": 0,
+                "deleted": pending_deleted.len(), "bytes": 0,
+            }));
+        }
 
         let mut created = 0u64;
         let mut updated = 0u64;
@@ -1192,9 +1330,11 @@ impl ClippingsHandle {
             count,
             count,
         );
-        // 回写成功后本地不再有「未回写」标记
+        // 回写成功后本地不再有「未回写」标记，删除墓碑也完成了使命
         let _ = self.db.with_conn(|conn| {
             conn.execute("UPDATE clip_items SET synced_at=?1, edited_at=0", [now_millis()])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM clip_deleted", [])
                 .map_err(|e| KernelError::Db(e.to_string()))
         });
 
@@ -1207,6 +1347,7 @@ impl ClippingsHandle {
             "created": created,
             "updated": updated,
             "skipped": skipped,
+            "deleted": pending_deleted.len(),
             "bytes": bytes,
         }))
     }
@@ -1418,11 +1559,21 @@ impl ClippingsHandle {
             })
             .unwrap_or_default();
 
+        let pending_deletes: i64 = self
+            .db
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row("SELECT COUNT(*) FROM clip_deleted", [], |r| r.get(0))
+                    .unwrap_or(0))
+            })
+            .unwrap_or(0);
+
         Ok(serde_json::json!({
             "items": items,
             "tags": tags,
             "total": all_count,
             "shown": items.len(),
+            "pendingDeletes": pending_deletes,
             "config": self.config_json(),
             "repoLabel": self.config_json()["repoLabel"].clone(),
             "lastSync": self.last_sync(),
@@ -1570,6 +1721,10 @@ impl DomainModule for ClippingsModule {
                 let h = self.handle.clone();
                 move |_| Ok(h.config_json())
             }),
+            wrap("clip_delete", {
+                let h = self.handle.clone();
+                move |args| h.clip_delete(&args)
+            }),
             wrap("tag_set", {
                 let h = self.handle.clone();
                 move |args| h.tag_set(&args)
@@ -1603,9 +1758,13 @@ mod tests {
     use super::*;
 
     fn setup() -> (Arc<KernelDb>, ClippingsModule, std::path::PathBuf, Arc<ConfigStore>) {
+        static TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let db = Arc::new(KernelDb::open_in_memory().unwrap());
         let bus = Arc::new(EventBus::new());
-        let data = std::env::temp_dir().join(format!("ck-clip-test-{}", std::process::id()));
+        // 每个测试独立数据目录：共用同一个 data_dir 时并行跑会抢 config.json（曾偶发 flaky）
+        let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let data = std::env::temp_dir().join(format!("ck-clip-test-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::create_dir_all(&data);
         let config = Arc::new(ConfigStore::open(&data.join("config.json")).unwrap());
         let module = ClippingsModule::new(db.clone(), bus, config.clone(), data.clone());
@@ -1757,6 +1916,64 @@ mod tests {
         )
         .unwrap();
     }
+
+    /// 带内存文件表的状态化 mock 远端（目录/读写都支持），用于回写 + 删除的端到端测试
+    #[allow(clippy::type_complexity)]
+    fn stateful_remote() -> (
+        MockServer,
+        Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    ) {
+        let files: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+        let f2 = files.clone();
+        let srv = MockServer::start(move |m, path, body| {
+            use base64::Engine as _;
+            if path.ends_with("/contents/clippings") && m == "GET" {
+                let map = f2.lock().unwrap();
+                let arr: Vec<serde_json::Value> = map
+                    .iter()
+                    .map(|(name, text)| {
+                        serde_json::json!({
+                            "name": name, "path": format!("clippings/{name}"),
+                            "sha": format!("{:016x}", fnv1a64(text.as_bytes())), "type": "file"
+                        })
+                    })
+                    .collect();
+                return (200, serde_json::Value::Array(arr).to_string());
+            }
+            if let Some(rest) = path.split("/contents/clippings/").nth(1) {
+                let name = rest.to_string();
+                if m == "GET" {
+                    let map = f2.lock().unwrap();
+                    return match map.get(&name) {
+                        Some(text) => (
+                            200,
+                            file_json(
+                                &name,
+                                &format!("clippings/{name}"),
+                                &format!("{:016x}", fnv1a64(text.as_bytes())),
+                                text,
+                            ),
+                        ),
+                        None => (200, "[]".into()),
+                    };
+                }
+                if m == "PUT" || m == "POST" {
+                    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let content = v["content"].as_str().unwrap();
+                    let text = String::from_utf8(
+                        base64::engine::general_purpose::STANDARD.decode(content).unwrap(),
+                    )
+                    .unwrap();
+                    f2.lock().unwrap().insert(name, text);
+                    return (200, "{\"content\":{\"sha\":\"ok\"}}".into());
+                }
+            }
+            (404, "{}".into())
+        });
+        (srv, files)
+    }
+
 
     #[test]
     fn apply_payload_upserts_and_prunes() {
@@ -1987,6 +2204,76 @@ mod tests {
             "旧 backup.json 不该被读：{seen:?}"
         );
         let _ = db;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 删除：本地立刻移除记墓碑；刷新不复活；回写把当天文件改成空（或去掉该条）并清墓碑
+    #[test]
+    fn delete_tombstone_hides_until_push_and_clears() {
+        let (db, module, data, cfg) = setup();
+        let h = &module.handle;
+        h.apply_payload(&serde_json::json!({
+            "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-08T00:00:00.000Z",
+            "clips": [
+                { "id": "c1", "type": "link", "title": "要删的", "summary": "", "source": "", "url": "",
+                  "domain": "a", "tags": [], "createdAt": "2026-12-07T10:00:00.000", "imageFileName": null, "readCount": 0 },
+                { "id": "c2", "type": "text", "title": "留下的", "summary": "", "source": "", "url": "",
+                  "domain": "", "tags": [], "createdAt": "2026-12-08T11:00:00.000", "imageFileName": null, "readCount": 0 }
+            ],
+            "tags": [{ "name": "GIS", "color": 1, "sort": 0 }], "settings": {}, "images": []
+        }))
+        .unwrap();
+        let (srv, files) = stateful_remote();
+        share_remote(&cfg, &srv.base, "clippings/backup.json");
+
+        // 先推一次：远端两天文件都有
+        let first = h.push_remote().unwrap();
+        assert_eq!(first["created"].as_u64(), Some(2), "{first}");
+        assert_eq!(files.lock().unwrap().len(), 2);
+
+        // 删除 c1
+        let del = h.clip_delete(&serde_json::json!({ "id": "c1" })).unwrap();
+        assert_eq!(del["day"], "2026-12-07");
+        let l1 = h.list(&serde_json::json!({})).unwrap();
+        assert_eq!(l1["items"].as_array().unwrap().len(), 1);
+        assert_eq!(l1["pendingDeletes"].as_i64(), Some(1));
+
+        // 此刻刷新（远端还有 c1）：墓碑过滤 → 不复活
+        let rf = h.refresh().unwrap();
+        assert_eq!(rf["total"].as_u64(), Some(1), "{rf}");
+        let l2 = h.list(&serde_json::json!({})).unwrap();
+        assert_eq!(l2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(l2["pendingDeletes"].as_i64(), Some(1), "回写前墓碑仍在");
+
+        // 回写：12-07 写入 clips=[]，12-08 内容没变跳过
+        let pushed = h.push_remote().unwrap();
+        assert_eq!(pushed["deleted"].as_u64(), Some(1), "{pushed}");
+        assert_eq!(pushed["updated"].as_u64(), Some(1), "只有 12-07 需要改：{pushed}");
+        assert_eq!(pushed["skipped"].as_u64(), Some(1), "{pushed}");
+        {
+            let map = files.lock().unwrap();
+            let day7: serde_json::Value =
+                serde_json::from_str(map.get("2026-12-07.json").unwrap()).unwrap();
+            assert_eq!(day7["clips"].as_array().unwrap().len(), 0, "删空的日期文件应写成空：{day7}");
+            assert_eq!(day7["date"], "2026-12-07");
+        }
+        // 墓碑清掉，再刷新依然是 1 条
+        let l3 = h.list(&serde_json::json!({})).unwrap();
+        assert_eq!(l3["pendingDeletes"].as_i64(), Some(0));
+        h.refresh().unwrap();
+        assert_eq!(
+            h.list(&serde_json::json!({})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 删不存在的要报错
+        let err = h.clip_delete(&serde_json::json!({ "id": "nope" })).unwrap_err();
+        assert!(err.to_string().contains("没有这条剪藏"), "{err}");
+        let _ = db;
+        let _ = srv.finish();
         let _ = std::fs::remove_dir_all(&data);
     }
 

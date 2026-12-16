@@ -65,6 +65,7 @@ interface ListPayload {
   config: RepoConfig
   repoLabel: string
   lastSync: SyncLog | null
+  pendingDeletes: number
 }
 
 /** 本地 vs 远端的差异（后端 build_diff 的返回） */
@@ -122,6 +123,8 @@ export const useClippingsStore = defineStore('clippings', {
     config: null as RepoConfig | null,
     repoLabel: '',
     lastSync: null as SyncLog | null,
+    /** 本地已删、还没回写的条数（墓碑） */
+    pendingDeletes: 0,
     loading: false,
     refreshing: false,
     /** 最近一次操作的结果 / 错误，页面顶部条显示 */
@@ -156,6 +159,7 @@ export const useClippingsStore = defineStore('clippings', {
         this.config = data.config
         this.repoLabel = data.repoLabel
         this.lastSync = data.lastSync
+        this.pendingDeletes = data.pendingDeletes ?? 0
       } catch (e) {
         this.flash('error', errText(e))
       } finally {
@@ -173,6 +177,20 @@ export const useClippingsStore = defineStore('clippings', {
         'clippings',
         'tag_set',
         { id, tags }
+      )
+      await this.load()
+      return res
+    },
+
+    /**
+     * 删除一条剪藏（本地移除 + 后端记墓碑）。
+     * 刷新/合并不会把它拉回来；回写云端时对应日期文件会去掉它。
+     */
+    async deleteClip(id: string) {
+      const res = await ipc<{ id: string; day: string; deletedAt: number }>(
+        'clippings',
+        'clip_delete',
+        { id }
       )
       await this.load()
       return res
@@ -204,6 +222,7 @@ export const useClippingsStore = defineStore('clippings', {
         created: number
         updated: number
         skipped: number
+        deleted: number
         bytes: number
       }>('clippings', 'push_remote')
       await this.load()
