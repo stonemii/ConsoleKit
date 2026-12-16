@@ -170,6 +170,130 @@ fn parse_frontmatter(content: &str) -> (Option<String>, Option<String>, Option<S
     (name, desc, display)
 }
 
+/// 三个可管理的 SKILL.md 头部声明字段（顺序即写入顺序）
+const FM_KEYS: [&str; 3] = ["name", "display_name", "description"];
+
+fn fm_key_index(line: &str) -> Option<usize> {
+    let t = line.trim_start();
+    // display_name 先判：虽然 `name:` 不会误匹配 `display_name:`，保持与 parse_frontmatter 同序更稳
+    if t.starts_with("display_name:") {
+        Some(1)
+    } else if t.starts_with("name:") {
+        Some(0)
+    } else if t.starts_with("description:") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// 写 YAML 标量的安全形式：值里有 `: ` / ` #` 或首字符是 YAML 指示符时加双引号，避免撑断头部
+fn fmt_fm_value(raw: &str) -> String {
+    let s = raw.replace(['\r', '\n'], " ");
+    let s = s.trim();
+    let first = s.chars().next().unwrap_or(' ');
+    let risky = matches!(
+        first,
+        '-' | '?' | ':' | ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>'
+            | '\'' | '"' | '%' | '@' | '`'
+    ) || s.contains(": ")
+        || s.contains(" #")
+        || s.contains('\t')
+        || s.ends_with(':');
+    if risky {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// 改 SKILL.md 的头部声明（frontmatter）：
+/// - `None` = 这个字段不动（保持原样，包括原来的行）；`Some("")` = 删除该字段；`Some(v)` = 写入
+/// - 其它字段（version / license / 自定义）与正文原样保留
+/// - 原来没有 frontmatter 就在最前面新建一段
+fn apply_frontmatter_fields(
+    content: &str,
+    name: Option<&str>,
+    display: Option<&str>,
+    desc: Option<&str>,
+) -> String {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let normalized = content.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let repl: [Option<&str>; 3] = [name, display, desc];
+
+    let close_idx = if lines.first().map(|l| l.trim() == "---").unwrap_or(false) {
+        lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, l)| l.trim() == "---")
+            .map(|(i, _)| i)
+    } else {
+        None
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    match close_idx {
+        Some(ci) => {
+            let mut seen = [false; 3];
+            let mut fm: Vec<String> = Vec::new();
+            for line in &lines[1..ci] {
+                if let Some(ki) = fm_key_index(line) {
+                    match repl[ki] {
+                        None => fm.push(line.to_string()),
+                        Some(v) => {
+                            if !seen[ki] {
+                                seen[ki] = true;
+                                if !v.is_empty() {
+                                    fm.push(format!("{}: {}", FM_KEYS[ki], fmt_fm_value(v)));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    fm.push(line.to_string());
+                }
+            }
+            for (ki, v) in repl.iter().enumerate() {
+                if let Some(v) = v {
+                    if !seen[ki] && !v.is_empty() {
+                        fm.push(format!("{}: {}", FM_KEYS[ki], fmt_fm_value(v)));
+                    }
+                }
+            }
+            out.push("---".to_string());
+            out.extend(fm);
+            out.push("---".to_string());
+            if ci + 1 < lines.len() {
+                out.extend(lines[ci + 1..].iter().map(|s| s.to_string()));
+            }
+        }
+        None => {
+            let mut fm: Vec<String> = Vec::new();
+            for (ki, v) in repl.iter().enumerate() {
+                if let Some(v) = v {
+                    if !v.is_empty() {
+                        fm.push(format!("{}: {}", FM_KEYS[ki], fmt_fm_value(v)));
+                    }
+                }
+            }
+            out.push("---".to_string());
+            out.extend(fm);
+            out.push("---".to_string());
+            if !normalized.is_empty() {
+                out.push(String::new());
+                out.extend(lines.iter().map(|s| s.to_string()));
+            }
+        }
+    }
+    let mut res = out.join("\n");
+    if !res.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
 fn read_meta(dir: &Path) -> Option<(String, serde_json::Value)> {
     for file in META_FILES {
         let path = dir.join(file);
@@ -1729,6 +1853,150 @@ impl SkillHandle {
         }
         Ok(serde_json::json!({ "saved": target.to_string_lossy(), "backup": dest.to_string_lossy() }))
     }
+
+    /// 配置 SKILL.md 头部声明：name / display_name / description
+    ///
+    /// 与 save_file 同样「先整目录备份再写盘」；写后同步更新索引里的
+    /// name / display_name / description / content（详情与列表都从索引读这几个字段）。
+    fn frontmatter_set(&self, args: &serde_json::Value) -> Result<serde_json::Value, KernelError> {
+        let dir = str_arg(args, "dir")?;
+        let root = PathBuf::from(shellexpand_home(&dir));
+        let md = root.join("SKILL.md");
+        if !md.is_file() {
+            return Err(KernelError::Module("技能目录里找不到 SKILL.md".into()));
+        }
+        // content 可选：编辑器在 SKILL.md 有未保存修改时把当前文本传上来作为底稿
+        // （否则只按盘上的版本改，会把同桌未保存的编辑冲掉）
+        let old = match args.get("content").and_then(|v| v.as_str()) {
+            Some(c) => c.to_string(),
+            None => std::fs::read_to_string(&md)
+                .map_err(|e| KernelError::Module(format!("读取 SKILL.md 失败：{e}")))?,
+        };
+
+        let clean = |s: &str| s.replace(['\r', '\n'], " ").trim().to_string();
+        let name_arg = args.get("name").and_then(|v| v.as_str()).map(clean);
+        let display_arg = args
+            .get("displayName")
+            .or_else(|| args.get("display_name"))
+            .and_then(|v| v.as_str())
+            .map(clean);
+        let desc_arg = args
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(clean);
+
+        if let Some(n) = &name_arg {
+            if n.is_empty() {
+                return Err(KernelError::Module("name 不能为空".into()));
+            }
+            if n.chars().count() > 120 {
+                return Err(KernelError::Module("name 太长（最多 120 字）".into()));
+            }
+            // 同一来源下不能出现同名技能（列表按名字分组聚合，重名会互相打架）
+            let dup: Option<String> = self.db.with_conn(|conn| {
+                let row: Option<(String,)> = conn
+                    .query_row(
+                        "SELECT source_id FROM skill_index WHERE dir=?1",
+                        [&dir],
+                        |r| Ok((r.get::<_, String>(0)?,)),
+                    )
+                    .ok();
+                let Some((source_id,)) = row else {
+                    return Ok(None);
+                };
+                let hit: Option<String> = conn
+                    .query_row(
+                        "SELECT name FROM skill_index WHERE source_id=?1 AND name=?2 COLLATE NOCASE AND dir<>?3 LIMIT 1",
+                        rusqlite::params![source_id, n, dir],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                Ok(hit)
+            })?;
+            if let Some(hit) = dup {
+                return Err(KernelError::Module(format!(
+                    "同一来源下已有同名技能「{hit}」，换一个 name"
+                )));
+            }
+        }
+
+        let new_content = apply_frontmatter_fields(
+            &old,
+            name_arg.as_deref(),
+            display_arg.as_deref(),
+            desc_arg.as_deref(),
+        );
+
+        // 读当前索引里的值：没改的字段要保留（parse 出来的空值不能把已有名字清掉）
+        let (cur_name, cur_desc, cur_display): (String, String, String) = self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT name, COALESCE(description,''), COALESCE(display_name,'') FROM skill_index WHERE dir=?1",
+                [&dir],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))
+        })?;
+        let (fm_name, fm_desc, fm_display) = parse_frontmatter(&new_content);
+        let final_name = match &name_arg {
+            Some(v) => v.clone(),
+            None => fm_name.filter(|s| !s.is_empty()).unwrap_or(cur_name),
+        };
+        let final_desc = match &desc_arg {
+            Some(v) => v.clone(),
+            None => fm_desc.unwrap_or(cur_desc),
+        };
+        let final_display = match &display_arg {
+            Some(v) => v.clone(),
+            None => fm_display.unwrap_or(cur_display),
+        };
+
+        if new_content == old {
+            return Ok(serde_json::json!({
+                "content": new_content, "name": final_name,
+                "displayName": final_display, "description": final_desc,
+                "changed": false, "backup": null,
+            }));
+        }
+
+        // 整目录备份（同 save_file：写盘前自动备份）
+        let backup_root = self.data_dir.join("backups");
+        let dest = backup_root.join(format!(
+            "{}-{}",
+            now_millis(),
+            root.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dest).map_err(|e| KernelError::Module(e.to_string()))?;
+        copy_dir(&root, &dest).map_err(KernelError::Module)?;
+        std::fs::write(&md, &new_content)
+            .map_err(|e| KernelError::Module(format!("写入 SKILL.md 失败：{e}")))?;
+
+        let now = now_millis();
+        let display_opt = if final_display.is_empty() {
+            None
+        } else {
+            Some(final_display.clone())
+        };
+        self.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE skill_index SET name=?1, description=?2, display_name=?3, content=?4, updated_at=?5 WHERE dir=?6",
+                rusqlite::params![final_name, final_desc, display_opt, new_content, now, dir],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+
+        Ok(serde_json::json!({
+            "content": new_content,
+            "name": final_name,
+            "displayName": final_display,
+            "description": final_desc,
+            "changed": true,
+            "backup": dest.to_string_lossy(),
+        }))
+    }
+
 }
 
 fn opt_str(args: &serde_json::Value, key: &str) -> Option<String> {
@@ -1979,6 +2247,10 @@ impl DomainModule for SkillModule {
                 let m = self.handle.clone();
                 move |args| m.save_file(&args)
             }),
+            wrap("frontmatter_set", {
+                let m = self.handle.clone();
+                move |args| m.frontmatter_set(&args)
+            }),
             wrap("file_data_url", {
                 let m = self.handle.clone();
                 move |args| m.file_data_url(&args)
@@ -2171,6 +2443,128 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    /// 头部声明配置：改 name / display_name / description，保留其它字段与正文，并同步索引
+    #[test]
+    fn frontmatter_set_updates_header_and_index() {
+        let (db, _bus, registry, data) = setup();
+        let created = registry
+            .call(&db, DomainId::Skill, "create", serde_json::json!({ "name": "orig", "description": "旧描述" }))
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        let dir = created["dir"].as_str().unwrap().to_string();
+        let md = PathBuf::from(&dir).join("SKILL.md");
+        // 手写一份带额外字段（license）的头部声明
+        std::fs::write(
+            &md,
+            "---\nname: orig\nlicense: MIT\ndisplay_name: 旧展示\ndescription: 旧描述\n---\n\n# 正文\n\n约定内容\n",
+        )
+        .unwrap();
+
+        let r = registry
+            .call(
+                &db,
+                DomainId::Skill,
+                "frontmatter_set",
+                serde_json::json!({
+                    "dir": dir, "name": "new-name", "displayName": "新展示名", "description": "新描述"
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["changed"], true);
+        let content = r["content"].as_str().unwrap();
+        assert!(content.contains("name: new-name"), "{content}");
+        assert!(content.contains("display_name: 新展示名"), "{content}");
+        assert!(content.contains("description: 新描述"), "{content}");
+        assert!(content.contains("license: MIT"), "其它字段原样保留：{content}");
+        assert!(content.contains("# 正文"), "正文保留：{content}");
+        assert!(!content.contains("旧展示"));
+        let i_name = content.find("name: new-name").unwrap();
+        let i_disp = content.find("display_name:").unwrap();
+        let i_desc = content.find("description:").unwrap();
+        assert!(i_name < i_disp && i_disp < i_desc, "顺序保持 name → display_name → description");
+        // 写盘两份一致
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), content);
+        // 备份目录真的生成了
+        assert!(r["backup"].as_str().map(|s| Path::new(s).exists()).unwrap_or(false));
+
+        // 索引与 detail 同步（library 用索引列，不是每次解析文件）
+        let d = registry.call(&db, DomainId::Skill, "detail", serde_json::json!({ "id": id })).unwrap();
+        assert_eq!(d["name"], "new-name");
+        assert_eq!(d["displayName"], "新展示名");
+        assert_eq!(d["description"], "新描述");
+        assert!(d["content"].as_str().unwrap().contains("new-name"));
+
+        // 清空 display_name → 删除该行；其它不动
+        let r2 = registry
+            .call(
+                &db,
+                DomainId::Skill,
+                "frontmatter_set",
+                serde_json::json!({ "dir": dir, "name": "new-name", "displayName": "", "description": "新描述" }),
+            )
+            .unwrap();
+        let c2 = r2["content"].as_str().unwrap();
+        assert!(!c2.contains("display_name:"), "空的可选字段应删行：{c2}");
+        let d2 = registry.call(&db, DomainId::Skill, "detail", serde_json::json!({ "id": id })).unwrap();
+        assert_eq!(d2["displayName"], "");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 没有 frontmatter 时新建一段；需要引号的描述加引号；name 空 / 同来源重名要拒绝
+    #[test]
+    fn frontmatter_set_creates_block_and_validates() {
+        let (db, _bus, registry, data) = setup();
+        let created = registry
+            .call(&db, DomainId::Skill, "create", serde_json::json!({ "name": "plain" }))
+            .unwrap();
+        let dir = created["dir"].as_str().unwrap().to_string();
+        let md = PathBuf::from(&dir).join("SKILL.md");
+        std::fs::write(&md, "# 只有正文\n\n第二行\n").unwrap();
+
+        let r = registry
+            .call(
+                &db,
+                DomainId::Skill,
+                "frontmatter_set",
+                serde_json::json!({
+                    "dir": dir, "name": "plain", "displayName": "", "description": "带冒号: 的描述"
+                }),
+            )
+            .unwrap();
+        let c = r["content"].as_str().unwrap();
+        assert!(c.starts_with("---\nname: plain\n"), "{c}");
+        assert!(c.contains("description: \"带冒号: 的描述\""), "{c}");
+        assert!(!c.contains("display_name"), "空的可选字段不写：{c}");
+        assert!(c.contains("# 只有正文"), "{c}");
+
+        // name 为空 / 全空白
+        let err = registry
+            .call(&db, DomainId::Skill, "frontmatter_set", serde_json::json!({ "dir": dir, "name": "  " }))
+            .unwrap_err();
+        assert!(err.to_string().contains("name 不能为空"), "{err}");
+
+        // 同来源下已有同名 → 拒绝
+        registry
+            .call(&db, DomainId::Skill, "create", serde_json::json!({ "name": "second" }))
+            .unwrap();
+        let err2 = registry
+            .call(&db, DomainId::Skill, "frontmatter_set", serde_json::json!({ "dir": dir, "name": "second" }))
+            .unwrap_err();
+        assert!(err2.to_string().contains("同名"), "{err2}");
+
+        // 没变化时 changed=false 且不产生备份
+        let r3 = registry
+            .call(
+                &db,
+                DomainId::Skill,
+                "frontmatter_set",
+                serde_json::json!({ "dir": dir, "name": "plain", "displayName": "", "description": "带冒号: 的描述" }),
+            )
+            .unwrap();
+        assert_eq!(r3["changed"], false, "{r3}");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     fn wait_topic(rx: &mpsc::Receiver<String>, topic: &str, ms: u64) -> bool {

@@ -716,6 +716,101 @@ async function doAddMeta(fmt: MetaFormat) {
   }
 }
 
+
+// ---------------- 配置元数据：SKILL.md 头部声明 ----------------
+const metaCfgOpen = ref(false)
+const fmName = ref('')
+const fmDisplay = ref('')
+const fmDesc = ref('')
+const fmBusy = ref(false)
+const fmError = ref('')
+
+watch(metaCfgOpen, (open) => {
+  if (open) escStack.push('confirm', () => (metaCfgOpen.value = false))
+  else escStack.pop('confirm')
+})
+
+/** 当前 active 的是 SKILL.md 且有未保存改动：保存元数据时会顺带把它写盘 */
+const fmHasDraftEdits = computed(
+  () => activeFile.value.toLowerCase() === 'skill.md' && dirty.value
+)
+
+/** 从 SKILL.md 文本里读头部声明的三个字段（与后端 parse_frontmatter 同规则） */
+function readHeaderFields(content: string): { name: string; display: string; description: string } {
+  const out = { name: '', display: '', description: '' }
+  const lines = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n')
+  if ((lines[0] ?? '').trim() !== '---') return out
+  const clean = (v: string) => v.trim().replace(/^["']|["']$/g, '')
+  for (let i = 1; i < lines.length; i += 1) {
+    const t = lines[i].trim()
+    if (t === '---') break
+    if (t.startsWith('display_name:')) out.display = clean(t.slice('display_name:'.length))
+    else if (t.startsWith('name:')) out.name = clean(t.slice('name:'.length))
+    else if (t.startsWith('description:')) out.description = clean(t.slice('description:'.length))
+  }
+  return out
+}
+
+async function openMetaConfig() {
+  const d = store.detail
+  if (!d) return
+  const isSkillMd = activeFile.value.toLowerCase() === 'skill.md'
+  let base: string
+  if (isSkillMd) {
+    base = text.value // 用当前编辑文本，别把未保存的改动静默丢掉
+  } else {
+    await store.openDetail(d.id)
+    const f = store.detail?.files.find((x) => x.name.toLowerCase() === 'skill.md')
+    base = f?.content ?? store.detail?.content ?? ''
+  }
+  const h = readHeaderFields(base)
+  fmName.value = h.name || store.detail?.name || d.name
+  fmDisplay.value = h.display
+  fmDesc.value = h.description || store.detail?.description || ''
+  fmError.value = ''
+  metaCfgOpen.value = true
+}
+
+async function submitMetaConfig() {
+  const d = store.detail
+  if (!d || fmBusy.value) return
+  const name = fmName.value.trim()
+  if (!name) {
+    fmError.value = 'name 不能为空'
+    return
+  }
+  fmBusy.value = true
+  fmError.value = ''
+  try {
+    const isSkillMd = activeFile.value.toLowerCase() === 'skill.md'
+    const payload: Record<string, unknown> = {
+      dir: d.dir,
+      name,
+      displayName: fmDisplay.value.trim(),
+      description: fmDesc.value.trim(),
+    }
+    // SKILL.md 是当前文件时，把当前文本一起给后端：未保存的改动与头部声明一起落盘
+    if (isSkillMd) payload.content = text.value
+    const r = await ipc<{ content: string; name: string; displayName: string; description: string; changed: boolean }>(
+      'skill',
+      'frontmatter_set',
+      payload
+    )
+    await store.openDetail(d.id)
+    if (isSkillMd) {
+      text.value = r.content
+      savedText.value = r.content
+    }
+    metaCfgOpen.value = false
+    flash(r.changed ? '头部声明已保存' : '头部声明没有变化')
+    void store.load()
+  } catch (e) {
+    fmError.value = errText(e)
+  } finally {
+    fmBusy.value = false
+  }
+}
+
 // ---------------- 缩进：Tab / Shift+Tab ----------------
 /**
  * 编辑区是裸 textarea，Tab 走浏览器默认行为 = 把焦点移到下一个控件，
@@ -829,6 +924,14 @@ async function leaveEditor() {
       </button>
       <button class="btn" type="button" title="按 Agent 格式生成 *_meta.json" @click="metaOpen = true">
         生成 meta
+      </button>
+      <button
+        class="btn"
+        type="button"
+        title="配置 SKILL.md 头部声明：name / display_name / description"
+        @click="openMetaConfig"
+      >
+        配置元数据
       </button>
       <button
         v-if="isMd"
@@ -1107,6 +1210,65 @@ async function leaveEditor() {
     </div>
   </Teleport>
 
+
+  <!-- 配置元数据：SKILL.md 头部声明 -->
+  <Teleport to="body">
+    <div v-if="metaCfgOpen" class="scrim" @click.self="metaCfgOpen = false">
+      <div class="meta-dialog fm-dialog">
+        <div class="meta-head">
+          <h2>配置元数据</h2>
+          <span class="spacer" />
+          <CloseButton @close="metaCfgOpen = false" />
+        </div>
+        <p class="meta-sub">
+          写入 SKILL.md 顶部「---」之间的头部声明；其它字段与正文保持原样。
+        </p>
+        <label class="fm-field">
+          <span class="fm-label">name <b class="fm-req">*</b></span>
+          <input
+            v-model="fmName"
+            class="fm-input"
+            type="text"
+            placeholder="技能标识名（必填）"
+            spellcheck="false"
+            @keydown.enter.prevent="submitMetaConfig"
+          />
+        </label>
+        <label class="fm-field">
+          <span class="fm-label">display_name</span>
+          <input
+            v-model="fmDisplay"
+            class="fm-input"
+            type="text"
+            placeholder="展示名（留空则用 name 显示）"
+            spellcheck="false"
+            @keydown.enter.prevent="submitMetaConfig"
+          />
+        </label>
+        <label class="fm-field">
+          <span class="fm-label">description</span>
+          <textarea
+            v-model="fmDesc"
+            class="fm-input fm-area"
+            rows="3"
+            placeholder="一句话说明用途与触发时机"
+            spellcheck="false"
+          />
+        </label>
+        <p v-if="fmHasDraftEdits" class="fm-warn">
+          当前 SKILL.md 有未保存修改，保存元数据时会一并写入。
+        </p>
+        <p v-if="fmError" class="fm-error">{{ fmError }}</p>
+        <div class="fm-actions">
+          <button class="btn ghost" type="button" :disabled="fmBusy" @click="metaCfgOpen = false">取消</button>
+          <button class="btn primary" type="button" :disabled="fmBusy" @click="submitMetaConfig">
+            {{ fmBusy ? '保存中…' : '保存' }}
+          </button>
+        </div>
+      </div>
+    </div>
+  </Teleport>
+
   <ConfirmDialog
     :open="ask !== null"
     :title="ask?.title ?? ''"
@@ -1129,6 +1291,59 @@ async function leaveEditor() {
 </template>
 
 <style scoped>
+.fm-dialog {
+  width: 440px;
+}
+.fm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fm-label {
+  font-size: 11px;
+  color: var(--ck-on-surface-2);
+}
+.fm-req {
+  color: var(--ck-danger);
+  font-weight: 600;
+}
+.fm-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  font-size: 12px;
+  border-radius: var(--ck-radius-s);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  outline: none;
+}
+.fm-input:focus {
+  border-color: var(--ck-accent);
+}
+.fm-area {
+  resize: vertical;
+  line-height: 1.6;
+  font-family: inherit;
+}
+.fm-warn {
+  margin: 0;
+  font-size: 11px;
+  color: var(--ck-warning);
+}
+.fm-error {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ck-danger);
+}
+.fm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
 .editor-loading {
   display: grid;
   place-items: center;
