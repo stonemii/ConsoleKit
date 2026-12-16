@@ -228,13 +228,23 @@ async function openPush() {
   }
 }
 
+/** 后端存的可能是旧格式路径 clippings/backup.json；新存储按目录（clippings/）放日期文件 */
+function syncDirOf(path: string): string {
+  let dir = (path || '').trim()
+  if (dir.toLowerCase().endsWith('.json')) {
+    const i = dir.lastIndexOf('/')
+    dir = i > 0 ? dir.slice(0, i) : ''
+  }
+  return dir || 'clippings'
+}
+
 const pushDetail = computed(() => {
   const lines = [
     `仓库：${store.repoLabel || '未配置'}`,
-    `文件：${store.config?.path ?? ''}`,
+    `目录：${syncDirOf(store.config?.path ?? '')}/YYYY-MM-DD.json（只写内容有变化的日期）`,
   ]
   if (pushRemoteChanged.value) {
-    lines.push('⚠ 远端有手机端新推的版本：直接回写会丢掉它们，建议先「对比远端」')
+    lines.push('⚠ 远端有手机端新推的版本：直接回写会覆盖它们，建议先「对比远端」')
   }
   lines.push('注意：手机端若还有未推送的新剪藏，会在这之后被覆盖')
   return lines
@@ -245,7 +255,10 @@ async function doPush() {
   try {
     const r = await store.pushRemote()
     confirmPush.value = false
-    store.flash('info', `已回写 ${r.clips} 条到 ${r.repo} · ${r.path}`)
+    store.flash(
+      'info',
+      `已回写 ${r.clips} 条（${r.days} 天）到 ${r.repo} · 新 ${r.created} / 改 ${r.updated} / 未变 ${r.skipped} 天`
+    )
   } catch (e) {
     store.flash('error', String(e))
   } finally {
@@ -592,7 +605,7 @@ const syncLabel = computed(() => {
               <span>仓库</span><b class="mono">{{ store.config.repoLabel }}</b>
             </div>
             <div class="cfg-kv">
-              <span>文件</span><b class="mono">{{ store.config.path }}</b>
+              <span>目录</span><b class="mono">{{ syncDirOf(store.config.path) }}/</b>
             </div>
             <div class="cfg-kv">
               <span>令牌</span>
@@ -652,6 +665,9 @@ const syncLabel = computed(() => {
               <span v-if="diff.remoteChanged" class="diff-badge new">手机端推过新版本</span>
               <span v-else class="diff-badge">与上次拉取一致</span>
             </div>
+            <p v-if="diff.remoteLayout === 'daily'" class="diff-layout">
+              按日期拆分存储：{{ diff.remoteDayFiles }} 个 YYYY-MM-DD.json（旧 backup.json 已忽略）
+            </p>
 
             <div class="diff-groups">
               <div class="diff-group">
@@ -774,7 +790,7 @@ const syncLabel = computed(() => {
     <ConfirmDialog
       :open="confirmPush"
       title="回写云端？"
-      :description="`会把本地 ${store.items.length} 条剪藏（含标签改动）整份写入远端文件，覆盖手机端此前推送的内容。`"
+      :description="`会把本地 ${store.items.length} 条剪藏（含标签改动）按日期拆成 YYYY-MM-DD.json 写入远端目录；只写内容有变化的日期，同一天会覆盖手机端此前的推送。`"
       :detail="pushDetail"
       confirm-text="确认回写"
       danger
@@ -784,7 +800,19 @@ const syncLabel = computed(() => {
   </div>
 </template>
 
+
+.diff-layout {
+  margin: -4px 0 8px;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
 <style scoped>
+.diff-layout {
+  margin: -4px 0 8px;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+
 .diff-error {
   padding: 16px 4px 8px;
   display: flex;

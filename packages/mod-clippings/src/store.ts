@@ -73,8 +73,11 @@ export interface RemoteDiff {
   path: string
   remoteExportedAt: string
   lastExportedAt: string
-  /** 远端 exportedAt 与上次拉取记录不同 → 手机端推过新版本 */
+  /** 远端版本指纹（日期文件按 name+sha 算；旧单文件用 exportedAt）与上次不同 → 手机端推过新版本 */
   remoteChanged: boolean
+  /** 远端存储布局：daily（按日期拆分）/ legacy（旧的整份 backup.json） */
+  remoteLayout?: 'daily' | 'legacy'
+  remoteDayFiles?: number
   counts: {
     remoteOnly: number
     localOnly: number
@@ -107,6 +110,8 @@ export interface RefreshResult {
   total: number
   exportedAt: string
   repo: string
+  layout?: 'daily' | 'legacy'
+  dayFiles?: number
 }
 
 export const useClippingsStore = defineStore('clippings', {
@@ -195,6 +200,10 @@ export const useClippingsStore = defineStore('clippings', {
         path: string
         branch: string
         clips: number
+        days: number
+        created: number
+        updated: number
+        skipped: number
         bytes: number
       }>('clippings', 'push_remote')
       await this.load()

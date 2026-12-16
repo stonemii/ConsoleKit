@@ -46,7 +46,8 @@ export const useSettingsStore = defineStore('settings', {
       branch: 'master',
       token: '',
       bookmarksPath: 'consolekit/bookmarks.json',
-      clippingsPath: 'clippings/backup.json',
+      // 新存储：目录下按日期放 YYYY-MM-DD.json；旧值 clippings/backup.json 自动兼容（取所在目录）
+      clippingsPath: 'clippings',
       apiBase: '',
     } as RemoteConfig,
     info: null as ShellInfo | null,

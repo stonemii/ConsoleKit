@@ -18,7 +18,7 @@ pub use config::ConfigStore;
 pub use db::KernelDb;
 pub use error::KernelError;
 pub use events::EventBus;
-pub use remote::RemoteRepo;
+pub use remote::{RemoteEntry, RemoteRepo};
 
 /// 统一域标识（brief §2：app | skill | command | bookmark）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

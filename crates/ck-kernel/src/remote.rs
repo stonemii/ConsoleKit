@@ -88,23 +88,22 @@ impl RemoteRepo {
         }
     }
 
-    fn encoded_path(&self) -> String {
-        self.path
-            .split('/')
+    fn encoded_path_of(path: &str) -> String {
+        path.split('/')
             .filter(|s| !s.is_empty())
             .map(urlencode)
             .collect::<Vec<_>>()
             .join("/")
     }
 
-    /// Contents API 的地址（Gitee 的 token 走 query，GitHub 走请求头）
-    pub fn content_url(&self, with_token: bool) -> String {
+    /// 任意相对路径的 Contents API 地址（Gitee 的 token 走 query，GitHub 走请求头）
+    fn content_url_for(&self, path: &str, with_token: bool) -> String {
         let base = format!(
             "{}/repos/{}/{}/contents/{}",
             self.root(),
             self.owner,
             self.repo,
-            self.encoded_path()
+            Self::encoded_path_of(path)
         );
         let branch = urlencode(&self.branch);
         if self.is_github() {
@@ -114,6 +113,11 @@ impl RemoteRepo {
         } else {
             format!("{base}?ref={branch}")
         }
+    }
+
+    /// Contents API 的地址（Gitee 的 token 走 query，GitHub 走请求头）
+    pub fn content_url(&self, with_token: bool) -> String {
+        self.content_url_for(&self.path, with_token)
     }
 
     /// 两个平台的鉴权头不同：GitHub 走 Bearer，Gitee 走 query/body 里的 access_token
@@ -141,7 +145,15 @@ impl RemoteRepo {
 
     /// 读取文件。`Ok(None)` 表示文件还不存在（首次备份的正常情况）。
     pub fn fetch(&self) -> Result<Option<(String, Option<String>)>, KernelError> {
-        let url = self.content_url(true);
+        self.fetch_path(&self.path)
+    }
+
+    /// 读取任意相对路径（剪藏按日期拆成多个文件后要按路径取）
+    pub fn fetch_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<(String, Option<String>)>, KernelError> {
+        let url = self.content_url_for(path, true);
         let mut req = ureq::get(&url);
         for (k, v) in self.headers() {
             req = req.header(&k, &v);
@@ -175,11 +187,79 @@ impl RemoteRepo {
         }
     }
 
+    /// 列目录（Contents API 的数组响应）。
+    ///
+    /// 目录不存在 / 为空都返回空 vec：Gitee 给 `[]` + 200，GitHub 给 404，这里统一掉。
+    pub fn list_dir(&self, dir: &str) -> Result<Vec<RemoteEntry>, KernelError> {
+        if self.token.trim().is_empty() {
+            return Err(KernelError::Module(
+                "还没填访问令牌（设置 → 云端仓库）".into(),
+            ));
+        }
+        let url = self.content_url_for(dir, true);
+        let mut req = ureq::get(&url);
+        for (k, v) in self.headers() {
+            req = req.header(&k, &v);
+        }
+        match req.call() {
+            Ok(mut r) => {
+                let v: Value = r
+                    .body_mut()
+                    .read_json()
+                    .map_err(|e| KernelError::Module(format!("目录返回不是 JSON：{e}")))?;
+                if v.is_null() {
+                    return Ok(Vec::new());
+                }
+                let Some(arr) = v.as_array() else {
+                    // 单文件响应（Map）说明这个路径是个文件不是目录
+                    return Err(KernelError::Module(format!(
+                        "远端路径不是目录：{dir}（请检查「剪藏存放目录」设置）"
+                    )));
+                };
+                Ok(arr
+                    .iter()
+                    .filter_map(|it| {
+                        let name = it.get("name").and_then(|x| x.as_str())?.to_string();
+                        let typ = it.get("type").and_then(|x| x.as_str()).unwrap_or("file");
+                        Some(RemoteEntry {
+                            path: it
+                                .get("path")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or(&name)
+                                .to_string(),
+                            sha: it
+                                .get("sha")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            is_dir: typ == "dir",
+                            name,
+                        })
+                    })
+                    .collect())
+            }
+            Err(ureq::Error::StatusCode(404)) => Ok(Vec::new()),
+            Err(ureq::Error::StatusCode(code)) => Err(KernelError::Module(self.describe_http(code))),
+            Err(e) => Err(KernelError::Module(format!("连不上仓库：{e}"))),
+        }
+    }
+
     /// 写请求的规划结果（纯数据）。
     ///
     /// 抽出来是为了能确定性地测「两个平台的差异」：Gitee 用 POST + token 在 body，
     /// GitHub 用 PUT + Authorization 头。真实发送只是把这份规划丢给 ureq。
     pub fn upload_plan(&self, content: &str, sha: Option<&str>, message: &str) -> UploadPlan {
+        self.upload_plan_at(&self.path, content, sha, message)
+    }
+
+    /// 任意相对路径的写请求规划
+    fn upload_plan_at(
+        &self,
+        path: &str,
+        content: &str,
+        sha: Option<&str>,
+        message: &str,
+    ) -> UploadPlan {
         let b64 = base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
             content.as_bytes(),
@@ -202,7 +282,7 @@ impl RemoteRepo {
             }
             UploadPlan {
                 method: "PUT",
-                url: self.content_url(false),
+                url: self.content_url_for(path, false),
                 body,
                 headers,
             }
@@ -218,7 +298,7 @@ impl RemoteRepo {
             }
             UploadPlan {
                 method: "POST",
-                url: self.content_url(false),
+                url: self.content_url_for(path, false),
                 body,
                 headers: vec![
                     ("Accept".to_string(), "application/json".to_string()),
@@ -230,13 +310,18 @@ impl RemoteRepo {
 
     /// 写入文件（覆盖）。更新已有文件时自动带上 sha——Contents API 的乐观锁。
     pub fn upload(&self, content: &str, message: &str) -> Result<Value, KernelError> {
+        self.upload_at(&self.path, content, message)
+    }
+
+    /// 写入任意相对路径（剪藏按日期拆分后逐文件写）
+    pub fn upload_at(&self, path: &str, content: &str, message: &str) -> Result<Value, KernelError> {
         if self.token.trim().is_empty() {
             return Err(KernelError::Module(
                 "还没填访问令牌（设置 → 云端仓库）".into(),
             ));
         }
-        let existing = self.fetch()?.and_then(|(_, sha)| sha);
-        let plan = self.upload_plan(content, existing.as_deref(), message);
+        let existing = self.fetch_path(path)?.and_then(|(_, sha)| sha);
+        let plan = self.upload_plan_at(path, content, existing.as_deref(), message);
 
         let mut req = if plan.method == "PUT" {
             ureq::put(&plan.url)
@@ -253,12 +338,22 @@ impl RemoteRepo {
         let _: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
         Ok(serde_json::json!({
             "repo": self.label(),
-            "path": self.path,
+            "path": path,
             "branch": self.branch,
             "sha": existing,
             "method": plan.method,
         }))
     }
+}
+
+/// 远端目录里的一项
+#[derive(Debug, Clone)]
+pub struct RemoteEntry {
+    pub name: String,
+    /// 仓库内相对路径
+    pub path: String,
+    pub sha: String,
+    pub is_dir: bool,
 }
 
 /// 一次写请求的完整描述（方法 / 地址 / body / 头）

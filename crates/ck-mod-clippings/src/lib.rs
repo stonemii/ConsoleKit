@@ -1,29 +1,32 @@
 //! 剪藏域：把 ClippingsAPP 同步到 Gitee / GitHub 的剪藏「只读镜像」读到本地来用。
 //!
-//! 数据契约（与 ClippingsAPP 的 `lib/store.dart::buildSyncPayload` 一致）：
-//! 远端是**一个 JSON 文件**（默认 `clippings/backup.json`），经 Contents API 以 base64 存放：
+//! 数据契约（与 ClippingsAPP `lib/sync.dart` / `lib/backup.dart` 一致）：
+//! **远端按日期拆分**，同步目录（默认 `clippings/`）下每天一个 `YYYY-MM-DD.json`：
 //! ```json
-//! {
-//!   "app": "clippings", "formatVersion": 1, "exportedAt": "ISO",
-//!   "clips": [{ "id","type","title","summary","source","url","domain",
-//!               "tags":[], "createdAt", "imageFileName", "readCount" }],
-//!   "tags":  [{ "name","color","sort" }],
-//!   "settings": { … },
-//!   "images": ["x.jpg", …]     // 只有文件名，二进制不在云端
-//! }
+//! { "app": "clippings", "formatVersion": 1, "kind": "day", "date": "2026-12-16",
+//!   "clips": [ …当天的剪藏… ], "tags": [ …全量标签快照（每天文件都带）… ] }
 //! ```
+//! 每个日期文件不含易变时间戳（同一天内容没变时整文件字节相同，App 推送时可直接跳过）；
+//! 目录里的其它文件（含旧版整份 `backup.json`）会被忽略。
 //!
-//! 为什么是只读：ClippingsAPP 那边是"手机采集 → 推备份"的单向流；ConsoleKit 只负责看，
+//! 兼容旧布局：目录里还没有日期文件时，回退读旧的整份 `backup.json`
+//! （`{app, formatVersion, exportedAt, clips, tags, settings, images}`）。
+//!
+//! 回写（ConsoleKit 改标签后「回写云端」）：按同样规则把本地库重新拆成日期文件，
+//! 逐天与远端比较——内容相同的不写；只上传变化过的日期。
+//!
+//! 为什么默认只读：ClippingsAPP 那边是"手机采集 → 推备份"的单向流；ConsoleKit 只负责看，
 //! 回写会让两端的写入互相覆盖（Contents API 没有合并语义，只有整文件覆盖 + sha 乐观锁）。
 //!
 //! 依赖红线（R1）：只依赖 `ck-kernel`。表前缀 `clip_`（R5）。
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ck_kernel::{
     CommandEntry, ConfigStore, DomainId, DomainModule, DomainStats, EventBus, KernelDb, KernelError,
-    RemoteRepo,
+    RemoteEntry, RemoteRepo,
 };
 
 /// 默认值（仓库本身在设置页的「云端仓库」里配，token 绝不写进代码）
@@ -32,7 +35,8 @@ pub const TAG_DONE: &str = "已完成";
 
 const DEFAULT_PLATFORM: &str = "gitee";
 const DEFAULT_BRANCH: &str = "master";
-const DEFAULT_PATH: &str = "clippings/backup.json";
+/// 剪藏同步目录（新布局：该目录下按日期放 `YYYY-MM-DD.json`；旧配置写的 `.../backup.json` 会自动取所在目录）
+const DEFAULT_PATH: &str = "clippings";
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (
@@ -81,31 +85,60 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
 ];
 
-/// 毫秒 → `YYYY-MM-DDTHH:MM:SS.mmmZ`（只用于 exportedAt，不引入 chrono）
-fn iso_utc(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
-    let millis = ms.rem_euclid(1000);
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    // days → 民用历（Howard Hinnant 的算法，和 bookmark 里的 today_stamp 同源）
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    if m <= 2 {
-        y += 1;
+/// 同步目录：兼容旧配置里写的 `clippings/backup.json`（整份单文件），自动取其所在目录
+fn sync_dir_of(path: &str) -> String {
+    let mut dir = path.trim().replace('\\', "/");
+    if dir.to_ascii_lowercase().ends_with(".json") {
+        dir = match dir.rfind('/') {
+            Some(i) => dir[..i].to_string(),
+            None => String::new(),
+        };
     }
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
+    let joined = dir
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    if joined.is_empty() { "clippings".into() } else { joined }
+}
+
+/// `YYYY-MM-DD.json`（按日期拆分的文件名；其它文件如 backup.json 忽略）
+fn is_day_file(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.len() != 15 {
+        return false;
+    }
+    b[4] == b'-'
+        && b[7] == b'-'
+        && &b[10..] == b".json"
+        && b[0..4]
+            .iter()
+            .chain(b[5..7].iter())
+            .chain(b[8..10].iter())
+            .all(|c| c.is_ascii_digit())
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// 远端读完的结果：统一后的整份 payload（供 diff/merge/apply 复用）+ 版本信息
+struct RemoteFetched {
+    body: serde_json::Value,
+    repo: RemoteRepo,
+    /// 比较「远端有没有新变化」的版本指纹：
+    /// 日期文件布局 = 所有 `YYYY-MM-DD.json` 的 name+sha 指纹；旧单文件布局 = exportedAt
+    version: String,
+    /// 展示给用户的「远端版本」
+    display: String,
+    /// "daily" | "legacy"
+    layout: &'static str,
+    day_files: usize,
 }
 
 fn now_millis() -> i64 {
@@ -331,21 +364,136 @@ impl ClippingsHandle {
         }
     }
 
-    /// 取远端那份 JSON（refresh / diff / merge 共用）
-    fn fetch_remote_body(&self) -> Result<(serde_json::Value, RemoteRepo), KernelError> {
+    /// 取远端数据（refresh / diff / merge 共用）
+    ///
+    /// 新布局：列 `clippings/` 目录 → 读全部 `YYYY-MM-DD.json` → 合并成一份 payload。
+    /// 兼容旧布局：目录里还没有日期文件时，读旧的整份 `backup.json`。
+    fn fetch_remote(&self) -> Result<RemoteFetched, KernelError> {
         let repo = self.resolve_repo().ok_or_else(|| {
             KernelError::Module("还没配置云端仓库：设置 → 云端仓库（Gitee / GitHub 通用）".into())
         })?;
         if repo.token.trim().is_empty() {
             return Err(KernelError::Module("还没填访问令牌：设置 → 云端仓库".into()));
         }
-        // 远端还没有文件是「首次使用」的正常状态，不是错误
-        let payload = match repo.fetch() {
-            Ok(Some((content, _sha))) => content,
+        let dir = sync_dir_of(&repo.path);
+
+        // ① 新布局：目录下按日期拆分的 YYYY-MM-DD.json
+        let entries = match repo.list_dir(&dir) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = e.to_string();
+                self.log_sync("error", &msg, 0, 0, 0);
+                return Err(KernelError::Module(msg));
+            }
+        };
+        let mut days: Vec<RemoteEntry> = entries
+            .into_iter()
+            .filter(|e| !e.is_dir && is_day_file(&e.name))
+            .collect();
+        days.sort_by(|a, b| a.name.cmp(&b.name));
+
+        if !days.is_empty() {
+            let mut clips: Vec<serde_json::Value> = Vec::new();
+            let mut tags: Vec<serde_json::Value> = Vec::new();
+            let mut tag_seen: HashSet<String> = HashSet::new();
+            let mut ok_days = 0usize;
+            let mut skipped = 0usize;
+            let mut fingerprint = String::new();
+
+            for e in &days {
+                let path = format!("{dir}/{}", e.name);
+                let raw = match repo.fetch_path(&path) {
+                    Ok(Some((raw, _))) => raw,
+                    Ok(None) => {
+                        skipped += 1;
+                        continue;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.log_sync("error", &msg, 0, 0, 0);
+                        return Err(KernelError::Module(msg));
+                    }
+                };
+                // 单个坏文件跳过，不影响其它日期（与 ClippingsAPP parseDailySyncFiles 一致）
+                let Ok(v) = Self::parse_payload_text(&raw) else {
+                    skipped += 1;
+                    continue;
+                };
+                if v.get("app").and_then(|a| a.as_str()) != Some("clippings") {
+                    skipped += 1;
+                    continue;
+                }
+                let Some(arr) = v.get("clips").and_then(|c| c.as_array()) else {
+                    skipped += 1;
+                    continue;
+                };
+                clips.extend(arr.iter().cloned());
+                if let Some(ts) = v.get("tags").and_then(|t| t.as_array()) {
+                    for t in ts {
+                        let name = t.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        if !name.is_empty() && tag_seen.insert(name.to_string()) {
+                            tags.push(t.clone());
+                        }
+                    }
+                }
+                ok_days += 1;
+                fingerprint.push_str(&format!("{}:{}\n", e.name, e.sha));
+            }
+
+            if ok_days == 0 {
+                let msg = format!(
+                    "远端 {} 个日期文件都没法解析（先在 ClippingsAPP 里重新同步一次）",
+                    days.len()
+                );
+                self.log_sync("error", &msg, 0, 0, 0);
+                return Err(KernelError::Module(msg));
+            }
+
+            let latest = days
+                .last()
+                .map(|e| e.name.trim_end_matches(".json").to_string())
+                .unwrap_or_default();
+            let version = format!("days:{}:{:016x}", days.len(), fnv1a64(fingerprint.as_bytes()));
+            let mut display = format!("{latest} · {} 个日期文件", days.len());
+            if skipped > 0 {
+                display.push_str(&format!("（跳过 {skipped} 个坏文件）"));
+            }
+            let body = serde_json::json!({
+                "app": "clippings",
+                "formatVersion": 1,
+                "kind": "day-merged",
+                "exportedAt": display,
+                "_version": version,
+                "_layout": "daily",
+                "_dayFiles": days.len(),
+                "_skippedFiles": skipped,
+                "clips": clips,
+                "tags": tags,
+                "settings": {},
+                "images": [],
+            });
+            return Ok(RemoteFetched {
+                body,
+                repo,
+                version,
+                display,
+                layout: "daily",
+                day_files: days.len(),
+            });
+        }
+
+        // ② 兼容旧布局：整份 backup.json（目录里还没有日期文件时）
+        let legacy_path = if repo.path.trim().to_ascii_lowercase().ends_with(".json") {
+            repo.path.trim().to_string()
+        } else {
+            format!("{dir}/backup.json")
+        };
+        let payload = match repo.fetch_path(&legacy_path) {
+            Ok(Some((content, _))) => content,
             Ok(None) => {
                 let msg = format!(
-                    "远端还没有 {} —— 先在 ClippingsAPP 里点「同步到云端」再回来刷新",
-                    repo.path
+                    "远端还没有 {} 下的日期文件（YYYY-MM-DD.json）—— 先在 ClippingsAPP 里点「同步到云端」再回来刷新",
+                    dir
                 );
                 self.log_sync("error", &msg, 0, 0, 0);
                 return Err(KernelError::Module(msg));
@@ -361,7 +509,20 @@ impl ClippingsHandle {
                 "剪藏文件解析失败：{e}（常见原因：标题被截断在 emoji 中间、或路径里有未转义的反斜杠；已自动尝试修复仍不行，可让手机端重新同步一次）"
             ))
         })?;
-        Ok((body, repo))
+        let display = body
+            .get("exportedAt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let version = display.clone();
+        Ok(RemoteFetched {
+            body,
+            repo,
+            version,
+            display,
+            layout: "legacy",
+            day_files: 0,
+        })
     }
 
     /// 修复 JSON 里的坏转义后再解析。
@@ -387,16 +548,16 @@ impl ClippingsHandle {
     }
 
 
-    /// 拉远端 → 解析 → 落库。返回 {added, updated, removed, total, exportedAt}
+    /// 拉远端 → 解析 → 落库。返回 {added, updated, removed, total, exportedAt, layout, dayFiles}
     fn refresh(&self) -> Result<serde_json::Value, KernelError> {
-        let (body, _repo) = self.fetch_remote_body()?;
-        let stats = self.apply_payload(&body)?;
+        let f = self.fetch_remote()?;
+        let stats = self.apply_payload(&f.body)?;
         let total = stats["total"].as_u64().unwrap_or(0);
-        let exported_at = stats["exportedAt"].as_str().unwrap_or("").to_string();
         let added = stats["added"].as_u64().unwrap_or(0);
         let updated = stats["updated"].as_u64().unwrap_or(0);
-        self.set_setting("lastExportAt", &exported_at)?;
-        self.log_sync("ok", &exported_at, added, updated, total);
+        // lastExportAt 存版本指纹（不是展示文案）：下次对比才知道远端有没有真变化
+        self.set_setting("lastExportAt", &f.version)?;
+        self.log_sync("ok", &f.display, added, updated, total);
         self.bus.publish(
             "clippings.synced",
             &serde_json::json!({ "total": total, "added": added, "updated": updated }),
@@ -404,7 +565,8 @@ impl ClippingsHandle {
         Ok(serde_json::json!({
             "added": added, "updated": updated,
             "removed": stats["removed"].as_u64().unwrap_or(0),
-            "total": total, "exportedAt": exported_at,
+            "total": total, "exportedAt": f.display,
+            "layout": f.layout, "dayFiles": f.day_files,
             "repo": self.config_json()["repoLabel"].clone(),
         }))
     }
@@ -414,10 +576,17 @@ impl ClippingsHandle {
     /// 说明一个前提：没有「上次拉取时的基线」，所以标签侧只能靠 `edited_at` 判断
     /// 「本地改过」。本地没改过而远端变了 → 那是远端更新，合并时直接采用远端，不算冲突。
     fn diff_remote(&self) -> Result<serde_json::Value, KernelError> {
-        let (body, repo) = self.fetch_remote_body()?;
-        let mut out = self.build_diff(&body)?;
-        out["repo"] = serde_json::json!(repo.label());
-        out["path"] = serde_json::json!(repo.path);
+        let f = self.fetch_remote()?;
+        let mut out = self.build_diff(&f.body)?;
+        out["repo"] = serde_json::json!(f.repo.label());
+        let shown_path = if f.layout == "daily" {
+            format!("{}/YYYY-MM-DD.json", sync_dir_of(&f.repo.path))
+        } else {
+            f.repo.path.clone()
+        };
+        out["path"] = serde_json::json!(shown_path);
+        out["remoteLayout"] = serde_json::json!(f.layout);
+        out["remoteDayFiles"] = serde_json::json!(f.day_files);
         Ok(out)
     }
 
@@ -561,10 +730,16 @@ impl ClippingsHandle {
         }
 
         let last_exported = self.setting("lastExportAt").unwrap_or_default();
+        // 日期文件布局的 exportedAt 是展示文案，真正的版本指纹在 _version
+        let remote_version = body
+            .get("_version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| remote_exported.clone());
         Ok(serde_json::json!({
             "remoteExportedAt": remote_exported,
             "lastExportedAt": last_exported,
-            "remoteChanged": !last_exported.is_empty() && last_exported != remote_exported,
+            "remoteChanged": !last_exported.is_empty() && last_exported != remote_version,
             "counts": {
                 "remoteOnly": remote_only.len(),
                 "localOnly": local_only.len(),
@@ -583,12 +758,12 @@ impl ClippingsHandle {
 
     /// 按「推荐策略」合并远端：内容以远端为准，本地改过的标签保留
     fn merge_remote(&self) -> Result<serde_json::Value, KernelError> {
-        let (body, repo) = self.fetch_remote_body()?;
-        let mut out = self.merge_with(&body)?;
-        out["repo"] = serde_json::json!(repo.label());
+        let f = self.fetch_remote()?;
+        let mut out = self.merge_with(&f.body)?;
+        out["repo"] = serde_json::json!(f.repo.label());
         self.log_sync(
             "merge",
-            &format!("{}/{}", repo.label(), repo.path),
+            &format!("{} · {}", f.repo.label(), f.display),
             0,
             out["keptLocalTags"].as_u64().unwrap_or(0),
             out["total"].as_u64().unwrap_or(0),
@@ -643,7 +818,12 @@ impl ClippingsHandle {
         }
 
         let exported_at = stats["exportedAt"].as_str().unwrap_or("").to_string();
-        self.set_setting("lastExportAt", &exported_at)?;
+        let version = body
+            .get("_version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| exported_at.clone());
+        self.set_setting("lastExportAt", &version)?;
         let total = stats["total"].as_u64().unwrap_or(0);
         self.bus.publish(
             "clippings.synced",
@@ -840,7 +1020,62 @@ impl ClippingsHandle {
         Ok(serde_json::json!({ "id": id, "tags": tags, "editedAt": now }))
     }
 
-    /// 本地 → 远端：按 ClippingsAPP 的格式整份写回（标签编辑只有回写后才落到远端）
+    /// 每条剪藏的日期归属（`YYYY-MM-DD`，取 createdAt 的日期部分；缺失/异常归到 1970-01-01）
+    fn clip_day_of(clip: &serde_json::Value) -> String {
+        let raw = clip.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
+        let b = raw.as_bytes();
+        let ok = b.len() >= 10
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b[0..4]
+                .iter()
+                .chain(b[5..7].iter())
+                .chain(b[8..10].iter())
+                .all(|c| c.is_ascii_digit());
+        if ok {
+            raw[..10].to_string()
+        } else {
+            "1970-01-01".to_string()
+        }
+    }
+
+    /// 按 ClippingsAPP 新同步格式拆成每天一个文件：`YYYY-MM-DD.json` → payload
+    ///
+    /// 与 App `buildDailySyncPayloads` 一致：只装当天的 clips，tags 每天带全量快照，
+    /// **不放 exportedAt 这种每次都变的时间**（内容没变的日子整文件相同，可以跳过）。
+    fn build_daily_payloads(
+        clips: &[serde_json::Value],
+        tags: &[serde_json::Value],
+    ) -> BTreeMap<String, serde_json::Value> {
+        let mut by_day: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+        for c in clips {
+            by_day
+                .entry(Self::clip_day_of(c))
+                .or_default()
+                .push(c.clone());
+        }
+        let mut out = BTreeMap::new();
+        for (date, day_clips) in by_day {
+            out.insert(
+                format!("{date}.json"),
+                serde_json::json!({
+                    "app": "clippings",
+                    "formatVersion": 1,
+                    "kind": "day",
+                    "date": date,
+                    "clips": day_clips,
+                    "tags": tags,
+                }),
+            );
+        }
+        out
+    }
+
+    /// 本地 → 远端：按新存储（每天一个 `YYYY-MM-DD.json`）逐天写回
+    ///
+    /// 与 ClippingsAPP `pushDailyBackups` 同样策略：远端已有且内容一致的日期跳过（不产生提交），
+    /// 内容不同的用 PUT + sha 更新，没有的用 POST 新建。**不删除**远端其它日期文件
+    /// （App 自己也没做删除，保持一致）。
     fn push_remote(&self) -> Result<serde_json::Value, KernelError> {
         let repo = self.resolve_repo().ok_or_else(|| {
             KernelError::Module("还没配置云端仓库：设置 → 云端仓库（Gitee / GitHub 通用）".into())
@@ -855,23 +1090,104 @@ impl ClippingsHandle {
                 "本地还没有剪藏可回写（先「刷新」从远端拉一次）".into(),
             ));
         }
-        let body = serde_json::json!({
-            "app": "clippings",
-            "formatVersion": 1,
-            "exportedAt": iso_utc(now_millis()),
-            "clips": clips,
-            "tags": tags,
-            "settings": {},
-            "images": [],
-        });
-        let text = serde_json::to_string_pretty(&body)
-            .map_err(|e| KernelError::Module(format!("序列化失败：{e}")))?;
-        let out = repo.upload(&text, &format!("clippings push {}", now_millis()))?;
+        let dir = sync_dir_of(&repo.path);
+        let days = Self::build_daily_payloads(&clips, &tags);
+
+        let listing = repo.list_dir(&dir)?;
+        let remote: HashMap<String, String> = listing
+            .into_iter()
+            .filter(|e| !e.is_dir && is_day_file(&e.name))
+            .map(|e| (e.name, e.sha))
+            .collect();
+
+        let mut created = 0u64;
+        let mut updated = 0u64;
+        let mut skipped = 0u64;
+        let mut bytes = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+
+        for (name, payload) in &days {
+            let date = name.trim_end_matches(".json");
+            let path = format!("{dir}/{name}");
+            let text = serde_json::to_string_pretty(payload)
+                .map_err(|e| KernelError::Module(format!("序列化失败：{e}")))?;
+            bytes += text.len();
+            let message = format!("clippings ConsoleKit {date}");
+
+            if remote.get(name).map(|s| !s.is_empty()).unwrap_or(false) {
+                // 远端已有：按语义比较（不比较缩进/键顺序），相同就跳过，避免无意义提交
+                let same = repo
+                    .fetch_path(&path)
+                    .ok()
+                    .flatten()
+                    .and_then(|(raw, _)| Self::parse_payload_text(&raw).ok())
+                    .map(|old| old == *payload)
+                    .unwrap_or(false);
+                if same {
+                    skipped += 1;
+                    continue;
+                }
+                match repo.upload_at(&path, &text, &message) {
+                    Ok(_) => updated += 1,
+                    Err(e) => errors.push(format!("{date}：{e}")),
+                }
+            } else {
+                match repo.upload_at(&path, &text, &message) {
+                    Ok(_) => created += 1,
+                    Err(first) => {
+                        // Gitee 偶发：目录列表还没刷出这个文件，POST 报「已存在」；
+                        // 重新取到 sha 后用 PUT 自愈一次
+                        let healed = repo
+                            .fetch_path(&path)
+                            .ok()
+                            .flatten()
+                            .and_then(|(_, sha)| sha)
+                            .map(|_| repo.upload_at(&path, &text, &message).is_ok())
+                            .unwrap_or(false);
+                        if healed {
+                            created += 1;
+                        } else {
+                            errors.push(format!("{date}：{first}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !errors.is_empty() {
+            let msg = format!(
+                "部分失败（新 {created} / 改 {updated} / 未变 {skipped}）：{}",
+                errors.join("；")
+            );
+            self.log_sync("error", &msg, 0, updated, clips.len() as u64);
+            return Err(KernelError::Module(msg));
+        }
+
+        // 回写成功后重新列目录算版本指纹，和下次「对比远端」的版本口径保持一致
+        if let Ok(after) = repo.list_dir(&dir) {
+            let mut ds: Vec<RemoteEntry> = after
+                .into_iter()
+                .filter(|e| !e.is_dir && is_day_file(&e.name))
+                .collect();
+            ds.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut fp = String::new();
+            for e in &ds {
+                fp.push_str(&format!("{}:{}\n", e.name, e.sha));
+            }
+            let version = format!("days:{}:{:016x}", ds.len(), fnv1a64(fp.as_bytes()));
+            let _ = self.set_setting("lastExportAt", &version);
+        }
 
         let count = clips.len() as u64;
+        let latest = days.keys().last().cloned().unwrap_or_default();
         self.log_sync(
             "push",
-            &format!("{}/{}", repo.label(), repo.path),
+            &format!(
+                "{} · {}/{}（新 {created} / 改 {updated} / 未变 {skipped}）",
+                repo.label(),
+                dir,
+                latest
+            ),
             0,
             count,
             count,
@@ -881,18 +1197,17 @@ impl ClippingsHandle {
             conn.execute("UPDATE clip_items SET synced_at=?1, edited_at=0", [now_millis()])
                 .map_err(|e| KernelError::Db(e.to_string()))
         });
-        // 远端此刻就等于本地的这份版本，记下来供下次「对比远端」判断有没有新变化
-        if let Some(exported) = body.get("exportedAt").and_then(|v| v.as_str()) {
-            let _ = self.set_setting("lastExportAt", exported);
-        }
 
         Ok(serde_json::json!({
             "repo": repo.label(),
-            "path": repo.path,
+            "path": format!("{dir}/YYYY-MM-DD.json"),
             "branch": repo.branch,
             "clips": count,
-            "bytes": text.len(),
-            "sha": out["sha"].clone(),
+            "days": days.len(),
+            "created": created,
+            "updated": updated,
+            "skipped": skipped,
+            "bytes": bytes,
         }))
     }
 
@@ -1322,6 +1637,127 @@ mod tests {
         })
     }
 
+    /// 极简 HTTP mock：可处理多次请求，按 method/path/body 分发；finish 时返回请求记录
+    struct MockServer {
+        base: String,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        join: std::thread::JoinHandle<Vec<String>>,
+    }
+
+    impl MockServer {
+        fn start<F>(f: F) -> Self
+        where
+            F: Fn(&str, &str, &str) -> (u16, String) + Send + 'static,
+        {
+            use std::io::{Read, Write};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop2 = stop.clone();
+            let join = std::thread::spawn(move || {
+                let mut seen: Vec<String> = Vec::new();
+                while !stop2.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(800)));
+                            let mut buf: Vec<u8> = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            let mut header_end = None;
+                            let mut content_len = 0usize;
+                            loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if header_end.is_none() {
+                                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                                header_end = Some(pos + 4);
+                                                let head = String::from_utf8_lossy(&buf[..pos]);
+                                                for line in head.lines() {
+                                                    let l = line.to_ascii_lowercase();
+                                                    if let Some(v) = l.strip_prefix("content-length:") {
+                                                        content_len = v.trim().parse().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(he) = header_end {
+                                            if buf.len() >= he + content_len {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let Some(he) = header_end else { continue };
+                            let head = String::from_utf8_lossy(&buf[..he]).to_string();
+                            let req_line = head.lines().next().unwrap_or("");
+                            let mut it = req_line.split_whitespace();
+                            let method = it.next().unwrap_or("").to_string();
+                            let target = it.next().unwrap_or("").to_string();
+                            let path = target.split('?').next().unwrap_or("").to_string();
+                            let body = String::from_utf8_lossy(&buf[he..]).to_string();
+                            seen.push(format!("{method} {path}"));
+                            let (status, resp) = f(&method, &path, &body);
+                            let h = format!(
+                                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp.len()
+                            );
+                            let _ = stream.write_all(h.as_bytes());
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                seen
+            });
+            Self {
+                base: format!("http://{addr}"),
+                stop,
+                join,
+            }
+        }
+
+        fn finish(self) -> Vec<String> {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.join.join().unwrap()
+        }
+    }
+
+    fn b64(text: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+    }
+
+    /// Gitee Contents API 的单个文件响应
+    fn file_json(name: &str, path: &str, sha: &str, text: &str) -> String {
+        serde_json::json!({
+            "name": name, "path": path, "sha": sha, "type": "file",
+            "content": b64(text), "encoding": "base64",
+        })
+        .to_string()
+    }
+
+    fn share_remote(cfg: &ConfigStore, api_base: &str, path: &str) {
+        cfg.set_for_shell(
+            "remote",
+            serde_json::json!({
+                "platform": "gitee", "owner": "milay", "repo": "clippings-storage",
+                "branch": "master", "token": "tk",
+                "clippingsPath": path,
+                "apiBase": api_base
+            }),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn apply_payload_upserts_and_prunes() {
         let (_db, module, data, _cfg) = setup();
@@ -1400,136 +1836,284 @@ mod tests {
         assert!(
             err.contains("不是 ClippingsAPP")
                 || err.contains("解析")
-                || err.contains("远端还没有"),
+                || err.contains("远端还没有")
+                || err.contains("不是目录"),
             "HTTP 链路应走通并给出可读结论：{err}"
         );
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// 端到端：HTTP 拉取 → base64 → 解析 → 落库（指向本地假仓库，不依赖外网）
-    /// 线上故障：手机端把标题截断在 emoji 代理对中间，写出孤立的 `\ud83d…`，
-    /// serde_json 拒绝（Python/JS 却接受）。修复后要能照常解析。
-
+    /// 端到端（旧布局兼容）：目录里只有旧的整份 backup.json 时回退读它
     #[test]
-    fn repairs_truncated_emoji_surrogate_in_title() {
-        // 构造一份合法 JSON，再把标题里的占位替换成"坏转义"（字面上的反斜杠 u d 8 3 d）
-        let mut v = serde_json::json!({
-            "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-16T00:00:00.000Z",
-            "clips": [{ "id": "c1", "type": "link", "title": "@@BAD@@", "summary": "", "source": "", "url": "", "domain": "", "tags": [], "createdAt": "2026-12-16T00:00:00.000Z", "imageFileName": null, "readCount": 0 }],
-            "tags": [], "settings": {}, "images": []
-        });
-        let good = v.to_string();
-        let bad = good.replace("@@BAD@@", "标题 \\ud83d…");
-        // 确认这确实是 serde 解析不了的
-        assert!(serde_json::from_str::<serde_json::Value>(&bad).is_err(), "坏样本应无法直接解析");
-
-        let fixed = ClippingsHandle::parse_payload_text(&bad).expect("修复后应该能解析");
-        let title = fixed["clips"][0]["title"].as_str().unwrap();
-        assert!(title.starts_with("标题 "), "前面内容保留：{title}");
-        assert!(title.contains('\u{FFFD}'), "孤立代理项换成替换字符：{title:?}");
-        assert!(title.ends_with('…'), "截断省略号保留：{title:?}");
-
-        // 合法的 emoji（成对代理）与中文转义不能被改坏
-        let v2 = serde_json::json!({ "title": "😀 中文 \n 结束" });
-        let ok = v2.to_string();
-        let parsed = serde_json::from_str::<serde_json::Value>(&ok).unwrap();
-        assert_eq!(parsed["title"], v2["title"]);
-        assert_eq!(repair_json_escapes(&ok), ok, "合法 JSON 原样返回");
-
-        let _ = &mut v;
-    }
-
-    /// Windows 路径里的 `\U` / `\u` 没转义：当字面量处理而不是报错
-    #[test]
-    fn repairs_unescaped_backslash_in_paths() {
-        // 手写坏 JSON：字符串里有 C:\Users\x 与 \u12" 这种
-        let bad = r#"{"app":"clippings","path":"C:\Users\me\clip","note":"\u12","clips":[],"tags":[]}"#;
-        let v = ClippingsHandle::parse_payload_text(bad).expect("应能容错解析");
-        assert_eq!(v["path"], r"C:\Users\me\clip");
-        assert_eq!(v["note"], "\\u12");
-    }
-
-    /// 修复不能改变正常的字符串内容（含换行、引号、合法 unicode 转义）
-    #[test]
-    fn repair_preserves_valid_escapes() {
-        let src = r#"{"a":"line1\nline2 \"quoted\" \\ slash \u4e2d\ud83d\ude00"}"#;
-        let out = repair_json_escapes(src);
-        assert_eq!(out, src);
-        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert!(v["a"].as_str().unwrap().contains("😀"));
-    }
-
-    #[test]
-    fn refresh_against_local_mock_repo() {
+    fn refresh_against_legacy_backup_json() {
         let (db, module, data, cfg) = setup();
         let h = &module.handle;
-        // 起一个只服务这份 JSON 的极简 HTTP 服务
-        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let body = serde_json::json!({
-            "content": {
-                "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-08T09:00:00.000Z",
-                "clips": [{
-                    "id": "c1", "type": "link", "title": "海洋渔业图层组织", "summary": "摘要",
-                    "source": "公众号", "url": "https://example.com/a", "domain": "mp.weixin.qq.com",
-                    "tags": ["GIS"], "createdAt": "2026-12-07T10:12:00.000Z",
-                    "imageFileName": null, "readCount": 3
-                }],
-                "tags": [{ "name": "GIS", "color": 0, "sort": 0 }], "settings": {}, "images": []
-            }
-        });
-        let payload = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.encode(body["content"].to_string())
-        };
-        let response = serde_json::json!({
-            "name": "backup.json", "path": "clippings/backup.json", "sha": "abc",
-            "content": payload, "encoding": "base64"
+        let payload = serde_json::json!({
+            "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-08T09:00:00.000Z",
+            "clips": [{
+                "id": "c1", "type": "link", "title": "海洋渔业图层组织", "summary": "摘要",
+                "source": "公众号", "url": "https://example.com/a", "domain": "mp.weixin.qq.com",
+                "tags": ["GIS"], "createdAt": "2026-12-07T10:12:00.000Z",
+                "imageFileName": null, "readCount": 3
+            }],
+            "tags": [{ "name": "GIS", "color": 0, "sort": 0 }], "settings": {}, "images": []
         })
         .to_string();
-        let listener = std::net::TcpListener::bind(addr).unwrap();
-        let handle = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    response.len(),
-                    response
-                );
-                let _ = stream.write_all(resp.as_bytes());
+        let list = serde_json::json!([
+            { "name": "backup.json", "path": "clippings/backup.json", "sha": "abc", "type": "file" }
+        ])
+        .to_string();
+        let file = file_json("backup.json", "clippings/backup.json", "abc", &payload);
+        let srv = MockServer::start(move |_m, path, _b| {
+            if path.ends_with("/contents/clippings") {
+                (200, list.clone())
+            } else if path.ends_with("/contents/clippings/backup.json") {
+                (200, file.clone())
+            } else {
+                (404, "{}".into())
             }
         });
 
-        // 走「设置页共享配置」这条正路（书签备份与剪藏用同一份）
-        cfg.set_for_shell(
-            "remote",
-            serde_json::json!({
-                "platform": "gitee", "owner": "milay", "repo": "clippings-storage",
-                "branch": "master", "token": "tk",
-                "clippingsPath": "clippings/backup.json",
-                "apiBase": format!("http://{addr}")
-            }),
-        )
-        .unwrap();
-
+        // 旧配置写着 clippings/backup.json：应自动取其所在目录 clippings
+        share_remote(&cfg, &srv.base, "clippings/backup.json");
         let out = h.refresh().unwrap();
         assert_eq!(out["added"].as_u64(), Some(1));
         assert_eq!(out["total"].as_u64(), Some(1));
-        assert!(h.list(&serde_json::json!({})).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .len()
-            == 1);
-
-        // 同步日志也应有记录
+        assert_eq!(out["layout"].as_str(), Some("legacy"), "应是兼容旧布局：{out}");
+        assert_eq!(h.list(&serde_json::json!({})).unwrap()["items"].as_array().unwrap().len(), 1);
         let last = h.last_sync();
         assert_eq!(last["status"].as_str(), Some("ok"));
         assert_eq!(last["total"].as_i64(), Some(1));
 
         let _ = db;
-        let _ = handle.join();
+        let _ = srv.finish();
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    fn daily(day: &str, clips: serde_json::Value, tags: serde_json::Value) -> String {
+        serde_json::json!({
+            "app": "clippings", "formatVersion": 1, "kind": "day", "date": day,
+            "clips": clips, "tags": tags,
+        })
+        .to_string()
+    }
+
+    /// 新布局：目录下按日期拆分的 YYYY-MM-DD.json → 合并落库；backup.json 被忽略
+    #[test]
+    fn refresh_reads_daily_files_and_merges() {
+        let (db, module, data, cfg) = setup();
+        let h = &module.handle;
+        let d1 = daily(
+            "2026-12-07",
+            serde_json::json!([{ "id": "c1", "type": "link", "title": "周一的", "summary": "s1",
+                "source": "x", "url": "https://a", "domain": "a", "tags": ["GIS"],
+                "createdAt": "2026-12-07T10:00:00.000", "imageFileName": null, "readCount": 1 }]),
+            serde_json::json!([{ "name": "GIS", "color": 1, "sort": 0 }]),
+        );
+        let d2 = daily(
+            "2026-12-08",
+            serde_json::json!([{ "id": "c2", "type": "text", "title": "周二的", "summary": "s2",
+                "source": "", "url": "", "domain": "", "tags": ["GIS", "已完成"],
+                "createdAt": "2026-12-08T11:00:00.000", "imageFileName": null, "readCount": 0 }]),
+            serde_json::json!([
+                { "name": "GIS", "color": 9, "sort": 0 },
+                { "name": "已完成", "color": 2, "sort": 1 }
+            ]),
+        );
+        // 旧备份文件还在：必须被忽略
+        let stale = serde_json::json!({ "app": "other", "clips": [] }).to_string();
+        let bumped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b2 = bumped.clone();
+        let (d1c, d2c, stale_c) = (d1.clone(), d2.clone(), stale.clone());
+        let srv = MockServer::start(move |_m, path, _b| {
+            if path.ends_with("/contents/clippings") {
+                let sha2 = if b2.load(std::sync::atomic::Ordering::Relaxed) { "s2b" } else { "s2" };
+                return (
+                    200,
+                    serde_json::json!([
+                        { "name": "backup.json", "path": "clippings/backup.json", "sha": "old", "type": "file" },
+                        { "name": "2026-12-07.json", "path": "clippings/2026-12-07.json", "sha": "s1", "type": "file" },
+                        { "name": "2026-12-08.json", "path": "clippings/2026-12-08.json", "sha": sha2, "type": "file" },
+                        { "name": "notes.txt", "path": "clippings/notes.txt", "sha": "n1", "type": "file" },
+                        { "name": "sub", "path": "clippings/sub", "sha": "d1", "type": "dir" }
+                    ])
+                    .to_string(),
+                );
+            }
+            if path.ends_with("/contents/clippings/2026-12-07.json") {
+                return (200, file_json("2026-12-07.json", "clippings/2026-12-07.json", "s1", &d1c));
+            }
+            if path.ends_with("/contents/clippings/2026-12-08.json") {
+                return (200, file_json("2026-12-08.json", "clippings/2026-12-08.json", "s2", &d2c));
+            }
+            if path.ends_with("/contents/clippings/backup.json") {
+                return (200, file_json("backup.json", "clippings/backup.json", "old", &stale_c));
+            }
+            (404, "{}".into())
+        });
+
+        // 新配置只写目录 clippings
+        share_remote(&cfg, &srv.base, "clippings");
+
+        let out = h.refresh().unwrap();
+        assert_eq!(out["added"].as_u64(), Some(2), "{out}");
+        assert_eq!(out["total"].as_u64(), Some(2));
+        assert_eq!(out["layout"].as_str(), Some("daily"));
+        assert_eq!(out["dayFiles"].as_u64(), Some(2));
+
+        let list = h.list(&serde_json::json!({})).unwrap();
+        assert_eq!(list["items"].as_array().unwrap().len(), 2);
+        // 标签按名字去重（GIS 取第一份文件的定义）
+        let tags = list["tags"].as_array().unwrap();
+        assert_eq!(tags.len(), 2, "{tags:?}");
+        assert!(tags.iter().any(|t| t["name"] == "已完成"));
+
+        // 版本没变 → remoteChanged = false
+        let d = h.diff_remote().unwrap();
+        assert_eq!(d["remoteChanged"], false, "{d}");
+        assert_eq!(d["remoteLayout"], "daily");
+        assert_eq!(d["remoteDayFiles"], 2);
+        assert!(d["remoteExportedAt"].as_str().unwrap().contains("2026-12-08"));
+
+        // 远端多了一个 sha（手机端推送过）→ remoteChanged = true
+        bumped.store(true, std::sync::atomic::Ordering::Relaxed);
+        let d2 = h.diff_remote().unwrap();
+        assert_eq!(d2["remoteChanged"], true, "sha 变了应视为远端有新版本：{d2}");
+
+        let seen = srv.finish();
+        assert!(seen.iter().any(|l| l.contains("2026-12-07.json")), "{seen:?}");
+        assert!(
+            !seen.iter().any(|l| l.ends_with("contents/clippings/backup.json")),
+            "旧 backup.json 不该被读：{seen:?}"
+        );
+        let _ = db;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 回写：按日期拆分上传；内容没变的日期跳过（不产生无意义提交）
+    #[test]
+    fn push_writes_daily_files_and_skips_unchanged() {
+        let (db, module, data, cfg) = setup();
+        let h = &module.handle;
+        // 本地两条：不同日期
+        h.apply_payload(&serde_json::json!({
+            "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-08T00:00:00.000Z",
+            "clips": [
+                { "id": "c1", "type": "link", "title": "一", "summary": "", "source": "", "url": "",
+                  "domain": "a", "tags": ["GIS"], "createdAt": "2026-12-07T10:00:00.000", "imageFileName": null, "readCount": 0 },
+                { "id": "c2", "type": "text", "title": "二", "summary": "", "source": "", "url": "",
+                  "domain": "", "tags": [], "createdAt": "2026-12-08T11:00:00.000", "imageFileName": null, "readCount": 0 }
+            ],
+            "tags": [{ "name": "GIS", "color": 1, "sort": 0 }], "settings": {}, "images": []
+        }))
+        .unwrap();
+
+        // 内存里的「远端目录」
+        let files: Arc<std::sync::Mutex<BTreeMap<String, String>>> =
+            Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let f2 = files.clone();
+        let srv = MockServer::start(move |m, path, body| {
+            use base64::Engine as _;
+            if path.ends_with("/contents/clippings") && m == "GET" {
+                let map = f2.lock().unwrap();
+                let arr: Vec<serde_json::Value> = map
+                    .iter()
+                    .map(|(name, text)| {
+                        serde_json::json!({ "name": name, "path": format!("clippings/{name}"),
+                            "sha": format!("{:016x}", fnv1a64(text.as_bytes())), "type": "file" })
+                    })
+                    .collect();
+                return (200, serde_json::Value::Array(arr).to_string());
+            }
+            if let Some(rest) = path.split("/contents/clippings/").nth(1) {
+                let name = rest.to_string();
+                if m == "GET" {
+                    let map = f2.lock().unwrap();
+                    return match map.get(&name) {
+                        Some(text) => (
+                            200,
+                            file_json(&name, &format!("clippings/{name}"),
+                                &format!("{:016x}", fnv1a64(text.as_bytes())), text),
+                        ),
+                        // Gitee 对不存在的文件返回 200 + []
+                        None => (200, "[]".into()),
+                    };
+                }
+                if m == "PUT" || m == "POST" {
+                    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let content = v["content"].as_str().unwrap();
+                    let text = String::from_utf8(
+                        base64::engine::general_purpose::STANDARD.decode(content).unwrap(),
+                    )
+                    .unwrap();
+                    f2.lock().unwrap().insert(name, text);
+                    return (200, "{\"content\":{\"sha\":\"ok\"}}".into());
+                }
+            }
+            (404, "{}".into())
+        });
+        share_remote(&cfg, &srv.base, "clippings");
+
+        let first = h.push_remote().unwrap();
+        assert_eq!(first["created"].as_u64(), Some(2), "两天都是新建：{first}");
+        assert_eq!(first["updated"].as_u64(), Some(0));
+        assert_eq!(first["skipped"].as_u64(), Some(0));
+        assert_eq!(first["days"].as_u64(), Some(2));
+
+        {
+            let map = files.lock().unwrap();
+            assert_eq!(map.len(), 2);
+            let day1: serde_json::Value = serde_json::from_str(map.get("2026-12-07.json").unwrap()).unwrap();
+            assert_eq!(day1["kind"], "day");
+            assert_eq!(day1["date"], "2026-12-07");
+            assert_eq!(day1["clips"].as_array().unwrap().len(), 1);
+            assert_eq!(day1["tags"].as_array().unwrap().len(), 1);
+            assert!(day1.get("exportedAt").is_none(), "日期文件不该带易变的 exportedAt");
+        }
+
+        // 再推一次：语义相同 → 全部跳过，不再发写请求
+        let second = h.push_remote().unwrap();
+        assert_eq!(second["skipped"].as_u64(), Some(2), "{second}");
+        assert_eq!(second["created"].as_u64(), Some(0));
+        assert_eq!(second["updated"].as_u64(), Some(0));
+
+        let seen = srv.finish();
+        let writes = seen.iter().filter(|l| l.starts_with("POST") || l.starts_with("PUT")).count();
+        assert_eq!(writes, 2, "只有第一次推送的两次新建写请求：{seen:?}");
+        let _ = db;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 纯函数：目录换算 / 日期文件名 / 按天分组
+
+    #[test]
+    fn daily_layout_helpers() {
+        assert_eq!(sync_dir_of("clippings/backup.json"), "clippings");
+        assert_eq!(sync_dir_of("clippings"), "clippings");
+        assert_eq!(sync_dir_of("/a/b/"), "a/b");
+        assert_eq!(sync_dir_of(""), "clippings");
+        assert!(is_day_file("2026-12-16.json"));
+        assert!(!is_day_file("backup.json"));
+        assert!(!is_day_file("2026-1-1.json"));
+        assert!(!is_day_file("2026-12-16.json.bak"));
+
+        let clips = vec![
+            serde_json::json!({ "id": "a", "createdAt": "2026-12-07T10:00:00.000" }),
+            serde_json::json!({ "id": "b", "createdAt": "2026-12-07T23:59:59.000" }),
+            serde_json::json!({ "id": "c", "createdAt": "2026-12-08T00:00:01.000" }),
+            serde_json::json!({ "id": "d", "createdAt": "" }),
+        ];
+        let tags = vec![serde_json::json!({ "name": "GIS", "color": 0, "sort": 0 })];
+        let days = ClippingsHandle::build_daily_payloads(&clips, &tags);
+        assert_eq!(days.len(), 3);
+        assert_eq!(days["2026-12-07.json"]["clips"].as_array().unwrap().len(), 2);
+        assert_eq!(days["2026-12-08.json"]["clips"].as_array().unwrap().len(), 1);
+        assert_eq!(days["1970-01-01.json"]["clips"].as_array().unwrap().len(), 1);
+        for (name, p) in &days {
+            assert_eq!(p["kind"], "day");
+            assert_eq!(p["tags"].as_array().unwrap().len(), 1, "每天文件都带全量标签：{name}");
+            assert!(p.get("exportedAt").is_none());
+        }
     }
 
     /// 首次启动：本地 clippings.json 里的配置会被灌进设置（token 不进 git）

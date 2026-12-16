@@ -191,11 +191,11 @@ async function openDataDir() {
               />
             </label>
             <label class="field wide">
-              <span>剪藏文件路径</span>
+              <span>剪藏存放目录</span>
               <input
                 v-model="settings.remote.clippingsPath"
                 type="text"
-                placeholder="clippings/backup.json"
+                placeholder="clippings（日期文件 YYYY-MM-DD.json 放这里）"
                 spellcheck="false"
               />
             </label>
