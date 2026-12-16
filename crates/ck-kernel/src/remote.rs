@@ -296,8 +296,10 @@ impl RemoteRepo {
             if let Some(sha) = sha {
                 body["sha"] = Value::String(sha.to_string());
             }
+            // Gitee 的规则：新建用 POST，更新已有文件必须 PUT + sha；
+            // 之前这里写死 POST，更新会被 400 拒掉（回写云端"没效果"的根因）
             UploadPlan {
-                method: "POST",
+                method: if sha.is_some() { "PUT" } else { "POST" },
                 url: self.content_url_for(path, false),
                 body,
                 headers: vec![
@@ -465,6 +467,12 @@ mod tests {
             .unwrap();
         assert_eq!(String::from_utf8(decoded).unwrap(), "{\"a\":1}");
         assert!(g.body.get("sha").is_none(), "首次写入不带 sha");
+
+        // 更新已有文件：Gitee 必须 PUT + sha（写死 POST 会被 400 拒）
+        let g_up = gitee.upload_plan("{\"a\":2}", Some("sha-old"), "msg");
+        assert_eq!(g_up.method, "PUT", "Gitee 更新已有文件要用 PUT");
+        assert_eq!(g_up.body["sha"], "sha-old");
+        assert_eq!(g_up.body["access_token"], "tk-gitee");
 
         let github = RemoteRepo::from_value(
             &json!({ "platform": "github", "owner": "a", "repo": "b", "token": "tk-gh",

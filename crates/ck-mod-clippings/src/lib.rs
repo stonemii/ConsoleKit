@@ -1958,6 +1958,10 @@ mod tests {
                         None => (200, "[]".into()),
                     };
                 }
+                // 模拟 Gitee 的真实规则：已存在的文件用 POST 会 400（更新必须 PUT + sha）
+                if m == "POST" && f2.lock().unwrap().contains_key(&name) {
+                    return (400, "{\"message\":\"文件名已存在\"}".into());
+                }
                 if m == "PUT" || m == "POST" {
                     let v: serde_json::Value = serde_json::from_str(body).unwrap();
                     let content = v["content"].as_str().unwrap();

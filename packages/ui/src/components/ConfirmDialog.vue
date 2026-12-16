@@ -13,6 +13,8 @@ const props = defineProps<{
   detail?: string[]
   confirmText?: string
   danger?: boolean
+  /** 确认后的异步处理中：禁用按钮、禁止关闭（防止重复提交/关掉看不到结果） */
+  busy?: boolean
 }>()
 
 const emit = defineEmits<{ confirm: []; cancel: [] }>()
@@ -20,7 +22,7 @@ const emit = defineEmits<{ confirm: []; cancel: [] }>()
 // Esc 兜底：栈空时（或 capture 分发未消费时）由组件自行响应 Esc 取消。
 // 栈消费时 App.vue 的 capture 分发器会 stopPropagation，此处收不到。
 function onDlgKey(e: KeyboardEvent) {
-  if (props.open && e.key === 'Escape') {
+  if (props.open && !props.busy && e.key === 'Escape') {
     emit('cancel')
   }
 }
@@ -30,7 +32,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onDlgKey))
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="ck-confirm-scrim" @click.self="emit('cancel')">
+    <div v-if="open" class="ck-confirm-scrim" @click.self="!busy && emit('cancel')">
       <div class="ck-confirm" role="alertdialog" :aria-label="title">
         <div class="head">
           <span class="icon" :class="{ danger }">!</span>
@@ -46,9 +48,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onDlgKey))
         <div class="foot">
           <span class="hint">Enter 确认 · Esc 取消</span>
           <div class="buttons">
-            <button class="btn ghost" type="button" @click="emit('cancel')">取消</button>
-            <button class="btn" :class="danger ? 'danger' : 'primary'" type="button" @click="emit('confirm')">
-              {{ confirmText ?? '确认' }}
+            <button class="btn ghost" type="button" :disabled="busy" @click="emit('cancel')">取消</button>
+            <button
+              class="btn"
+              :class="danger ? 'danger' : 'primary'"
+              type="button"
+              :disabled="busy"
+              @click="!busy && emit('confirm')"
+            >
+              {{ busy ? '处理中…' : (confirmText ?? '确认') }}
             </button>
           </div>
         </div>

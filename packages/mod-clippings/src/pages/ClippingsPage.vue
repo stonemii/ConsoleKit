@@ -161,22 +161,37 @@ async function startTagEdit() {
   tagInputEl.value?.focus()
 }
 
-/** 标记完成 = 加固定标签「已完成」（不新增字段，回写后手机端也能按标签筛） */
+/**
+ * 标记完成 / 标记废弃 二选一：打上一个会同时去掉另一个
+ * （都只是固定标签，不新增字段，回写后手机端也能按标签筛）
+ */
 async function markDone() {
   const it = selected.value
   if (!it || isDone.value) return
-  await applyTags([...it.tags, TAG_DONE])
-  store.flash('info', '已标记完成 · 记得「回写云端」同步到手机端')
+  const switched = it.tags.includes(TAG_DISCARD)
+  await applyTags([...it.tags.filter((t) => t !== TAG_DISCARD), TAG_DONE])
+  store.flash(
+    'info',
+    switched
+      ? '已改为完成（取消废弃）· 记得「回写云端」同步到手机端'
+      : '已标记完成 · 记得「回写云端」同步到手机端'
+  )
 }
 
 const isDiscarded = computed(() => selected.value?.tags.includes(TAG_DISCARD) ?? false)
 
-/** 标记废弃 = 加固定标签「已废弃」（与标记完成同一套：纯标签，回写后手机端可见） */
+/** 标记废弃：打上「已废弃」并去掉「已完成」（与完成互斥） */
 async function markDiscard() {
   const it = selected.value
   if (!it || isDiscarded.value) return
-  await applyTags([...it.tags, TAG_DISCARD])
-  store.flash('info', '已标记废弃 · 记得「回写云端」同步到手机端')
+  const switched = it.tags.includes(TAG_DONE)
+  await applyTags([...it.tags.filter((t) => t !== TAG_DONE), TAG_DISCARD])
+  store.flash(
+    'info',
+    switched
+      ? '已改为废弃（取消完成）· 记得「回写云端」同步到手机端'
+      : '已标记废弃 · 记得「回写云端」同步到手机端'
+  )
 }
 
 /** 删除：本地移除并记墓碑；回写云端时对应日期文件去掉它（手机端同步后也删掉） */
@@ -258,9 +273,12 @@ async function refreshAnyway() {
 /** 远端有新版本时（手机端推过），回写会覆盖它——拦住先提醒 */
 const pushRemoteChanged = ref(false)
 const checkingRemote = ref(false)
+/** 回写失败原因：显示在确认框里（之前失败只写到被遮罩挡住的顶部条，看起来像点了没反应） */
+const pushError = ref('')
 
 async function openPush() {
   confirmPush.value = true
+  pushError.value = ''
   pushRemoteChanged.value = false
   checkingRemote.value = true
   try {
@@ -288,6 +306,9 @@ const pushDetail = computed(() => {
     `仓库：${store.repoLabel || '未配置'}`,
     `目录：${syncDirOf(store.config?.path ?? '')}/YYYY-MM-DD.json（只写内容有变化的日期）`,
   ]
+  if (pushError.value) {
+    lines.unshift(`回写失败：${pushError.value}`)
+  }
   if (pushRemoteChanged.value) {
     lines.push('⚠ 远端有手机端新推的版本：直接回写会覆盖它们，建议先「对比远端」')
   }
@@ -300,6 +321,7 @@ const pushDetail = computed(() => {
 
 async function doPush() {
   pushing.value = true
+  pushError.value = ''
   try {
     const r = await store.pushRemote()
     confirmPush.value = false
@@ -309,7 +331,9 @@ async function doPush() {
         (r.deleted ? ` · 删除 ${r.deleted} 条` : '')
     )
   } catch (e) {
-    store.flash('error', String(e))
+    const msg = diffErrText(e)
+    pushError.value = msg
+    store.flash('error', `回写失败：${msg}`)
   } finally {
     pushing.value = false
   }
@@ -475,7 +499,7 @@ const syncLabel = computed(() => {
           :title="dirtyCount ? `有 ${dirtyCount} 条本地改动未回写` : '把本地标签与内容整份写回远端仓库'"
           @click="openPush"
         >
-          回写云端
+          {{ pushing ? '回写中…' : '回写云端' }}
           <span v-if="dirtyCount" class="badge-dot">{{ dirtyCount }}</span>
         </button>
         <button class="btn primary" type="button" :disabled="store.refreshing" @click="onRefreshClick">
@@ -510,74 +534,90 @@ const syncLabel = computed(() => {
             placeholder="搜索标题 / 摘要 / 域名 / 标签"
             spellcheck="false"
           />
-          <div class="date-row">
-            <span class="date-label">收藏日期</span>
-            <select v-model="activeDate" class="date-select" aria-label="按收藏日期筛选">
-              <option value="">全部日期（{{ store.items.length }}）</option>
-              <option v-for="d in dateChips" :key="d.day" :value="d.day">
-                {{ d.label }}（{{ d.count }}）
-              </option>
-            </select>
+
+          <div class="filter-group">
+            <span class="fg-label">日期</span>
+            <div class="fg-body">
+              <select v-model="activeDate" class="date-select" aria-label="按收藏日期筛选">
+                <option value="">全部日期（{{ store.items.length }}）</option>
+                <option v-for="d in dateChips" :key="d.day" :value="d.day">
+                  {{ d.label }}（{{ d.count }}）
+                </option>
+              </select>
+            </div>
           </div>
-          <div class="chips status" role="group" aria-label="处理状态">
-            <button
-              class="chip"
-              :class="{ on: activeStatus === 'pending' }"
-              type="button"
-              title="未标记「已完成」也未标记「已废弃」的剪藏"
-              @click="pickStatus('pending')"
-            >
-              待处理 <span class="cnt">{{ pendingCount }}</span>
-            </button>
-            <button
-              class="chip"
-              :class="{ on: activeStatus === 'processed' }"
-              type="button"
-              title="「已完成」和「已废弃」都算已处理"
-              @click="pickStatus('processed')"
-            >
-              已处理 <span class="cnt">{{ processedCount }}</span>
-            </button>
+
+          <div class="filter-group">
+            <span class="fg-label">类型</span>
+            <div class="fg-body chips">
+              <button
+                class="chip"
+                :class="{ on: activeKind === 'all' }"
+                type="button"
+                @click="activeKind = 'all'"
+              >
+                全部 {{ store.items.length }}
+              </button>
+              <button
+                v-for="k in kindChips"
+                :key="k"
+                class="chip"
+                :class="{ on: activeKind === k }"
+                type="button"
+                @click="activeKind = k"
+              >
+                {{ KIND_LABEL[k] ?? k }} {{ store.byKind[k] }}
+              </button>
+            </div>
           </div>
-          <div class="chips">
-            <button
-              class="chip"
-              :class="{ on: activeKind === 'all' }"
-              type="button"
-              @click="activeKind = 'all'"
-            >
-              全部 {{ store.items.length }}
-            </button>
-            <button
-              v-for="k in kindChips"
-              :key="k"
-              class="chip"
-              :class="{ on: activeKind === k }"
-              type="button"
-              @click="activeKind = k"
-            >
-              {{ KIND_LABEL[k] ?? k }} {{ store.byKind[k] }}
-            </button>
+
+          <div class="filter-group">
+            <span class="fg-label">状态</span>
+            <div class="fg-body chips status" role="group" aria-label="处理状态">
+              <button
+                class="chip"
+                :class="{ on: activeStatus === 'pending' }"
+                type="button"
+                title="未标记「已完成」也未标记「已废弃」的剪藏"
+                @click="pickStatus('pending')"
+              >
+                待处理 <span class="cnt">{{ pendingCount }}</span>
+              </button>
+              <button
+                class="chip"
+                :class="{ on: activeStatus === 'processed' }"
+                type="button"
+                title="「已完成」和「已废弃」都算已处理"
+                @click="pickStatus('processed')"
+              >
+                已处理 <span class="cnt">{{ processedCount }}</span>
+              </button>
+              <span class="fg-hint">「已完成」和「已废弃」都算已处理</span>
+            </div>
           </div>
-          <div v-if="tagChips.length" class="chips tags">
-            <button
-              class="chip tag"
-              :class="{ on: !activeTag }"
-              type="button"
-              @click="activeTag = ''"
-            >
-              所有标签
-            </button>
-            <button
-              v-for="t in tagChips"
-              :key="t.name"
-              class="chip tag"
-              :class="{ on: activeTag === t.name }"
-              type="button"
-              @click="pickTag(t.name)"
-            >
-              #{{ t.name }} <span class="cnt">{{ t.count }}</span>
-            </button>
+
+          <div v-if="tagChips.length" class="filter-group">
+            <span class="fg-label">标签</span>
+            <div class="fg-body chips tags">
+              <button
+                class="chip tag"
+                :class="{ on: !activeTag }"
+                type="button"
+                @click="activeTag = ''"
+              >
+                所有标签
+              </button>
+              <button
+                v-for="t in tagChips"
+                :key="t.name"
+                class="chip tag"
+                :class="{ on: activeTag === t.name }"
+                type="button"
+                @click="pickTag(t.name)"
+              >
+                #{{ t.name }} <span class="cnt">{{ t.count }}</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -943,6 +983,7 @@ const syncLabel = computed(() => {
       :detail="pushDetail"
       confirm-text="确认回写"
       danger
+      :busy="pushing"
       @confirm="doPush"
       @cancel="confirmPush = false"
     />
@@ -956,18 +997,33 @@ const syncLabel = computed(() => {
   color: var(--ck-on-surface-3);
 }
 <style scoped>
-.date-row {
+.filter-group {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  align-items: flex-start;
+  gap: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--ck-line);
 }
-.date-label {
+.fg-label {
+  flex: none;
+  width: 26px;
+  padding-top: 4px;
   font-size: 11px;
+  line-height: 1;
   color: var(--ck-on-surface-3);
-  white-space: nowrap;
+}
+.fg-body {
+  flex: 1;
+  min-width: 0;
+}
+.fg-hint {
+  flex-basis: 100%;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--ck-on-surface-3);
 }
 .date-select {
-  flex: 1;
+  width: 100%;
   min-width: 0;
   height: 26px;
   padding: 0 8px;
