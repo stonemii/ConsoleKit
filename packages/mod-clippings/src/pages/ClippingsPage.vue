@@ -325,10 +325,13 @@ async function doPush() {
   try {
     const r = await store.pushRemote()
     confirmPush.value = false
+    const cfgText =
+      r.config === 'created' ? '新建' : r.config === 'updated' ? '已更新' : r.config === 'skipped' ? '未变' : ''
     store.flash(
       'info',
       `已回写 ${r.clips} 条（${r.days} 天）到 ${r.repo} · 新 ${r.created} / 改 ${r.updated} / 未变 ${r.skipped} 天` +
-        (r.deleted ? ` · 删除 ${r.deleted} 条` : '')
+        (r.deleted ? ` · 删除 ${r.deleted} 条` : '') +
+        (cfgText ? ` · 配置${cfgText}` : '')
     )
   } catch (e) {
     const msg = diffErrText(e)
@@ -458,6 +461,33 @@ async function refresh() {
 function openSource(it: ClipRow) {
   if (it.url) void openUrl(it.url)
 }
+
+/** 远端 config.json 里的设置：键 → 界面标签，布尔显示 开/关 */
+const SETTING_LABELS: Record<string, string> = {
+  themeMode: '主题',
+  exportFormat: '导出格式',
+  exportGroup: '按日期分组导出',
+  exportImages: '导出含图片',
+  fetchMetadata: '抓取元数据',
+}
+function settingText(v: unknown): string {
+  if (typeof v === 'boolean') return v ? '开' : '关'
+  if (typeof v === 'string') return v
+  try {
+    return JSON.stringify(v)
+  } catch {
+    return String(v)
+  }
+}
+const remoteSettingRows = computed(() =>
+  Object.entries(store.remoteConfig?.settings ?? {})
+    .filter(([, v]) => v !== undefined && v !== null)
+    .map(([key, value]) => ({
+      key,
+      label: SETTING_LABELS[key] ?? key,
+      value: settingText(value),
+    }))
+)
 
 /** 相对时间：刚刚 / 3 分钟前 / 昨天 / 12-05 */
 function timeAgo(iso: string): string {
@@ -790,6 +820,21 @@ const syncLabel = computed(() => {
                 {{ store.config.hasToken ? `已配置（尾号 ${store.config.tokenTail}）` : '未配置' }}
               </b>
             </div>
+            <div class="cfg-section">远端配置（config.json）</div>
+            <template v-if="store.remoteConfig?.hasConfig">
+              <div class="cfg-kv setting">
+                <span>标签字典</span>
+                <b>{{ store.tags.length }} 个</b>
+              </div>
+              <div v-for="row in remoteSettingRows" :key="row.key" class="cfg-kv setting">
+                <span>{{ row.label }}</span>
+                <b class="mono">{{ row.value }}</b>
+              </div>
+              <p v-if="!remoteSettingRows.length" class="cfg-hint">config.json 里没有设置项。</p>
+            </template>
+            <p v-else class="cfg-hint">
+              远端还没有 config.json（旧日期文件照常可读；回写云端会自动写入 config.json）。
+            </p>
             <p class="cfg-hint">
               仓库与令牌在「设置 → 云端仓库」统一维护，书签备份用的是同一份配置。
               <template v-if="store.config.source === 'legacy'">
@@ -997,6 +1042,21 @@ const syncLabel = computed(() => {
   color: var(--ck-on-surface-3);
 }
 <style scoped>
+.cfg-kv.setting > span {
+  width: 96px;
+}
+.cfg-kv > b {
+  overflow-wrap: anywhere;
+}
+
+.cfg-section {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--ck-line);
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+}
+
 .filter-group {
   display: flex;
   align-items: flex-start;

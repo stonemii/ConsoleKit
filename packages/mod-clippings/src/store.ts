@@ -66,6 +66,15 @@ interface ListPayload {
   repoLabel: string
   lastSync: SyncLog | null
   pendingDeletes: number
+  remoteConfig?: RemoteConfig
+}
+
+/** 远端 config.json 同步下来的配置（标签字典在 tags；这里主要是白名单设置） */
+export interface RemoteConfig {
+  /** 是否真的拿到了 config.json（false = 旧日期文件或还没推过） */
+  hasConfig: boolean
+  settings: Record<string, unknown>
+  updatedAt: number
 }
 
 /** 本地 vs 远端的差异（后端 build_diff 的返回） */
@@ -125,6 +134,8 @@ export const useClippingsStore = defineStore('clippings', {
     lastSync: null as SyncLog | null,
     /** 本地已删、还没回写的条数（墓碑） */
     pendingDeletes: 0,
+    /** 远端 config.json 的只读镜像 */
+    remoteConfig: { hasConfig: false, settings: {}, updatedAt: 0 } as RemoteConfig,
     loading: false,
     refreshing: false,
     /** 最近一次操作的结果 / 错误，页面顶部条显示 */
@@ -160,6 +171,7 @@ export const useClippingsStore = defineStore('clippings', {
         this.repoLabel = data.repoLabel
         this.lastSync = data.lastSync
         this.pendingDeletes = data.pendingDeletes ?? 0
+        this.remoteConfig = data.remoteConfig ?? { hasConfig: false, settings: {}, updatedAt: 0 }
       } catch (e) {
         this.flash('error', errText(e))
       } finally {
@@ -222,6 +234,7 @@ export const useClippingsStore = defineStore('clippings', {
         created: number
         updated: number
         skipped: number
+        config?: 'created' | 'updated' | 'skipped'
         deleted: number
         bytes: number
       }>('clippings', 'push_remote')

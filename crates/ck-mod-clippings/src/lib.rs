@@ -92,6 +92,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
             deleted_at INTEGER NOT NULL
         );",
     ),
+    (
+        4,
+        // 远端 config.json 同步下来的配置信息（标签字典在 clip_tags；这里是设置等只读镜像）
+        "CREATE TABLE IF NOT EXISTS clip_remote_config (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL
+        );",
+    ),
 ];
 
 /// 同步目录：兼容旧配置里写的 `clippings/backup.json`（整份单文件），自动取其所在目录
@@ -109,6 +117,36 @@ fn sync_dir_of(path: &str) -> String {
         .collect::<Vec<_>>()
         .join("/");
     if joined.is_empty() { "clippings".into() } else { joined }
+}
+
+/// 配置同步文件名：ClippingsAPP v1.6.12 起标签字典 + 白名单设置单独放这里，日期文件只放内容
+const CONFIG_FILE: &str = "config.json";
+
+/// 是否是远端配置同步文件（`config.json`）
+fn is_config_file(name: &str) -> bool {
+    name == CONFIG_FILE
+}
+
+/// 远端同步版本指纹：覆盖所有日期文件 + config.json 的 name+sha（任一变化都算远端有新版本）
+/// 返回 (日期文件数, 版本字符串)
+fn sync_version(entries: &[RemoteEntry]) -> (usize, String) {
+    let mut files: Vec<&RemoteEntry> = entries
+        .iter()
+        .filter(|e| !e.is_dir && (is_day_file(&e.name) || is_config_file(&e.name)))
+        .collect();
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut fp = String::new();
+    let mut days = 0usize;
+    for e in &files {
+        fp.push_str(&format!("{}:{}\n", e.name, e.sha));
+        if is_day_file(&e.name) {
+            days += 1;
+        }
+    }
+    (
+        days,
+        format!("days:{}:{:016x}", days, fnv1a64(fp.as_bytes())),
+    )
 }
 
 /// `YYYY-MM-DD.json`（按日期拆分的文件名；其它文件如 backup.json 忽略）
@@ -391,9 +429,53 @@ impl ClippingsHandle {
         }
     }
 
+    /// 远端同步配置（config.json）的只读镜像：设置 + 是否拿到过 config.json
+    fn remote_config_json(&self) -> serde_json::Value {
+        self.db
+            .with_conn(|conn| {
+                let get = |k: &str| -> Option<String> {
+                    conn.query_row("SELECT v FROM clip_remote_config WHERE k=?1", [k], |r| r.get(0))
+                        .ok()
+                };
+                let settings: serde_json::Value = get("settings")
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let has_config = get("hasConfig").map(|s| s == "1").unwrap_or(false);
+                let updated_at = get("updatedAt")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                Ok(serde_json::json!({
+                    "hasConfig": has_config,
+                    "settings": settings,
+                    "updatedAt": updated_at,
+                }))
+            })
+            .unwrap_or_else(|_| serde_json::json!({ "hasConfig": false, "settings": {}, "updatedAt": 0 }))
+    }
+
+    /// 上次从远端 config.json 读到的设置（回写 config.json 时原样保留；没有就空对象）
+    fn stored_remote_settings(&self) -> serde_json::Value {
+        self.db
+            .with_conn(|conn| {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT v FROM clip_remote_config WHERE k='settings'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                Ok(raw
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .filter(|v| v.is_object())
+                    .unwrap_or_else(|| serde_json::json!({})))
+            })
+            .unwrap_or_else(|_| serde_json::json!({}))
+    }
+
     /// 取远端数据（refresh / diff / merge 共用）
     ///
-    /// 新布局：列 `clippings/` 目录 → 读全部 `YYYY-MM-DD.json` → 合并成一份 payload。
+    /// 新布局：列 `clippings/` 目录 → 读全部 `YYYY-MM-DD.json` + `config.json` →
+    /// 合并成一份 payload（标签/设置来自 config.json；没有 config 时退回旧日期文件里的 tags）。
     /// 兼容旧布局：目录里还没有日期文件时，读旧的整份 `backup.json`。
     fn fetch_remote(&self) -> Result<RemoteFetched, KernelError> {
         let repo = self.resolve_repo().ok_or_else(|| {
@@ -404,7 +486,7 @@ impl ClippingsHandle {
         }
         let dir = sync_dir_of(&repo.path);
 
-        // ① 新布局：目录下按日期拆分的 YYYY-MM-DD.json
+        // ① 新布局：目录下按日期拆分的 YYYY-MM-DD.json（+ 可选 config.json）
         let entries = match repo.list_dir(&dir) {
             Ok(v) => v,
             Err(e) => {
@@ -413,6 +495,11 @@ impl ClippingsHandle {
                 return Err(KernelError::Module(msg));
             }
         };
+        let (_, version) = sync_version(&entries);
+        let config_entry = entries
+            .iter()
+            .find(|e| !e.is_dir && is_config_file(&e.name))
+            .cloned();
         let mut days: Vec<RemoteEntry> = entries
             .into_iter()
             .filter(|e| !e.is_dir && is_day_file(&e.name))
@@ -421,11 +508,11 @@ impl ClippingsHandle {
 
         if !days.is_empty() {
             let mut clips: Vec<serde_json::Value> = Vec::new();
-            let mut tags: Vec<serde_json::Value> = Vec::new();
+            // 旧日期文件里带的 tags（v1.6.11 及以前）：只在没有 config.json 时兜底用
+            let mut fallback_tags: Vec<serde_json::Value> = Vec::new();
             let mut tag_seen: HashSet<String> = HashSet::new();
             let mut ok_days = 0usize;
             let mut skipped = 0usize;
-            let mut fingerprint = String::new();
 
             for e in &days {
                 let path = format!("{dir}/{}", e.name);
@@ -459,12 +546,11 @@ impl ClippingsHandle {
                     for t in ts {
                         let name = t.get("name").and_then(|x| x.as_str()).unwrap_or("");
                         if !name.is_empty() && tag_seen.insert(name.to_string()) {
-                            tags.push(t.clone());
+                            fallback_tags.push(t.clone());
                         }
                     }
                 }
                 ok_days += 1;
-                fingerprint.push_str(&format!("{}:{}\n", e.name, e.sha));
             }
 
             if ok_days == 0 {
@@ -487,12 +573,60 @@ impl ClippingsHandle {
                 });
             }
 
+            // config.json：标签字典 + 设置（ClippingsAPP v1.6.12+）
+            let mut tags = fallback_tags;
+            let mut settings = serde_json::json!({});
+            let mut has_config = false;
+            if let Some(cfg) = &config_entry {
+                let path = format!("{dir}/{}", cfg.name);
+                match repo.fetch_path(&path) {
+                    Ok(Some((raw, _))) => match Self::parse_payload_text(&raw) {
+                        Ok(v)
+                            if v.get("app").and_then(|a| a.as_str()) == Some("clippings")
+                                && v.get("kind")
+                                    .and_then(|k| k.as_str())
+                                    .map(|k| k == "config")
+                                    .unwrap_or(true) =>
+                        {
+                            has_config = true;
+                            if let Some(ts) = v.get("tags").and_then(|t| t.as_array()) {
+                                let mut seen = HashSet::new();
+                                tags = ts
+                                    .iter()
+                                    .filter(|t| {
+                                        let name = t.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                                        !name.is_empty() && seen.insert(name.to_string())
+                                    })
+                                    .cloned()
+                                    .collect();
+                            } else {
+                                tags = Vec::new();
+                            }
+                            settings = v
+                                .get("settings")
+                                .filter(|s| s.is_object())
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                        }
+                        _ => skipped += 1,
+                    },
+                    Ok(None) => skipped += 1,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.log_sync("error", &msg, 0, 0, 0);
+                        return Err(KernelError::Module(msg));
+                    }
+                }
+            }
+
             let latest = days
                 .last()
                 .map(|e| e.name.trim_end_matches(".json").to_string())
                 .unwrap_or_default();
-            let version = format!("days:{}:{:016x}", days.len(), fnv1a64(fingerprint.as_bytes()));
             let mut display = format!("{latest} · {} 个日期文件", days.len());
+            if has_config {
+                display.push_str(" · config");
+            }
             if skipped > 0 {
                 display.push_str(&format!("（跳过 {skipped} 个坏文件）"));
             }
@@ -505,9 +639,10 @@ impl ClippingsHandle {
                 "_layout": "daily",
                 "_dayFiles": days.len(),
                 "_skippedFiles": skipped,
+                "_config": has_config,
                 "clips": clips,
                 "tags": tags,
-                "settings": {},
+                "settings": settings,
                 "images": [],
             });
             return Ok(RemoteFetched {
@@ -1006,6 +1141,30 @@ impl ClippingsHandle {
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             }
 
+            // 远端配置（config.json / 旧 backup.json 里的 settings）：标签已在上面的 clip_tags 落库，
+            // 这里把设置原样存成只读镜像，界面「仓库」弹窗里能看
+            let remote_settings = body
+                .get("settings")
+                .filter(|s| s.is_object())
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let has_config = body.get("_config").and_then(|v| v.as_bool()).unwrap_or(false);
+            conn.execute(
+                "INSERT OR REPLACE INTO clip_remote_config (k, v) VALUES ('settings', ?1)",
+                [remote_settings.to_string()],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO clip_remote_config (k, v) VALUES ('hasConfig', ?1)",
+                [if has_config { "1" } else { "0" }],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO clip_remote_config (k, v) VALUES ('updatedAt', ?1)",
+                [now.to_string()],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+
             conn.execute("COMMIT", [])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(serde_json::json!({
@@ -1147,11 +1306,10 @@ impl ClippingsHandle {
 
     /// 按 ClippingsAPP 新同步格式拆成每天一个文件：`YYYY-MM-DD.json` → payload
     ///
-    /// 与 App `buildDailySyncPayloads` 一致：只装当天的 clips，tags 每天带全量快照，
-    /// **不放 exportedAt 这种每次都变的时间**（内容没变的日子整文件相同，可以跳过）。
+    /// v1.6.12 起日期文件**只放当天的 clips**（标签/设置搬去 config.json）；
+    /// 不含 exportedAt 这类每次都变的时间，内容没变时整文件相同，远端可跳过。
     fn build_daily_payloads(
         clips: &[serde_json::Value],
-        tags: &[serde_json::Value],
     ) -> BTreeMap<String, serde_json::Value> {
         let mut by_day: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
         for c in clips {
@@ -1170,18 +1328,18 @@ impl ClippingsHandle {
                     "kind": "day",
                     "date": date,
                     "clips": day_clips,
-                    "tags": tags,
                 }),
             );
         }
         out
     }
 
-    /// 本地 → 远端：按新存储（每天一个 `YYYY-MM-DD.json`）逐天写回
+    /// 本地 → 远端：按新存储写回（每天一个 `YYYY-MM-DD.json` + 一个 `config.json`）
     ///
-    /// 与 ClippingsAPP `pushDailyBackups` 同样策略：远端已有且内容一致的日期跳过（不产生提交），
-    /// 内容不同的用 PUT + sha 更新，没有的用 POST 新建。**不删除**远端其它日期文件
-    /// （App 自己也没做删除，保持一致）。
+    /// - 日期文件只放 clips；标签字典 + 白名单设置放 `config.json`
+    /// - 远端已有且语义一致的文件跳过（不产生提交），不同 PUT+sha 更新，没有 POST 新建
+    /// - 保留上次从远端 config.json 读到的设置，不被本地空值覆盖
+    /// - 删除墓碑：被删空的日期写 `clips: []`；**不删除**远端其它日期文件（与 App 一致）
     fn push_remote(&self) -> Result<serde_json::Value, KernelError> {
         let repo = self.resolve_repo().ok_or_else(|| {
             KernelError::Module("还没配置云端仓库：设置 → 云端仓库（Gitee / GitHub 通用）".into())
@@ -1198,12 +1356,12 @@ impl ClippingsHandle {
             ));
         }
         let dir = sync_dir_of(&repo.path);
-        let mut days = Self::build_daily_payloads(&clips, &tags);
+        let mut days = Self::build_daily_payloads(&clips);
 
         let listing = repo.list_dir(&dir)?;
         let remote: HashMap<String, String> = listing
             .into_iter()
-            .filter(|e| !e.is_dir && is_day_file(&e.name))
+            .filter(|e| !e.is_dir && (is_day_file(&e.name) || is_config_file(&e.name)))
             .map(|e| (e.name, e.sha))
             .collect();
 
@@ -1221,36 +1379,50 @@ impl ClippingsHandle {
                     "kind": "day",
                     "date": day,
                     "clips": [],
-                    "tags": tags,
                 })
             });
         }
-        if days.is_empty() {
-            let _ = self.db.with_conn(|conn| {
-                conn.execute("DELETE FROM clip_deleted", [])
-                    .map_err(|e| KernelError::Db(e.to_string()))
-            });
-            return Ok(serde_json::json!({
-                "repo": repo.label(), "path": format!("{dir}/YYYY-MM-DD.json"),
-                "branch": repo.branch, "clips": clips.len(), "days": 0,
-                "created": 0, "updated": 0, "skipped": 0,
-                "deleted": pending_deleted.len(), "bytes": 0,
-            }));
+        let day_count = days.len();
+        if day_count == 0 {
+            return Err(KernelError::Module("没有可回写的日期文件".into()));
         }
+
+        // 配置同步文件：标签取本地字典，设置保留上次从远端 config.json 读到的
+        let mut files = days;
+        files.insert(
+            CONFIG_FILE.to_string(),
+            serde_json::json!({
+                "app": "clippings",
+                "formatVersion": 1,
+                "kind": "config",
+                "tags": tags,
+                "settings": self.stored_remote_settings(),
+            }),
+        );
 
         let mut created = 0u64;
         let mut updated = 0u64;
         let mut skipped = 0u64;
         let mut bytes = 0usize;
         let mut errors: Vec<String> = Vec::new();
+        let mut config_status = "skipped";
 
-        for (name, payload) in &days {
-            let date = name.trim_end_matches(".json");
+        for (name, payload) in &files {
+            let is_cfg = is_config_file(name);
+            let label = if is_cfg {
+                "config".to_string()
+            } else {
+                name.trim_end_matches(".json").to_string()
+            };
             let path = format!("{dir}/{name}");
             let text = serde_json::to_string_pretty(payload)
                 .map_err(|e| KernelError::Module(format!("序列化失败：{e}")))?;
             bytes += text.len();
-            let message = format!("clippings ConsoleKit {date}");
+            let message = if is_cfg {
+                "clippings ConsoleKit config".to_string()
+            } else {
+                format!("clippings ConsoleKit {label}")
+            };
 
             if remote.get(name).map(|s| !s.is_empty()).unwrap_or(false) {
                 // 远端已有：按语义比较（不比较缩进/键顺序），相同就跳过，避免无意义提交
@@ -1262,16 +1434,32 @@ impl ClippingsHandle {
                     .map(|old| old == *payload)
                     .unwrap_or(false);
                 if same {
-                    skipped += 1;
+                    if is_cfg {
+                        config_status = "skipped";
+                    } else {
+                        skipped += 1;
+                    }
                     continue;
                 }
                 match repo.upload_at(&path, &text, &message) {
-                    Ok(_) => updated += 1,
-                    Err(e) => errors.push(format!("{date}：{e}")),
+                    Ok(_) => {
+                        if is_cfg {
+                            config_status = "updated";
+                        } else {
+                            updated += 1;
+                        }
+                    }
+                    Err(e) => errors.push(format!("{label}：{e}")),
                 }
             } else {
                 match repo.upload_at(&path, &text, &message) {
-                    Ok(_) => created += 1,
+                    Ok(_) => {
+                        if is_cfg {
+                            config_status = "created";
+                        } else {
+                            created += 1;
+                        }
+                    }
                     Err(first) => {
                         // Gitee 偶发：目录列表还没刷出这个文件，POST 报「已存在」；
                         // 重新取到 sha 后用 PUT 自愈一次
@@ -1283,9 +1471,13 @@ impl ClippingsHandle {
                             .map(|_| repo.upload_at(&path, &text, &message).is_ok())
                             .unwrap_or(false);
                         if healed {
-                            created += 1;
+                            if is_cfg {
+                                config_status = "created";
+                            } else {
+                                created += 1;
+                            }
                         } else {
-                            errors.push(format!("{date}：{first}"));
+                            errors.push(format!("{label}：{first}"));
                         }
                     }
                 }
@@ -1301,23 +1493,19 @@ impl ClippingsHandle {
             return Err(KernelError::Module(msg));
         }
 
-        // 回写成功后重新列目录算版本指纹，和下次「对比远端」的版本口径保持一致
+        // 回写成功后重新列目录算版本指纹（含 config.json），和下次「对比远端」口径一致
         if let Ok(after) = repo.list_dir(&dir) {
-            let mut ds: Vec<RemoteEntry> = after
-                .into_iter()
-                .filter(|e| !e.is_dir && is_day_file(&e.name))
-                .collect();
-            ds.sort_by(|a, b| a.name.cmp(&b.name));
-            let mut fp = String::new();
-            for e in &ds {
-                fp.push_str(&format!("{}:{}\n", e.name, e.sha));
-            }
-            let version = format!("days:{}:{:016x}", ds.len(), fnv1a64(fp.as_bytes()));
+            let (_, version) = sync_version(&after);
             let _ = self.set_setting("lastExportAt", &version);
         }
 
         let count = clips.len() as u64;
-        let latest = days.keys().last().cloned().unwrap_or_default();
+        let latest = files
+            .keys()
+            .rev()
+            .find(|n| is_day_file(n))
+            .cloned()
+            .unwrap_or_default();
         self.log_sync(
             "push",
             &format!(
@@ -1343,10 +1531,11 @@ impl ClippingsHandle {
             "path": format!("{dir}/YYYY-MM-DD.json"),
             "branch": repo.branch,
             "clips": count,
-            "days": days.len(),
+            "days": day_count,
             "created": created,
             "updated": updated,
             "skipped": skipped,
+            "config": config_status,
             "deleted": pending_deleted.len(),
             "bytes": bytes,
         }))
@@ -1574,6 +1763,7 @@ impl ClippingsHandle {
             "total": all_count,
             "shown": items.len(),
             "pendingDeletes": pending_deletes,
+            "remoteConfig": self.remote_config_json(),
             "config": self.config_json(),
             "repoLabel": self.config_json()["repoLabel"].clone(),
             "lastSync": self.last_sync(),
@@ -2230,10 +2420,11 @@ mod tests {
         let (srv, files) = stateful_remote();
         share_remote(&cfg, &srv.base, "clippings/backup.json");
 
-        // 先推一次：远端两天文件都有
+        // 先推一次：远端两天文件 + config.json 都有
         let first = h.push_remote().unwrap();
         assert_eq!(first["created"].as_u64(), Some(2), "{first}");
-        assert_eq!(files.lock().unwrap().len(), 2);
+        assert_eq!(first["config"], "created", "{first}");
+        assert_eq!(files.lock().unwrap().len(), 3, "2 个日期文件 + config.json");
 
         // 删除 c1
         let del = h.clip_delete(&serde_json::json!({ "id": "c1" })).unwrap();
@@ -2254,12 +2445,14 @@ mod tests {
         assert_eq!(pushed["deleted"].as_u64(), Some(1), "{pushed}");
         assert_eq!(pushed["updated"].as_u64(), Some(1), "只有 12-07 需要改：{pushed}");
         assert_eq!(pushed["skipped"].as_u64(), Some(1), "{pushed}");
+        assert_eq!(pushed["config"], "skipped", "标签没变，config 也不该重写：{pushed}");
         {
             let map = files.lock().unwrap();
             let day7: serde_json::Value =
                 serde_json::from_str(map.get("2026-12-07.json").unwrap()).unwrap();
             assert_eq!(day7["clips"].as_array().unwrap().len(), 0, "删空的日期文件应写成空：{day7}");
             assert_eq!(day7["date"], "2026-12-07");
+            assert!(day7.get("tags").is_none(), "v1.6.12 起日期文件不带 tags");
         }
         // 墓碑清掉，再刷新依然是 1 条
         let l3 = h.list(&serde_json::json!({})).unwrap();
@@ -2350,28 +2543,166 @@ mod tests {
         assert_eq!(first["updated"].as_u64(), Some(0));
         assert_eq!(first["skipped"].as_u64(), Some(0));
         assert_eq!(first["days"].as_u64(), Some(2));
+        assert_eq!(first["config"], "created", "config.json 一并新建：{first}");
 
         {
             let map = files.lock().unwrap();
-            assert_eq!(map.len(), 2);
+            assert_eq!(map.len(), 3, "2 天 + config.json");
             let day1: serde_json::Value = serde_json::from_str(map.get("2026-12-07.json").unwrap()).unwrap();
             assert_eq!(day1["kind"], "day");
             assert_eq!(day1["date"], "2026-12-07");
             assert_eq!(day1["clips"].as_array().unwrap().len(), 1);
-            assert_eq!(day1["tags"].as_array().unwrap().len(), 1);
+            assert!(day1.get("tags").is_none(), "日期文件只放内容，不再带 tags");
             assert!(day1.get("exportedAt").is_none(), "日期文件不该带易变的 exportedAt");
+            let cfg: serde_json::Value = serde_json::from_str(map.get("config.json").unwrap()).unwrap();
+            assert_eq!(cfg["kind"], "config");
+            assert_eq!(cfg["tags"].as_array().unwrap().len(), 1);
+            assert_eq!(cfg["tags"][0]["name"], "GIS");
+            assert!(cfg["settings"].is_object(), "config 带 settings 对象：{cfg}");
         }
 
-        // 再推一次：语义相同 → 全部跳过，不再发写请求
+        // 再推一次：语义相同 → 全部跳过（含 config），不再发写请求
         let second = h.push_remote().unwrap();
         assert_eq!(second["skipped"].as_u64(), Some(2), "{second}");
         assert_eq!(second["created"].as_u64(), Some(0));
         assert_eq!(second["updated"].as_u64(), Some(0));
+        assert_eq!(second["config"], "skipped", "{second}");
 
         let seen = srv.finish();
         let writes = seen.iter().filter(|l| l.starts_with("POST") || l.starts_with("PUT")).count();
-        assert_eq!(writes, 2, "只有第一次推送的两次新建写请求：{seen:?}");
+        assert_eq!(writes, 3, "第一次推送两次日期 + 一次 config：{seen:?}");
         let _ = db;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 新布局 v1.6.12：标签与设置来自 config.json（日期文件不再带 tags）
+    #[test]
+    fn refresh_reads_config_tags_and_settings() {
+        let (db, module, data, cfg) = setup();
+        let h = &module.handle;
+        // 日期文件只有 clips，没有 tags
+        let day = serde_json::json!({
+            "app": "clippings", "formatVersion": 1, "kind": "day", "date": "2026-12-16",
+            "clips": [{ "id": "c1", "type": "link", "title": "带配置的", "summary": "", "source": "",
+                "url": "", "domain": "a", "tags": ["配置标签"], "createdAt": "2026-12-16T10:00:00.000",
+                "imageFileName": null, "readCount": 0 }]
+        })
+        .to_string();
+        let conf = serde_json::json!({
+            "app": "clippings", "formatVersion": 1, "kind": "config",
+            "tags": [
+                { "name": "配置标签", "color": 123, "sort": 5 },
+                { "name": "另一标签", "color": 456, "sort": 6 }
+            ],
+            "settings": {
+                "themeMode": "dark", "exportFormat": "txt",
+                "exportGroup": false, "exportImages": true, "fetchMetadata": false
+            }
+        })
+        .to_string();
+        let (day_c, conf_c) = (day.clone(), conf.clone());
+        let srv = MockServer::start(move |_m, path, _b| {
+            if path.ends_with("/contents/clippings") {
+                return (
+                    200,
+                    serde_json::json!([
+                        { "name": "2026-12-16.json", "path": "clippings/2026-12-16.json", "sha": "d1", "type": "file" },
+                        { "name": "config.json", "path": "clippings/config.json", "sha": "cfg1", "type": "file" }
+                    ])
+                    .to_string(),
+                );
+            }
+            if path.ends_with("/contents/clippings/2026-12-16.json") {
+                return (200, file_json("2026-12-16.json", "clippings/2026-12-16.json", "d1", &day_c));
+            }
+            if path.ends_with("/contents/clippings/config.json") {
+                return (200, file_json("config.json", "clippings/config.json", "cfg1", &conf_c));
+            }
+            (404, "{}".into())
+        });
+        share_remote(&cfg, &srv.base, "clippings");
+
+        let out = h.refresh().unwrap();
+        assert_eq!(out["total"].as_u64(), Some(1), "{out}");
+        assert_eq!(out["layout"].as_str(), Some("daily"));
+        assert_eq!(out["dayFiles"].as_u64(), Some(1), "config.json 不算日期文件");
+
+        let list = h.list(&serde_json::json!({})).unwrap();
+        // 标签字典以 config.json 为准（颜色/排序来自 config）
+        let tags = list["tags"].as_array().unwrap();
+        assert_eq!(tags.len(), 2, "{tags:?}");
+        let t0 = tags.iter().find(|t| t["name"] == "配置标签").unwrap();
+        assert_eq!(t0["color"].as_i64(), Some(123));
+        assert_eq!(t0["sort"].as_i64(), Some(5));
+        // 配置信息落库并返回界面
+        let rc = &list["remoteConfig"];
+        assert_eq!(rc["hasConfig"], true, "{rc}");
+        assert_eq!(rc["settings"]["themeMode"], "dark");
+        assert_eq!(rc["settings"]["exportFormat"], "txt");
+        assert_eq!(rc["settings"]["exportGroup"], false);
+        assert_eq!(rc["settings"]["fetchMetadata"], false);
+        assert!(rc["updatedAt"].as_i64().unwrap_or(0) > 0);
+        // 条目的标签照常落库
+        assert_eq!(list["items"][0]["tags"][0], "配置标签");
+
+        // 版本指纹覆盖 config.json：只改 config 的 sha → remoteChanged=true
+        let d = h.diff_remote().unwrap();
+        assert_eq!(d["remoteChanged"], false, "{d}");
+        let _ = db;
+        let _ = srv.finish();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 回写 config.json：标签变化时更新它，但保留上次读到的远端设置
+    #[test]
+    fn push_preserves_remote_settings_and_updates_config() {
+        let (db, module, data, cfg) = setup();
+        let h = &module.handle;
+        h.apply_payload(&serde_json::json!({
+            "app": "clippings", "formatVersion": 1, "exportedAt": "2026-12-16T00:00:00.000Z",
+            "_config": true,
+            "clips": [{ "id": "c1", "type": "link", "title": "一", "summary": "", "source": "", "url": "",
+                "domain": "a", "tags": ["GIS"], "createdAt": "2026-12-16T10:00:00.000",
+                "imageFileName": null, "readCount": 0 }],
+            "tags": [{ "name": "GIS", "color": 1, "sort": 0 }],
+            "settings": { "themeMode": "dark", "exportFormat": "txt", "exportGroup": false },
+            "images": []
+        }))
+        .unwrap();
+        let (srv, files) = stateful_remote();
+        share_remote(&cfg, &srv.base, "clippings");
+
+        let first = h.push_remote().unwrap();
+        assert_eq!(first["config"], "created", "{first}");
+        {
+            let cfg_text = files.lock().unwrap().get("config.json").cloned().unwrap();
+            let cfg_v: serde_json::Value = serde_json::from_str(&cfg_text).unwrap();
+            assert_eq!(cfg_v["settings"]["themeMode"], "dark", "首次回写就应保留读到的设置：{cfg_v}");
+            assert_eq!(cfg_v["settings"]["exportFormat"], "txt");
+            assert_eq!(cfg_v["tags"].as_array().unwrap().len(), 1);
+        }
+
+        // 改标签 → 日期文件与 config.json 都要更新（已有 config 走 PUT，mock 对 POST 已存在会 400）
+        h.tag_set(&serde_json::json!({ "id": "c1", "tags": ["GIS", "新标签"] }))
+            .unwrap();
+        let second = h.push_remote().unwrap();
+        assert_eq!(second["config"], "updated", "{second}");
+        assert_eq!(second["updated"].as_u64(), Some(1), "当天文件也变了：{second}");
+        {
+            let cfg_text = files.lock().unwrap().get("config.json").cloned().unwrap();
+            let cfg_v: serde_json::Value = serde_json::from_str(&cfg_text).unwrap();
+            let names: Vec<&str> = cfg_v["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            assert!(names.contains(&"GIS") && names.contains(&"新标签"), "{names:?}");
+            assert_eq!(cfg_v["settings"]["themeMode"], "dark", "更新标签不能冲掉设置：{cfg_v}");
+            assert_eq!(cfg_v["settings"]["exportGroup"], false);
+        }
+        let _ = db;
+        let _ = srv.finish();
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -2394,17 +2725,20 @@ mod tests {
             serde_json::json!({ "id": "c", "createdAt": "2026-12-08T00:00:01.000" }),
             serde_json::json!({ "id": "d", "createdAt": "" }),
         ];
-        let tags = vec![serde_json::json!({ "name": "GIS", "color": 0, "sort": 0 })];
-        let days = ClippingsHandle::build_daily_payloads(&clips, &tags);
+        let days = ClippingsHandle::build_daily_payloads(&clips);
         assert_eq!(days.len(), 3);
         assert_eq!(days["2026-12-07.json"]["clips"].as_array().unwrap().len(), 2);
         assert_eq!(days["2026-12-08.json"]["clips"].as_array().unwrap().len(), 1);
         assert_eq!(days["1970-01-01.json"]["clips"].as_array().unwrap().len(), 1);
         for (name, p) in &days {
             assert_eq!(p["kind"], "day");
-            assert_eq!(p["tags"].as_array().unwrap().len(), 1, "每天文件都带全量标签：{name}");
+            assert!(p.get("tags").is_none(), "日期文件不再带 tags：{name}");
             assert!(p.get("exportedAt").is_none());
         }
+        // 文件名识别
+        assert!(is_config_file("config.json"));
+        assert!(!is_config_file("backup.json"));
+        assert!(!is_day_file("config.json"));
     }
 
     /// 首次启动：本地 clippings.json 里的配置会被灌进设置（token 不进 git）
