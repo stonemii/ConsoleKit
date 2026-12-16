@@ -1,6 +1,6 @@
 [package]
 name = "ck-mod-command"
-version = "0.3.54"
+version = "0.3.55"
 edition = "2021"
 
 [dependencies]
