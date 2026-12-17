@@ -2010,7 +2010,11 @@ mod tests {
                 while !stop2.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(800)));
+                            // listener 是非阻塞的；部分平台 accept 出的连接会继承非阻塞标志，
+                            // read 立刻 WouldBlock 就把连接丢了 → Windows 上客户端报 10053（曾偶发 flaky）。
+                            // 显式改回阻塞，并把读超时放宽，别在 CI 高负载时误杀。
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                             let mut buf: Vec<u8> = Vec::new();
                             let mut tmp = [0u8; 4096];
                             let mut header_end = None;
