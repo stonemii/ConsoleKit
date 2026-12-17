@@ -72,58 +72,19 @@ const searchPlaceholder = computed(() =>
 const searchHotkey = computed(() => (isMac ? '⌘K' : 'Ctrl K'))
 
 /**
- * 手动拖拽（M5 修复"窗口无法拖动"）：不再依赖 Tauri 的 drag-region 属性探测，
- * mousedown 时自行调 startDragging——行为确定性 100%。
- * 命中规则：按下点在 data-tauri-drag-region 标记内，且不在任何交互控件上。
- */
-/**
- * 拖拽 + 双击最大化。
+ * 拖拽 + 双击最大化：交给 Tauri 内置的 drag-region 脚本（窗口脚本 drag.js）。
  *
- * ⚠ 为什么不用 @dblclick：mousedown 里一调 `startDragging()`，窗口就进入系统的拖拽循环
- * （Windows 上是 WM_NCLBUTTONDOWN + HTCAPTION），第二次点击被这个循环吃掉，
- * webview 根本收不到 dblclick —— 表现就是"双击标题栏没反应"。
- * 所以双击只能自己在 mousedown 里按「时间 + 位移」判定，并在第二次按下时
- * **不进拖拽循环**，直接切换最大化。
+ * ⚠ 不要在这里再挂 @mousedown 自己调 startDragging：
+ * Tauri 2.12 的内置脚本已经在 document 的 mousedown 上处理了
+ * `data-tauri-drag-region`：detail=1 发 start_dragging，detail=2 发
+ * internal_toggle_maximize（Windows/Linux 在 mousedown 触发，macOS 在 mouseup 且
+ * 未移动鼠标时触发）。两套逻辑同时存在时 Windows 会「自定义 toggle + 内置 toggle」
+ * 连发两次 → 最大化后立刻被还原（表现为双击放不大）；macOS 的时序不同看起来正常。
+ *
+ * 所以这里只保留自定义窗口按钮（最小化/最大化/关闭），拖拽和双击全部交给内置脚本；
+ * 模板里把 header 标成 data-tauri-drag-region="deep"（非交互区域整片可拖），
+ * 搜索/按钮等交互控件不继承拖拽。
  */
-const DOUBLE_CLICK_MS = 320
-const DOUBLE_CLICK_SLOP = 6
-let lastDownAt = 0
-let lastDownX = 0
-let lastDownY = 0
-
-/** 标题栏上哪些地方不该触发拖拽/双击（控件自己处理） */
-function onControl(target: EventTarget | null): boolean {
-  const el = target as HTMLElement | null
-  return !!el?.closest('button, input, select, textarea, a, [role="button"]')
-}
-
-async function dragStart(e: MouseEvent) {
-  if (e.button !== 0 || !isTauri()) return
-  const target = e.target as HTMLElement
-  if (onControl(target)) return
-  if (!target.closest('[data-tauri-drag-region]')) return
-
-  const now = Date.now()
-  const near =
-    Math.abs(e.clientX - lastDownX) <= DOUBLE_CLICK_SLOP &&
-    Math.abs(e.clientY - lastDownY) <= DOUBLE_CLICK_SLOP
-  if (now - lastDownAt <= DOUBLE_CLICK_MS && near) {
-    lastDownAt = 0
-    e.preventDefault()
-    await toggleMaximize()
-    return
-  }
-
-  lastDownAt = now
-  lastDownX = e.clientX
-  lastDownY = e.clientY
-  e.preventDefault()
-  try {
-    await (await win()).startDragging()
-  } catch {
-    /* 窗口不可拖时忽略 */
-  }
-}
 
 async function windowAction(action: 'minimize' | 'maximize' | 'close') {
   if (!isTauri()) return
@@ -140,10 +101,9 @@ async function windowAction(action: 'minimize' | 'maximize' | 'close') {
     v-if="isMac"
     class="chrome mac"
     :style="{ height: `${chromeHeight}px` }"
-    data-tauri-drag-region
-    @mousedown="dragStart"
+    data-tauri-drag-region="deep"
   >
-    <div class="lights" data-tauri-drag-region>
+    <div class="lights">
       <button class="light red" type="button" @click="windowAction('close')" />
       <button class="light yellow" type="button" @click="windowAction('minimize')" />
       <button
@@ -153,10 +113,10 @@ async function windowAction(action: 'minimize' | 'maximize' | 'close') {
         @click="windowAction('maximize')"
       />
     </div>
-    <div class="spacer" data-tauri-drag-region />
+    <div class="spacer" />
     <div class="search" role="button" @click="paletteState.open = true">
-      <span class="placeholder" data-tauri-drag-region>{{ searchPlaceholder }}</span>
-      <span class="hotkey" data-tauri-drag-region>{{ searchHotkey }}</span>
+      <span class="placeholder">{{ searchPlaceholder }}</span>
+      <span class="hotkey">{{ searchHotkey }}</span>
     </div>
   </header>
 
@@ -165,19 +125,18 @@ async function windowAction(action: 'minimize' | 'maximize' | 'close') {
     v-else
     class="chrome win"
     :style="{ height: `${chromeHeight}px` }"
-    data-tauri-drag-region
-    @mousedown="dragStart"
+    data-tauri-drag-region="deep"
   >
     <button class="menu-btn" type="button" title="菜单">
       <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
         <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
       </svg>
     </button>
-    <span class="app-name" data-tauri-drag-region>ConsoleKit</span>
-    <div class="spacer" data-tauri-drag-region />
+    <span class="app-name">ConsoleKit</span>
+    <div class="spacer" />
     <div class="search win-search" role="button" @click="paletteState.open = true">
-      <span class="placeholder" data-tauri-drag-region>{{ searchPlaceholder }}</span>
-      <span class="hotkey" data-tauri-drag-region>{{ searchHotkey }}</span>
+      <span class="placeholder">{{ searchPlaceholder }}</span>
+      <span class="hotkey">{{ searchHotkey }}</span>
     </div>
     <div class="win-controls">
       <button class="win-btn" type="button" title="最小化" @click="windowAction('minimize')">
