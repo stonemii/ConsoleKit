@@ -5,7 +5,7 @@
  */
 import { onBeforeUnmount, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { escStack, listenTopic } from '@ck/kernel'
+import { deepLinkTake, escStack, listenTopic } from '@ck/kernel'
 import WindowChrome from './shell/WindowChrome.vue'
 import PalettePanel from './shell/PalettePanel.vue'
 import HelpOverlay from './shell/HelpOverlay.vue'
@@ -43,6 +43,26 @@ function onKey(e: KeyboardEvent) {
   }
 }
 
+/** 把 nxm:// 链接转成 MOD 模块路由（带 query.nxm，ModsPage 挂载/监听后自动下载） */
+function routeDeepLink(url: string) {
+  if (!url.startsWith('nxm://')) return
+  const m = /^nxm:\/\/([^/?#]+)\//.exec(url)
+  const game = m ? m[1] : ''
+  // 路由用 Nexus 的游戏 slug（与本地 gameId 一致，如 cyberpunk2077）
+  const path = game ? `/mods/games/${encodeURIComponent(game)}` : '/mods'
+  void router.push({ path, query: { nxm: url } })
+}
+
+/** 取出 Rust 侧暂存的深链（原子取走；事件只是「来活了」的信号，避免重复处理） */
+async function drainDeepLinks() {
+  try {
+    const urls = await deepLinkTake()
+    for (const url of urls) routeDeepLink(url)
+  } catch {
+    /* 浏览器预览没有该命令，忽略 */
+  }
+}
+
 onMounted(() => {
   // capture：Esc 分发必须先于组件层 listener
   window.addEventListener('keydown', onKey, true)
@@ -51,6 +71,10 @@ onMounted(() => {
   void listenTopic('ck.palette', () => {
     paletteState.open = !paletteState.open
   })
+  // nxm:// 深链：网页点「Mod Manager Download」→ 切到 MOD 页并自动下载
+  void listenTopic('nxm.open', () => {
+    void drainDeepLinks()
+  }).then(() => drainDeepLinks())
 })
 
 onBeforeUnmount(() => {

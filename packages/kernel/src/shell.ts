@@ -65,6 +65,15 @@ export function openUrl(url: string): Promise<void> {
   return shellCall('shell_open_url', { url })
 }
 
+/**
+ * 取走待处理的 nxm:// 深链。
+ * Windows/Linux 点网页「Mod Manager Download」会启动新进程：单实例插件转发给已运行实例，
+ * 但前端可能还没挂监听（冷启动）或不在 MOD 页——Rust 先存队列，壳启动后调用这里取走。
+ */
+export function deepLinkTake(): Promise<string[]> {
+  return shellCall<string[]>('shell_deep_link_take')
+}
+
 /** 目录选择器（技能来源管理 / 命令工作目录） */
 export function shellPickDir(title: string): Promise<string | null> {
   return shellCall<string | null>('shell_pick_dir', { title })

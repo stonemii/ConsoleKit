@@ -376,12 +376,22 @@ onMounted(async () => {
   syncForm()
   if (selectedId.value) void loadTree(selectedId.value)
   void setupDrop()
+  // 深链带来的 nxm 链接：页面就绪（游戏已切好）后自动下载
+  void consumeDeepLink()
   if (rowsEl.value) viewH.value = rowsEl.value.clientHeight
   window.addEventListener('resize', () => {
     if (rowsEl.value) viewH.value = rowsEl.value.clientHeight
   })
 
 })
+
+// 已在 MOD 页时又来一条深链（App 会把 nxm 挂到 query 上）：同样自动下载
+watch(
+  () => route.query.nxm,
+  (v) => {
+    if (v) void consumeDeepLink()
+  }
+)
 
 // 冲突数据懒加载：列表内容真的变了才拉（防抖），不再一进页面就查全库
 watch(
@@ -1265,16 +1275,24 @@ function nexusPageOf(game: string) {
   return `https://www.nexusmods.com/${game || store.settings?.gameId || ''}/mods`
 }
 
-/** 拿 nxm 链接换文件：下载完直接进安装队列（不跳步骤） */
-async function doNxmDownload() {
-  const url = nxmUrl.value.trim()
+/**
+ * 拿 nxm 链接换文件：下载完直接进安装队列（不跳步骤）。
+ * 手动点「下载并加入队列」与深链自动下载走同一个入口。
+ */
+async function startNxmDownload(rawUrl: string) {
+  const url = rawUrl.trim()
   if (!url) return
+  nxmUrl.value = url
   if (!store.nexus.hasKey) {
-    nxmError.value = '先在「设置 → N 网」填 API key（免费账号也有）'
+    // 弹窗里已有「还没填 API key —— 去设置里填」提示，不再重复写一条 nxmError
+    nxmError.value = ''
+    nxmOpen.value = true
     return
   }
   nxmBusy.value = true
   nxmError.value = ''
+  // 自动下载也把弹窗打开展示「下载中…」；大文件下载期间能看到状态，失败原因也留在这里
+  nxmOpen.value = true
   try {
     const r = await store.nxmDownload(url)
     nexusByPath.set(r.path, { game: r.game, modId: r.modId, fileId: r.fileId })
@@ -1285,8 +1303,42 @@ async function doNxmDownload() {
     if (r.md5Ok === true) store.flash('info', `已下载并校验通过：${r.name}`)
   } catch (e) {
     nxmError.value = String(e).replace(/^module error:\s*/, '')
+    nxmOpen.value = true
   } finally {
     nxmBusy.value = false
+  }
+}
+
+function doNxmDownload() {
+  void startNxmDownload(nxmUrl.value)
+}
+
+/**
+ * 深链 / 路由带入的 nxm 链接：自动开始下载（不再只是把链接填进弹窗等用户点）。
+ * 处理完立刻清掉 query，刷新或返回不会重复下载。
+ */
+let deepLinkBusy = false
+async function consumeDeepLink() {
+  if (deepLinkBusy) return
+  const raw = route.query.nxm
+  const url = (Array.isArray(raw) ? raw[0] : raw) ?? ''
+  if (typeof url !== 'string' || !url.startsWith('nxm://')) return
+  deepLinkBusy = true
+  try {
+    const q = { ...route.query }
+    delete q.nxm
+    await router.replace({ path: route.path, query: q })
+    // 链接属于别的游戏：别装进当前游戏库，给一句清楚的原因
+    const linkGame = /^nxm:\/\/([^/?#]+)\//.exec(url)?.[1] ?? ''
+    if (linkGame && store.games.length && !store.games.some((g) => g.id === linkGame)) {
+      nxmUrl.value = url
+      nxmError.value = `这个链接属于「${linkGame}」，当前没有管理这款游戏（先在设置里切换游戏）`
+      nxmOpen.value = true
+      return
+    }
+    await startNxmDownload(url)
+  } finally {
+    deepLinkBusy = false
   }
 }
 
@@ -1301,11 +1353,10 @@ async function saveNexusKey() {
 }
 
 /**
- * 拖文件进窗口 → 安装队列；同时接 nxm:// 深链（浏览器把链接交给本应用时直接弹下载框）。
+ * 拖文件进窗口 → 安装队列（nxm:// 深链由壳 App.vue 统一接，经路由 query 交给本页自动下载）。
  * 浏览器预览环境下内核都会降级成 no-op。
  */
 let offDrop: (() => void) | null = null
-let offNxm: (() => void) | null = null
 let offDeploy: (() => void) | null = null
 
 async function setupDrop() {
@@ -1323,15 +1374,10 @@ async function setupDrop() {
       }, 1200)
     }
   })
-  offNxm = await listenTopic<string>('nxm.open', (url) => {
-    if (typeof url === 'string' && url.startsWith('nxm://')) openNxm(url)
-  })
   onUnmounted(() => {
     offDrop?.()
-    offNxm?.()
     offDeploy?.()
     offDrop = null
-    offNxm = null
   })
 }
 

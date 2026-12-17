@@ -8,6 +8,7 @@ description = "ConsoleKit desktop shell"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-deep-link = "2"

@@ -24,6 +24,28 @@ pub struct AppState {
     pub registry: Arc<RwLock<ModuleRegistry>>,
 }
 
+/// nxm:// 深链待处理队列。
+///
+/// Windows/Linux 上点网页「Mod Manager Download」会由系统启动新实例并把链接当参数传进来：
+/// 单实例插件会把参数转给已运行实例的 deep-link 插件，但前端可能还没挂监听（冷启动）、
+/// 或者当前不在 MOD 页面。链接先存这里，前端挂载后调 `shell_deep_link_take` 取走。
+#[derive(Default)]
+struct NxmPending(parking_lot::Mutex<Vec<String>>);
+
+/// 记录一条 nxm 链接并通知前端「来活了」；真正读取走 `shell_deep_link_take`（原子取走，防重复）
+fn queue_nxm(app: &tauri::AppHandle, url: &str) {
+    if !url.starts_with("nxm://") {
+        return;
+    }
+    if let Some(st) = app.try_state::<NxmPending>() {
+        let mut q = st.0.lock();
+        if !q.iter().any(|u| u == url) {
+            q.push(url.to_string());
+        }
+    }
+    let _ = app.emit("nxm:open", url.to_string());
+}
+
 /// 组合根：模块在 db/bus 就绪后构造（命令域需要句柄做真实 IO）。
 fn build_registry(
     db: Arc<KernelDb>,
@@ -240,6 +262,13 @@ fn shell_open_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 取走待处理的 nxm 深链（前端挂载后调用一次；事件只是「来活了」的信号）
+#[tauri::command]
+fn shell_deep_link_take(state: tauri::State<NxmPending>) -> Vec<String> {
+    let mut q = state.0.lock();
+    std::mem::take(&mut *q)
+}
+
 /// 保存文本到用户选定路径（书签导出用；模块拿不到 AppHandle，所以放壳层）
 #[tauri::command]
 fn shell_save_file(
@@ -305,6 +334,16 @@ static BOOT_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::n
 fn main() {
     let _ = BOOT_T0.set(std::time::Instant::now());
     tauri::Builder::default()
+        // 必须是第一个插件：浏览器把 nxm:// 交给已运行的 ConsoleKit 时会启动第二个进程，
+        // 由它把参数转发给第一个进程（Cargo feature = "deep-link" 会喂给 deep-link 插件），
+        // 并把主窗口叫出来。没有它，点网页下载只会多开一个进程，原窗口毫无反应。
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
         .on_window_event(|window, event| {
             // X-01「关闭行为」：mac 关窗 = 隐藏（应用常驻，⌘Tab 可回）；
             // Windows 关窗 = 退出进程（decorations=false 时 win-btn close 走同一事件）
@@ -335,20 +374,22 @@ fn main() {
             // 这里只做转发——真正的下载走 ck-mod-mods 的 nxm_download，前端负责展示与入队。
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
+                app.manage(NxmPending::default());
                 let h = handle.clone();
                 app.deep_link().on_open_url(move |event| {
                     for url in event.urls() {
-                        let _ = h.emit("nxm:open", url.to_string());
+                        queue_nxm(&h, url.as_str());
                     }
                 });
-                // 冷启动时链接在启动参数里，不会触发上面的回调
+                // 冷启动时链接在启动参数里，不会触发上面的回调：先存进队列（前端加载后会主动取）
                 if let Ok(Some(urls)) = app.deep_link().get_current() {
                     for url in urls {
-                        let _ = handle.emit("nxm:open", url.to_string());
+                        queue_nxm(&handle, url.as_str());
                     }
                 }
-                // 开发期没走安装器，自己注册一次（打包后由安装器写注册表/Info.plist）
-                #[cfg(debug_assertions)]
+                // Windows 便携版没有安装器写注册表：每次启动都把当前 exe 注册成 nxm 处理器
+                // （NSIS/MSI 安装版也会写；这里相当于刷新 HKCU 指向，换目录后依旧有效）
+                #[cfg(windows)]
                 {
                     let _ = app.deep_link().register_all();
                 }
@@ -528,7 +569,8 @@ fn main() {
             shell_pick_files,
             shell_pick_dir,
             shell_save_file,
-            shell_open_url
+            shell_open_url,
+            shell_deep_link_take
         ])
         .run(tauri::generate_context!())
         .expect("error while running consolekit");

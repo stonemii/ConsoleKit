@@ -380,20 +380,34 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
 
 | 路径 | 需要 | 状态 |
 |---|---|---|
-| **nxm:// 链接下载** | 免费账号 + personal API key | ✅ v0.3.39 |
+| **nxm:// 链接下载** | 免费账号 + personal API key | ✅ v0.3.39 / 自动下载 ✅ v0.3.58 |
 | API 元数据（搜索/更新检查） | API key | 未做 |
-| 应用内直接下载 | **Premium**（免费账号拿不到自动化直链） | 不做 |
+| 应用内搜索并直接下载 | **Premium**（免费账号拿不到自动化直链） | 不做 |
 
-### 流程
+> **API key 不等于"应用内直接下载"**：免费账号必须先到 N 网网页登录、点文件页的
+> 「Mod Manager Download」拿一条短效 `nxm://…?key=..&expires=..` 链接；
+> 应用只是接收并处理这条链接，不会也不能凭 key 自己按 modId 拉文件。
+
+### 流程（深链自动下载）
 
 ```
 网页点「Mod Manager Download」
    └─ 浏览器把 nxm://<游戏>/mods/<id>/files/<id>?key=..&expires=..
-        └─ 协议处理器交给本应用（或手动粘贴）
-             └─ GET /v1/.../download_link.json?key&expires  →  CDN 直链
-                  └─ 下载（边下边算 MD5）→ 与 /files/<id>.json 的 md5 比对
-                       └─ 通过就进安装队列（不跳步骤，仍然先预览落点）
+        └─ 系统按协议处理器启动 ConsoleKit（Windows/Linux 是新进程）
+             └─ 单实例插件转发给已运行实例（没有就新开）
+                  └─ deep-link on_open_url → 存待处理队列 + emit nxm:open
+                       └─ 壳 App.vue 取走队列 → 路由 /mods/games/<游戏>?nxm=…
+                            └─ MOD 页自动换直链 → 下载 + MD5 校验 → 自动进安装队列
 ```
+
+- 堆叠两层兜底：**单实例插件**（Windows 不额外开第二个窗口）+
+  **Rust 待处理队列**（冷启动 / 用户不在 MOD 页 / 前端监听还没挂上时也不丢链接）
+- 收到链接后**自动开始下载**（不再只弹窗等用户点）；失败/无 key 时弹窗留在 `nxmError` 里，
+  无 key 时直接显示「还没填 API key —— 去设置里填」
+- 链接里的游戏在本机没配置时拒绝下载并说明（不装错进当前游戏库）
+- 手动粘贴入口仍保留在「更多 → 从 N 网链接下载…」，与自动下载共用同一套下载逻辑
+- **Windows 便携版**：每次启动调用 `register_all()` 把当前 exe 写入
+  `HKCU\Software\Classes\nxm`（安装版由安装器写；换目录后重启一次即可刷新指向）
 
 ### 合规边界（不碰）
 
