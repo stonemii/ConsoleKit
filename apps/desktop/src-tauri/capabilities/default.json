@@ -3,7 +3,8 @@
   "description": "M0 默认能力：核心事件 + 自绘窗口键所需的最小窗口权限",
   "windows": [
     "main",
-    "pin_*"
+    "pin_*",
+    "shot_overlay_*"
   ],
   "permissions": [
     "core:default",

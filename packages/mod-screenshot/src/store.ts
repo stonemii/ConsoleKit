@@ -39,6 +39,26 @@ interface CapturePayload {
   dataUrl: string
 }
 
+export interface DetectedWindow {
+  title: string
+  appName: string
+  x: number
+  y: number
+  width: number
+  height: number
+  z: number
+  focused: boolean
+}
+
+export interface CaptureSession {
+  sessionId: string
+  dataUrl: string
+  width: number
+  height: number
+  monitor: { x: number; y: number; width: number; height: number; scaleX: number; scaleY: number }
+  windows: DetectedWindow[]
+}
+
 export const useScreenshotStore = defineStore('screenshot', {
   state: () => ({
     items: [] as ShotItem[],
@@ -77,6 +97,23 @@ export const useScreenshotStore = defineStore('screenshot', {
       const res = await ipc<CapturePayload>('screenshot', 'capture', { display })
       await this.load()
       return res
+    },
+
+    /** 交互式截图第一步：抓冻结帧 + 自动识别窗口，暂不入库 */
+    async prepare(display = 0): Promise<CaptureSession> {
+      return await ipc<CaptureSession>('screenshot', 'prepare', { display })
+    },
+
+    /** 交互式截图第二步：按全屏覆盖层选定的矩形裁剪并入库 */
+    async commit(sessionId: string, rect: { x: number; y: number; width: number; height: number }): Promise<CapturePayload> {
+      const res = await ipc<CapturePayload>('screenshot', 'commit', { sessionId, rect })
+      await this.load()
+      return res
+    },
+
+    /** 取消选区，释放会话 */
+    async cancel(sessionId: string): Promise<void> {
+      await ipc('screenshot', 'cancel', { sessionId })
     },
 
     /** 从编辑器另存为 / 剪贴板导入图片 */

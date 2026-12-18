@@ -11,14 +11,20 @@
 //! SQLite 只存元数据（表前缀 `shot_`，R5），图片本体按日期分目录存放，
 //! 用户直接打开数据目录也能按日期翻看。
 //!
-//! 截图流程：
-//! 1. 前端隐藏主窗口 → `screenshot__capture` 调 xcap 抓主显示器全屏；
-//! 2. 原图落盘 + 入库，返回 dataUrl 给前端画布编辑器（裁剪/文字/序号/箭头/框选/马赛克/换色）；
-//! 3. 编辑完调 `screenshot__save` 覆盖同一条记录的 PNG（也可 `import` 另存为新记录）；
-//! 4. 「钉图」由壳层创建置顶浮窗，模块只提供图片数据。
+//! 截图流程（业界全屏选区习惯）：
+//! 1. 前端隐藏主窗口 → `screenshot__prepare` 调 xcap 抓主显示器冻结帧，**不入库**，
+//!    返回 dataUrl + 当前可见窗口边界（`windows` 供自动识别区域），并把原图暂存在会话表；
+//! 2. 壳层弹出全屏透明置顶的选区覆盖层，用户自由框选 / 悬停自动高亮窗口并点击选中 /
+//!    智能识别内容区域；
+//! 3. 确认后 `screenshot__commit` 按选区矩形从冻结帧裁剪 → 落盘 + 入库 →
+//!    返回 dataUrl 给画布编辑器（裁剪/文字/序号/箭头/框选/马赛克/换色）；
+//!    取消则 `screenshot__cancel` 释放会话，不产生历史记录。
+//! 4. 编辑完调 `screenshot__save` 覆盖同一条记录的 PNG（也可 `import` 另存为新记录）；
+//! 5. 「钉图」由壳层创建置顶浮窗，模块只提供图片数据。
 //!
 //! 依赖红线（R1）：只依赖 `ck-kernel` 与基础库，不持有 AppHandle，不感知其它模块。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,6 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Local;
+use parking_lot::Mutex;
 use ck_kernel::{
     CommandEntry, DomainId, DomainModule, DomainStats, EventBus, KernelDb, KernelError, PaletteItem,
 };
@@ -80,14 +87,49 @@ pub struct DayGroup {
     pub bytes: u64,
 }
 
+/// 自动识别到的一个可见窗口（坐标已换算到冻结帧左上角，物理像素）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedWindow {
+    pub title: String,
+    pub app_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub z: i32,
+    pub focused: bool,
+}
+
+/// 冻结帧 → 显示器局部物理坐标的换算参数
+#[derive(Debug, Clone, Copy)]
+struct FrameTransform {
+    mon_x: i32,
+    mon_y: i32,
+    sx: f64,
+    sy: f64,
+    frame_w: u32,
+    frame_h: u32,
+}
+
+/// 一次选区截图会话：冻结帧仅在内存中暂存，确认时按矩形裁剪
+struct OverlaySession {
+    img: RgbaImage,
+}
+
 pub struct ScreenshotModule {
     db: Arc<KernelDb>,
     dir: PathBuf,
+    sessions: Arc<Mutex<HashMap<String, OverlaySession>>>,
 }
 
 impl ScreenshotModule {
     pub fn new(db: Arc<KernelDb>, _bus: Arc<EventBus>, dir: PathBuf) -> Self {
-        Self { db, dir }
+        Self {
+            db,
+            dir,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     fn wrap(
@@ -97,9 +139,19 @@ impl ScreenshotModule {
     ) -> CommandEntry {
         let db = self.db.clone();
         let dir = self.dir.clone();
+        let sessions = self.sessions.clone();
         CommandEntry {
             name: name.into(),
-            handler: Arc::new(move |args| f(&Self { db: db.clone(), dir: dir.clone() }, args)),
+            handler: Arc::new(move |args| {
+                f(
+                    &Self {
+                        db: db.clone(),
+                        dir: dir.clone(),
+                        sessions: sessions.clone(),
+                    },
+                    args,
+                )
+            }),
         }
     }
 
@@ -240,8 +292,8 @@ impl ScreenshotModule {
         Ok(json!({ "item": item, "dataUrl": format!("data:image/png;base64,{}", B64.encode(&png)) }))
     }
 
-    fn cmd_capture(&self, args: Value) -> Result<Value, KernelError> {
-        let want_display = args.get("display").and_then(Value::as_u64).unwrap_or(0) as usize;
+    /// 抓取目标显示器的冻结帧，并一并返回该显示器在桌面坐标系中的原点与尺寸
+    fn grab_monitor(want_display: usize) -> Result<(RgbaImage, i32, i32, u32, u32), KernelError> {
         let monitors = xcap::Monitor::all()
             .map_err(|e| KernelError::Module(format!("无法枚举显示器（请检查屏幕录制权限）: {e}")))?;
         if monitors.is_empty() {
@@ -270,9 +322,140 @@ impl ScreenshotModule {
                 "截屏结果为空白：请在「系统设置 → 隐私与安全性 → 屏幕录制」授权 ConsoleKit 后重启应用".into(),
             ));
         }
+        Ok((
+            img,
+            monitor.x().unwrap_or(0),
+            monitor.y().unwrap_or(0),
+            monitor.width().unwrap_or(0),
+            monitor.height().unwrap_or(0),
+        ))
+    }
+
+    /// 直接抓主显示器全屏入库（兼容旧调用与真机自检；交互式截图走 prepare/commit）
+    fn cmd_capture(&self, args: Value) -> Result<Value, KernelError> {
+        let want_display = args.get("display").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let (img, _, _, _, _) = Self::grab_monitor(want_display)?;
         let (w, h) = (img.width(), img.height());
         let png = Self::encode_png(&img)?;
         self.create_from_png(png, w, h, None, "capture")
+    }
+
+    /// 第一步：抓冻结帧并枚举可见窗口，暂存会话（不入库），交给全屏覆盖层选区
+    fn cmd_prepare(&self, args: Value) -> Result<Value, KernelError> {
+        let want_display = args.get("display").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let (img, mon_x, mon_y, mon_w, mon_h) = Self::grab_monitor(want_display)?;
+        let (w, h) = (img.width(), img.height());
+        let sx = if mon_w > 0 { w as f64 / mon_w as f64 } else { 1.0 };
+        let sy = if mon_h > 0 { h as f64 / mon_h as f64 } else { 1.0 };
+        let tf = FrameTransform { mon_x, mon_y, sx, sy, frame_w: w, frame_h: h };
+
+        // 自动识别区域：枚举当前 on-screen 窗口，换算成冻结帧内的矩形
+        let mut windows = Vec::new();
+        if let Ok(all) = xcap::Window::all() {
+            for win in all {
+                if win.is_minimized().unwrap_or(false) {
+                    continue;
+                }
+                let (Ok(wx), Ok(wy), Ok(ww), Ok(wh)) = (
+                    win.x(),
+                    win.y(),
+                    win.width(),
+                    win.height(),
+                ) else {
+                    continue;
+                };
+                let Some((x, y, cw, ch)) = window_to_frame(&tf, wx, wy, ww, wh) else {
+                    continue;
+                };
+                if (cw as u64) * (ch as u64) < 400 {
+                    continue;
+                }
+                windows.push(DetectedWindow {
+                    title: win.title().unwrap_or_default(),
+                    app_name: win.app_name().unwrap_or_default(),
+                    x,
+                    y,
+                    width: cw,
+                    height: ch,
+                    z: win.z().unwrap_or(0),
+                    focused: win.is_focused().unwrap_or(false),
+                });
+            }
+        }
+        // z 值小的在上层（macOS CGWindowList 顺序），前端命中时按面积小的优先
+        windows.sort_by_key(|v| v.z);
+
+        let session_id = Self::new_id();
+        let data_url = format!("data:image/png;base64,{}", B64.encode(&Self::encode_png(&img)?));
+        {
+            let mut map = self.sessions.lock();
+            map.clear(); // 同一时刻只允许一个选区会话
+            map.insert(session_id.clone(), OverlaySession { img });
+        }
+        Ok(json!({
+            "sessionId": session_id,
+            "dataUrl": data_url,
+            "width": w,
+            "height": h,
+            "monitor": { "x": mon_x, "y": mon_y, "width": mon_w, "height": mon_h, "scaleX": sx, "scaleY": sy },
+            "windows": windows,
+        }))
+    }
+
+    /// 第二步：按用户在覆盖层选定的矩形裁剪冻结帧并入库
+    fn cmd_commit(&self, args: Value) -> Result<Value, KernelError> {
+        let session_id = args
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| KernelError::Module("缺少 sessionId".into()))?;
+        let session = self
+            .sessions
+            .lock()
+            .remove(session_id)
+            .ok_or_else(|| KernelError::Module("截图会话已过期，请重新截图".into()))?;
+        let rect = args
+            .get("rect")
+            .ok_or_else(|| KernelError::Module("缺少选区矩形".into()))?;
+        let (x, y, w, h) = Self::parse_rect(rect, session.img.width(), session.img.height())?;
+        let cropped = crop_rect(&session.img, x, y, w, h)?;
+        let png = Self::encode_png(&cropped)?;
+        self.create_from_png(png, w, h, None, "capture")
+    }
+
+    /// 取消选区：释放会话，不产生历史记录
+    fn cmd_cancel(&self, args: Value) -> Result<Value, KernelError> {
+        if let Some(id) = args.get("sessionId").and_then(Value::as_str) {
+            self.sessions.lock().remove(id);
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    fn parse_rect(rect: &Value, max_w: u32, max_h: u32) -> Result<(u32, u32, u32, u32), KernelError> {
+        let num = |key: &str| -> f64 {
+            rect.get(key)
+                .or_else(|| match key {
+                    "width" => rect.get("w"),
+                    "height" => rect.get("h"),
+                    _ => None,
+                })
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        };
+        let x = num("x").round() as i64;
+        let y = num("y").round() as i64;
+        let w = num("width").round() as i64;
+        let h = num("height").round() as i64;
+        if w <= 0 || h <= 0 {
+            return Err(KernelError::Module("选区为空，请拖拽框选要截取的区域".into()));
+        }
+        let x0 = x.clamp(0, max_w.saturating_sub(1) as i64) as u32;
+        let y0 = y.clamp(0, max_h.saturating_sub(1) as i64) as u32;
+        let w0 = w.min(max_w as i64 - x0 as i64) as u32;
+        let h0 = h.min(max_h as i64 - y0 as i64) as u32;
+        if w0 == 0 || h0 == 0 {
+            return Err(KernelError::Module("选区超出屏幕范围".into()));
+        }
+        Ok((x0, y0, w0, h0))
     }
 
     fn cmd_import(&self, args: Value) -> Result<Value, KernelError> {
@@ -493,6 +676,9 @@ impl DomainModule for ScreenshotModule {
     fn commands(&self) -> Vec<CommandEntry> {
         vec![
             self.wrap("capture", Self::cmd_capture),
+            self.wrap("prepare", Self::cmd_prepare),
+            self.wrap("commit", Self::cmd_commit),
+            self.wrap("cancel", Self::cmd_cancel),
             self.wrap("import", Self::cmd_import),
             self.wrap("import_file", Self::cmd_import_file),
             self.wrap("list", Self::cmd_list),
@@ -563,6 +749,36 @@ impl DomainModule for ScreenshotModule {
     }
 }
 
+/// 把 xcap 的窗口全局坐标换算到目标显示器冻结帧内（物理像素），并裁掉显示器外部分
+fn window_to_frame(
+    tf: &FrameTransform,
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    let x0 = ((win_x - tf.mon_x) as f64 * tf.sx).round() as i64;
+    let y0 = ((win_y - tf.mon_y) as f64 * tf.sy).round() as i64;
+    let x1 = x0 + (win_w as f64 * tf.sx).round() as i64;
+    let y1 = y0 + (win_h as f64 * tf.sy).round() as i64;
+    let cx0 = x0.max(0).min(tf.frame_w as i64);
+    let cy0 = y0.max(0).min(tf.frame_h as i64);
+    let cx1 = x1.max(0).min(tf.frame_w as i64);
+    let cy1 = y1.max(0).min(tf.frame_h as i64);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+    Some((cx0 as i32, cy0 as i32, (cx1 - cx0) as u32, (cy1 - cy0) as u32))
+}
+
+/// 从冻结帧中按物理像素矩形裁剪
+fn crop_rect(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Result<RgbaImage, KernelError> {
+    if x.saturating_add(w) > img.width() || y.saturating_add(h) > img.height() {
+        return Err(KernelError::Module("选区超出截图范围".into()));
+    }
+    Ok(RgbaImage::from_fn(w, h, |dx, dy| *img.get_pixel(x + dx, y + dy)))
+}
+
 fn is_blank(img: &RgbaImage) -> bool {
     // 抽样即可：未授权时整帧都是透明/全零
     let mut has_content = false;
@@ -627,6 +843,60 @@ mod tests {
         assert_eq!(m.cmd_list(json!({})).unwrap()["total"], 0);
         assert!(m.get_item(&id).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_to_frame_scales_and_clips_to_monitor() {
+        // 2x Retina 主屏，窗口部分超出右边界
+        let retina = FrameTransform { mon_x: 0, mon_y: 0, sx: 2.0, sy: 2.0, frame_w: 2000, frame_h: 1200 };
+        assert_eq!(window_to_frame(&retina, 100, 50, 450, 300), Some((200, 100, 900, 600)));
+        assert_eq!(window_to_frame(&retina, 900, 50, 450, 300), Some((1800, 100, 200, 600)));
+        // 副屏在左侧，窗口完全不在该屏
+        let left = FrameTransform { mon_x: -1920, mon_y: 0, sx: 1.0, sy: 1.0, frame_w: 1920, frame_h: 1080 };
+        assert_eq!(window_to_frame(&left, 100, 100, 300, 200), None);
+        // 副屏在右侧，窗口坐标换算正确
+        let right = FrameTransform { mon_x: 1920, mon_y: 0, sx: 1.0, sy: 1.0, frame_w: 1920, frame_h: 1080 };
+        assert_eq!(window_to_frame(&right, 2000, 40, 300, 200), Some((80, 40, 300, 200)));
+    }
+
+    #[test]
+    fn commit_crops_and_cancels_session() {
+        let dir = std::env::temp_dir().join(format!("ck-shot-rect-{}", ScreenshotModule::now_ms()));
+        let db = Arc::new(KernelDb::open_in_memory().unwrap());
+        let m = ScreenshotModule::new(db.clone(), Arc::new(EventBus::new()), dir.clone());
+        m.migrate(&db).unwrap();
+
+        // 造一张 40x30 的渐变冻结帧，模拟 prepare 留下的会话
+        let img = RgbaImage::from_fn(40, 30, |x, y| {
+            xcap::image::Rgba([(x * 5) as u8, (y * 7) as u8, 120, 255])
+        });
+        m.sessions.lock().insert("s1".into(), OverlaySession { img });
+        let res = m
+            .cmd_commit(json!({ "sessionId": "s1", "rect": { "x": 5, "y": 5, "width": 20, "height": 15 } }))
+            .unwrap();
+        assert_eq!(res["item"]["width"], 20);
+        assert_eq!(res["item"]["height"], 15);
+        assert_eq!(res["item"]["source"], "capture");
+        assert!(dir.join(res["item"]["relPath"].as_str().unwrap()).exists());
+        assert!(m.sessions.lock().is_empty());
+        // 同一会话不可重复提交
+        assert!(m.cmd_commit(json!({ "sessionId": "s1", "rect": { "x": 0, "y": 0, "width": 1, "height": 1 } })).is_err());
+
+        m.sessions.lock().insert("s2".into(), OverlaySession {
+            img: RgbaImage::from_pixel(8, 8, xcap::image::Rgba([1, 2, 3, 255])),
+        });
+        m.cmd_cancel(json!({ "sessionId": "s2" })).unwrap();
+        assert!(m.sessions.lock().is_empty());
+        assert_eq!(m.cmd_list(json!({})).unwrap()["total"], 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_rect_clamps_bounds() {
+        assert_eq!(ScreenshotModule::parse_rect(&json!({"x": -5, "y": 2, "width": 100, "height": 20}), 40, 30).unwrap(), (0, 2, 40, 20));
+        assert_eq!(ScreenshotModule::parse_rect(&json!({"x": 35, "y": 25, "w": 50, "h": 50}), 40, 30).unwrap(), (35, 25, 5, 5));
+        assert!(ScreenshotModule::parse_rect(&json!({"x": 0, "y": 0, "width": 0, "height": 10}), 40, 30).is_err());
     }
 
     #[test]

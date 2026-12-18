@@ -1,6 +1,6 @@
 [package]
 name = "ck-mod-screenshot"
-version = "0.3.61"
+version = "0.3.62"
 edition = "2021"
 
 [dependencies]
@@ -8,6 +8,7 @@ ck-kernel = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
+parking_lot = { workspace = true }
 base64 = "0.22"
 chrono = "0.4"
 # 跨平台屏幕捕获（Windows GDI/DXGI · macOS ScreenCaptureKit · Linux X11/Wayland）

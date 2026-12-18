@@ -39,6 +39,14 @@ struct NxmPending(parking_lot::Mutex<Vec<String>>);
 #[derive(Default)]
 struct PinImages(parking_lot::Mutex<HashMap<String, String>>);
 
+/// 全屏选区覆盖层承载的冻结帧与自动识别到的窗口边界
+#[derive(Default)]
+struct OverlayImages(parking_lot::Mutex<HashMap<String, serde_json::Value>>);
+
+/// 覆盖层是否已正常结束；异常关闭时由窗口销毁事件补发取消通知，防主窗卡住
+#[derive(Default)]
+struct OverlayFinished(parking_lot::Mutex<HashMap<String, bool>>);
+
 /// 记录一条 nxm 链接并通知前端「来活了」；真正读取走 `shell_deep_link_take`（原子取走，防重复）
 fn queue_nxm(app: &tauri::AppHandle, url: &str) {
     if !url.starts_with("nxm://") {
@@ -376,6 +384,88 @@ fn shell_pin_release(window: tauri::Window, pins: tauri::State<PinImages>) {
     pins.0.lock().remove(window.label());
 }
 
+/// 全屏选区覆盖层：按冻结帧的物理尺寸和显示器原点创建铺满目标屏幕的透明置顶窗。
+/// 图片按窗口 label 存 OverlayImages，URL 只带 sessionId。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn shell_overlay_show(
+    app: tauri::AppHandle,
+    images: tauri::State<OverlayImages>,
+    finished: tauri::State<OverlayFinished>,
+    session_id: String,
+    data_url: String,
+    windows: serde_json::Value,
+    width: u32,
+    height: u32,
+    monitor_x: Option<i32>,
+    monitor_y: Option<i32>,
+) -> Result<String, String> {
+    let label = format!("shot_overlay_{:x}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64);
+    images.0.lock().insert(
+        label.clone(),
+        serde_json::json!({ "dataUrl": data_url, "windows": windows }),
+    );
+    finished.0.lock().insert(label.clone(), false);
+
+    // xcap 返回物理像素，Tauri 窗口几何用逻辑像素，按主窗 DPI 换算
+    let sf = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0)
+        .max(0.1);
+    let w = width.max(1) as f64 / sf;
+    let h = height.max(1) as f64 / sf;
+    let x = monitor_x.unwrap_or(0) as f64 / sf;
+    let y = monitor_y.unwrap_or(0) as f64 / sf;
+
+    tauri::WebviewWindowBuilder::new(
+        &app,
+        &label,
+        WebviewUrl::App(format!("index.html#/screenshot/overlay?session={session_id}").into()),
+    )
+    .title("截图选区")
+    .inner_size(w, h)
+    .position(x, y)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .focused(true)
+    .build()
+    .map_err(|e| {
+        images.0.lock().remove(&label);
+        finished.0.lock().remove(&label);
+        format!("创建截图选区窗口失败: {e}")
+    })?;
+    Ok(label)
+}
+
+/// 覆盖层页按自身窗口 label 取冻结帧和窗口边界
+#[tauri::command]
+fn shell_overlay_get(
+    window: tauri::Window,
+    images: tauri::State<OverlayImages>,
+) -> Option<serde_json::Value> {
+    images.0.lock().get(window.label()).cloned()
+}
+
+/// 覆盖层选完/取消后通知主窗恢复；事件广播给所有窗口，主窗据此打开编辑器或结束流程
+#[tauri::command]
+fn shell_overlay_finish(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    finished: tauri::State<OverlayFinished>,
+    payload: serde_json::Value,
+) -> Result<(), String> {
+    finished.0.lock().insert(window.label().to_string(), true);
+    app.emit("ck:screenshot:done", payload)
+        .map_err(|e| format!("通知截图结果失败: {e}"))
+}
+
 /// 保存文本到用户选定路径（书签导出用；模块拿不到 AppHandle，所以放壳层）
 #[tauri::command]
 fn shell_save_file(
@@ -461,9 +551,27 @@ fn main() {
                     let _ = window.hide();
                 }
             }
-            if matches!(event, tauri::WindowEvent::Destroyed) && window.label().starts_with("pin_") {
-                if let Some(pins) = window.try_state::<PinImages>() {
-                    pins.0.lock().remove(window.label());
+            let label = window.label().to_string();
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                if label.starts_with("pin_") {
+                    if let Some(pins) = window.try_state::<PinImages>() {
+                        pins.0.lock().remove(&label);
+                    }
+                } else if label.starts_with("shot_overlay_") {
+                    if let Some(images) = window.try_state::<OverlayImages>() {
+                        images.0.lock().remove(&label);
+                    }
+                    let was_finished = window
+                        .try_state::<OverlayFinished>()
+                        .and_then(|st| st.0.lock().remove(&label))
+                        .unwrap_or(false);
+                    // 覆盖层被系统关掉 / 崩溃时补发取消，避免主窗一直隐藏
+                    if !was_finished {
+                        let _ = window.app_handle().emit(
+                            "ck:screenshot:done",
+                            serde_json::json!({ "cancelled": true }),
+                        );
+                    }
                 }
             }
         })
@@ -591,6 +699,8 @@ fn main() {
                 registry,
             });
             app.manage(PinImages::default());
+            app.manage(OverlayImages::default());
+            app.manage(OverlayFinished::default());
             // 托盘（M5 补课）：左键显示主窗口，右键菜单 显示 / 退出
             {
                 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -700,7 +810,10 @@ fn main() {
             shell_save_png,
             shell_pin_show,
             shell_pin_get,
-            shell_pin_release
+            shell_pin_release,
+            shell_overlay_show,
+            shell_overlay_get,
+            shell_overlay_finish
         ])
         .run(tauri::generate_context!())
         .expect("error while running consolekit");

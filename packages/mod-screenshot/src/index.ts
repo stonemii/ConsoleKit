@@ -5,7 +5,7 @@
 import { defineComponent, h } from 'vue'
 import { ipc } from '@ck/kernel'
 import type { DomainModule, DomainRoute, DomainStats, PaletteItem } from '@ck/kernel'
-import { ScreenshotsPage, PinPage } from './pages/loader'
+import { ScreenshotsPage, PinPage, OverlayPage } from './pages/loader'
 import { useScreenshotStore, type ShotItem } from './store'
 
 const HubCard = defineComponent({
@@ -28,6 +28,7 @@ export function syncPaletteCache(items: ShotItem[]): void {
 const routes: DomainRoute[] = [
   { name: 'screenshot-library', path: '', component: ScreenshotsPage },
   { name: 'screenshot-pin', path: 'pin', component: PinPage },
+  { name: 'screenshot-overlay', path: 'overlay', component: OverlayPage },
 ]
 
 export const screenshotModule: DomainModule = {

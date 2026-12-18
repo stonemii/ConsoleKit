@@ -1,14 +1,17 @@
 <script setup lang="ts">
 /**
  * 截图历史页：按日期分组管理 + 截图 / 导入 / 标注 / 钉图入口。
- * 截图时先隐藏主窗口，避免把 ConsoleKit 自己截进去；抓完立即恢复。
+ * 截图时先隐藏主窗口并抓冻结帧，再弹出全屏选区覆盖层让用户框选/自动识别区域；
+ * 用户确认或取消后才恢复主窗。
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ConfirmDialog, Modal, PageHeader } from '@ck/ui'
 import {
   isTauri,
+  listenTopic,
   revealPath,
+  shellOverlayShow,
   shellPickFile,
   shellPinShow,
   usePlatform,
@@ -98,31 +101,54 @@ async function ensureThumbs() {
 
 watch(filtered, () => void ensureThumbs())
 
-async function withMainHidden<T>(fn: () => Promise<T>): Promise<T> {
-  const hidden = isTauri()
-  if (hidden) {
-    await windowHide()
-    // 给合成器一帧时间真正隐藏窗口，否则可能把即将消失的窗口截进去
-    await new Promise((r) => setTimeout(r, 260))
-  }
-  try {
-    return await fn()
-  } finally {
-    if (hidden) await windowShow()
-  }
+interface OverlayDone {
+  cancelled?: boolean
+  item?: ShotItem
+  dataUrl?: string
 }
 
 async function startCapture() {
   if (busy.value) return
   busy.value = true
+  let sessionId = ''
+  let unlisten: (() => void) | null = null
   try {
-    const res = await withMainHidden(() => store.capture())
-    editing.value = { dataUrl: res.dataUrl, item: res.item }
-    store.flash('info', '截图已存入历史，可在画布中标注后保存')
+    if (!isTauri()) throw new Error('全屏选区截图需要在桌面应用中运行')
+
+    // 主窗隐藏 → 抓冻结帧（不入库）→ 弹全屏覆盖层；期间主窗保持隐藏
+    await windowHide()
+    await new Promise((r) => setTimeout(r, 260))
+    const session = await store.prepare()
+    sessionId = session.sessionId
+
+    let resolveDone!: (v: OverlayDone) => void
+    const done = new Promise<OverlayDone>((r) => { resolveDone = r })
+    unlisten = await listenTopic<OverlayDone>('ck.screenshot.done', resolveDone)
+
+    await shellOverlayShow(
+      session.sessionId,
+      session.dataUrl,
+      session.windows,
+      session.width,
+      session.height,
+      session.monitor.x,
+      session.monitor.y
+    )
+    const result = await done
+    unlisten?.()
+    unlisten = null
+    await store.load()
+    if (!result.cancelled && result.item && result.dataUrl) {
+      editing.value = { dataUrl: result.dataUrl, item: result.item }
+      store.flash('info', '已截取选区，可在画布中继续标注')
+    }
   } catch (e) {
+    if (sessionId) await store.cancel(sessionId).catch(() => {})
     const msg = String((e as { message?: string })?.message ?? e)
     store.flash('error', msg.includes('unknown') ? `截图失败：${msg}` : msg)
   } finally {
+    unlisten?.()
+    await windowShow()
     busy.value = false
   }
 }
@@ -288,7 +314,7 @@ watch(() => route.fullPath, () => void handleRouteQuery())
         >
           <span>{{ dayLabel(d.day) }}</span><span class="cnt">{{ d.count }}</span>
         </button>
-        <p class="side-tip">全局快捷键 {{ hotkey }} 随时截图<br />首次在 macOS 使用需授予「屏幕录制」权限</p>
+        <p class="side-tip">全局快捷键 {{ hotkey }} 随时截图<br />全屏框选，单击可自动识别窗口<br />首次在 macOS 使用需授予「屏幕录制」权限</p>
       </aside>
 
       <!-- 右侧：历史网格 -->

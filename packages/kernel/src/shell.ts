@@ -109,6 +109,37 @@ export function shellPinRelease(): Promise<void> {
   return shellCall('shell_pin_release', {})
 }
 
+/** 全屏选区覆盖层：按冻结帧尺寸与显示器原点弹出铺屏透明窗 */
+export function shellOverlayShow(
+  sessionId: string,
+  dataUrl: string,
+  windows: unknown,
+  width: number,
+  height: number,
+  monitorX: number,
+  monitorY: number
+): Promise<string> {
+  return shellCall<string>('shell_overlay_show', {
+    sessionId,
+    dataUrl,
+    windows,
+    width,
+    height,
+    monitorX,
+    monitorY,
+  })
+}
+
+/** 覆盖层窗口按自身 label 取冻结帧和自动识别到的窗口列表 */
+export function shellOverlayGet(): Promise<{ dataUrl: string; windows: unknown } | null> {
+  return shellCall<{ dataUrl: string; windows: unknown } | null>('shell_overlay_get', {})
+}
+
+/** 覆盖层通知主窗选区结果；事件名 ck.screenshot.done */
+export function shellOverlayFinish(payload: Record<string, unknown>): Promise<void> {
+  return shellCall('shell_overlay_finish', { payload })
+}
+
 /** 当前窗口显隐 / 关闭（截图时先隐藏主窗；钉图浮窗关闭） */
 export async function windowHide(): Promise<void> {
   if (!isTauri()) return
