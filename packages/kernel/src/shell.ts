@@ -78,3 +78,54 @@ export function deepLinkTake(): Promise<string[]> {
 export function shellPickDir(title: string): Promise<string | null> {
   return shellCall<string | null>('shell_pick_dir', { title })
 }
+
+/** 保存 PNG 到用户选定路径（截图导出用；dataUrl 为 image/png;base64,...） */
+export function shellSavePng(
+  title: string,
+  ext: string,
+  defaultName: string,
+  dataUrl: string
+): Promise<string | null> {
+  return shellCall<string | null>('shell_save_png', { title, ext, defaultName, dataUrl })
+}
+
+/** 钉图：创建置顶无边框浮窗，返回窗口 label */
+export function shellPinShow(
+  title: string,
+  dataUrl: string,
+  width?: number,
+  height?: number
+): Promise<string> {
+  return shellCall<string>('shell_pin_show', { title, dataUrl, width, height })
+}
+
+/** 钉图窗口按自身 label 取 PNG dataUrl */
+export function shellPinGet(): Promise<string | null> {
+  return shellCall<string | null>('shell_pin_get', {})
+}
+
+/** 钉图窗口关闭时释放内存图片 */
+export function shellPinRelease(): Promise<void> {
+  return shellCall('shell_pin_release', {})
+}
+
+/** 当前窗口显隐 / 关闭（截图时先隐藏主窗；钉图浮窗关闭） */
+export async function windowHide(): Promise<void> {
+  if (!isTauri()) return
+  const { getCurrentWindow } = await import('@tauri-apps/api/window')
+  await getCurrentWindow().hide()
+}
+
+export async function windowShow(): Promise<void> {
+  if (!isTauri()) return
+  const { getCurrentWindow } = await import('@tauri-apps/api/window')
+  const w = getCurrentWindow()
+  await w.show()
+  await w.setFocus()
+}
+
+export async function windowClose(): Promise<void> {
+  if (!isTauri()) return
+  const { getCurrentWindow } = await import('@tauri-apps/api/window')
+  await getCurrentWindow().close()
+}

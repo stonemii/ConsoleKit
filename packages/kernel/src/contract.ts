@@ -5,7 +5,7 @@
 import type { Component } from 'vue'
 import type { Pinia } from 'pinia'
 
-export type DomainId = 'app' | 'skill' | 'command' | 'bookmark' | 'clippings' | 'mods'
+export type DomainId = 'app' | 'skill' | 'command' | 'bookmark' | 'clippings' | 'mods' | 'screenshot'
 
 /** brief §2 统一实体状态 */
 export type AssetState = 'idle' | 'running' | 'syncing' | 'error' | 'disabled' | 'missing'

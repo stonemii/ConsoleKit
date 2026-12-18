@@ -23,6 +23,8 @@ impl FakeModule {
             "skill" => "skill_items",
             "command" => "cmd_items",
             "bookmark" => "bm_items",
+            "clippings" => "clip_items",
+            "screenshot" => "shot_items",
             _ => "clip_items",
         };
         Self { id, table }
@@ -100,6 +102,7 @@ fn boots_with_any_two_modules() {
             "command" => "cmd_items",
             "bookmark" => "bm_items",
             "mods" => "mods_item",
+            "screenshot" => "shot_items",
             _ => "clip_items",
         };
         let missing = db.with_conn(|conn| {

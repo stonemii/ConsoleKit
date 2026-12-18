@@ -1,0 +1,144 @@
+/**
+ * 截图域状态切片：按日期归档的本地 PNG 库。
+ * 图片本体由 Rust 写在 data_dir/screenshots/YYYY-MM-DD/<id>.png，
+ * 这里只拿元数据与 dataUrl，筛选/分组在前端做。
+ */
+import { defineStore } from 'pinia'
+import { ipc } from '@ck/kernel'
+
+export interface ShotItem {
+  id: string
+  name: string
+  day: string
+  width: number
+  height: number
+  bytes: number
+  relPath: string
+  path: string
+  createdAt: number
+  updatedAt: number
+  pinned: boolean
+  source: string
+}
+
+export interface DayGroup {
+  day: string
+  count: number
+  bytes: number
+}
+
+interface ListPayload {
+  items: ShotItem[]
+  days: DayGroup[]
+  total: number
+  bytes: number
+}
+
+interface CapturePayload {
+  item: ShotItem
+  dataUrl: string
+}
+
+export const useScreenshotStore = defineStore('screenshot', {
+  state: () => ({
+    items: [] as ShotItem[],
+    days: [] as DayGroup[],
+    total: 0,
+    bytes: 0,
+    loading: false,
+    notice: '' as string,
+    noticeTone: 'info' as 'info' | 'error',
+  }),
+
+  getters: {
+    pinnedCount(): number {
+      return this.items.filter((i) => i.pinned).length
+    },
+  },
+
+  actions: {
+    async load() {
+      this.loading = true
+      try {
+        const data = await ipc<ListPayload>('screenshot', 'list', {})
+        this.items = data.items
+        this.days = data.days
+        this.total = data.total
+        this.bytes = data.bytes
+      } catch (e) {
+        this.flash('error', errText(e))
+      } finally {
+        this.loading = false
+      }
+    },
+
+    /** 调 Rust xcap 抓屏；前端已先隐藏主窗口，避免把自身截进去 */
+    async capture(display = 0): Promise<CapturePayload> {
+      const res = await ipc<CapturePayload>('screenshot', 'capture', { display })
+      await this.load()
+      return res
+    },
+
+    /** 从编辑器另存为 / 剪贴板导入图片 */
+    async importDataUrl(dataUrl: string, name?: string): Promise<CapturePayload> {
+      const res = await ipc<CapturePayload>('screenshot', 'import', { dataUrl, name })
+      await this.load()
+      return res
+    },
+
+    /** 从本机图片路径导入 */
+    async importFile(path: string): Promise<CapturePayload> {
+      const res = await ipc<CapturePayload>('screenshot', 'import_file', { path })
+      await this.load()
+      return res
+    },
+
+    async get(id: string): Promise<CapturePayload> {
+      return await ipc<CapturePayload>('screenshot', 'get', { id })
+    },
+
+    /** 保存标注结果（覆盖同一条记录） */
+    async saveEdit(id: string, dataUrl: string, name?: string): Promise<ShotItem> {
+      const res = await ipc<{ item: ShotItem }>('screenshot', 'save', { id, dataUrl, name })
+      await this.load()
+      return res.item
+    },
+
+    async rename(id: string, name: string): Promise<ShotItem> {
+      const res = await ipc<{ item: ShotItem }>('screenshot', 'rename', { id, name })
+      await this.load()
+      return res.item
+    },
+
+    async setPinned(id: string, pinned: boolean): Promise<ShotItem> {
+      const res = await ipc<{ item: ShotItem }>('screenshot', 'pin_state', { id, pinned })
+      await this.load()
+      return res.item
+    },
+
+    async remove(id: string): Promise<void> {
+      await ipc('screenshot', 'delete', { id })
+      await this.load()
+    },
+
+    async dataDir(): Promise<string> {
+      const res = await ipc<{ dir: string }>('screenshot', 'dir', {})
+      return res.dir
+    },
+
+    flash(tone: 'info' | 'error', msg: string) {
+      this.noticeTone = tone
+      this.notice = msg
+    },
+
+    clearNotice() {
+      this.notice = ''
+    },
+  },
+})
+
+function errText(e: unknown): string {
+  if (typeof e === 'string') return e
+  if (e && typeof e === 'object' && 'message' in e) return String((e as { message: unknown }).message)
+  return String(e)
+}

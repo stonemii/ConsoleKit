@@ -75,6 +75,10 @@ onMounted(() => {
   void listenTopic('nxm.open', () => {
     void drainDeepLinks()
   }).then(() => drainDeepLinks())
+  // 全局截图热键（Windows Ctrl+Alt+S / macOS ⌥S）：切到截图页并立即开抓
+  void listenTopic('ck.screenshot', () => {
+    void router.push({ path: '/screenshot', query: { capture: '1', t: String(Date.now()) } })
+  })
 })
 
 onBeforeUnmount(() => {

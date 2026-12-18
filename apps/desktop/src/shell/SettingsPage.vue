@@ -55,6 +55,7 @@ async function saveRemote() {
 const SHORTCUTS = [
   [`${mod} + K`, '命令面板'],
   [isMac ? '⌥ Space' : 'Ctrl + Alt + Space', '命令面板（全局热键）'],
+  [isMac ? '⌥ S' : 'Ctrl + Alt + S', '快速截图（全局热键）'],
   ['?', '快捷键帮助'],
   ['Esc', '逐层退出（浮层 / 多选 / 编辑器）'],
   [`${mod} + [`, '返回工作台'],
@@ -140,6 +141,7 @@ async function openDataDir() {
           <p class="note">
             各域数据落位：应用域 <code>consolekit.db</code> 与 <code>icons/</code>；
             技能域备份 <code>skill/backups/</code>、回收站 <code>skill/trash/</code>；
+            截图域按日期分目录 <code>screenshots/YYYY-MM-DD/</code>（元数据同库）；
             命令域运行历史同库。删除数据目录即全量重置。
           </p>
         </section>

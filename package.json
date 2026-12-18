@@ -1,14 +1,14 @@
 {
   "name": "consolekit",
   "private": true,
-  "version": "0.3.60",
+  "version": "0.3.61",
   "packageManager": "pnpm@12.3.4",
   "scripts": {
     "dev": "pnpm --filter @ck/desktop dev",
     "build": "pnpm --filter @ck/desktop build",
     "typecheck": "pnpm -r --if-present typecheck",
     "lint": "eslint packages apps --ext .ts,.vue",
-    "test": "pnpm --filter @ck/kernel test && node extensions/bookmark-bridge/test.mjs && node extensions/bookmark-bridge/test-firefox.mjs && cargo test --workspace",
+    "test": "pnpm --filter @ck/kernel test && pnpm --filter @ck/mod-screenshot test && node extensions/bookmark-bridge/test.mjs && node extensions/bookmark-bridge/test-firefox.mjs && cargo test --workspace",
     "check:commands": "node scripts/check-commands.mjs"
   },
   "devDependencies": {

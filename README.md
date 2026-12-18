@@ -1,9 +1,10 @@
 # ConsoleKit
 
-桌面端个人工作台：启动应用（应用域）· 管理技能资产（技能域）· 运行命令与监管进程（命令域）· 整理浏览器书签（书签域）· 看剪藏（剪藏域）。
+桌面端个人工作台：启动应用（应用域）· 管理技能资产（技能域）· 运行命令与监管进程（命令域）· 整理浏览器书签（书签域）· 看剪藏（剪藏域）· 截图与标注（截图域）。
 
 - 设计简报与 80 张画板：`design/brief.md`（画布 <https://ardot.tencent.com/file/752167863684987>）
 - 实现方案（插件式多域模块架构）：`docs/实现方案.md`
+- 截图模块（截屏 / 标注 / 按日期归档 / 钉图）：`docs/16-screenshot.md`
 - 书签桥扩展（MV3，`chrome.bookmarks` 双向同步）：`extensions/bookmark-bridge/README.md`
 - 书签导入支持浏览器导出的 HTML / JSON（Netscape 格式），**保留文件夹层级**；
   没连扩展也能先排队，扩展连上后自动写入
@@ -32,6 +33,7 @@ packages/mod-command 命令域（C/R 屏）
 packages/mod-bookmark 书签域（B 屏）
 packages/mod-clippings 剪藏域（C 屏）：Gitee / GitHub 上的剪藏镜像（可改标签 + 回写）
                      （与书签备份共用「设置 → 云端仓库」这份配置）
+packages/mod-screenshot 截图域：xcap 截屏 + Canvas 标注 + 按日期归档 + 钉图
 apps/desktop         组合根：壳 + 窗口 chrome + hub 首页 + tauri 壳 crate
 crates/ck-kernel     后端内核：模块 trait、SQLite 迁移命名空间、配置、事件
 crates/ck-mod-*      各域后端（含 bookmark：本地桥 / 快照 / 操作队列 / 导出 / GitHub 备份；
@@ -40,7 +42,7 @@ extensions/          MV3 扩展（bookmark-bridge：chrome.bookmarks 双向同�
 ```
 
 **隔离规则**：模块之间禁止互相依赖（eslint/cargo 双侧强制）；跨域只走 kernel 的 EventBus；
-IPC 命令强制 `domain__action` 前缀；数据表前缀 `app_ / skill_ / cmd_ / bm_ / clip_`；
+IPC 命令强制 `domain__action` 前缀；数据表前缀 `app_ / skill_ / cmd_ / bm_ / clip_ / shot_`；
 拔掉任一模块（`cargo build --no-default-features` 或注释一行 register）壳照常启动。
 
 ## 剪藏域

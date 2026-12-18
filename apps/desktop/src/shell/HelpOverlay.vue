@@ -14,6 +14,7 @@ const mod = isMac ? '⌘' : 'Ctrl'
 const SHORTCUTS = [
   [`${mod} + K`, '命令面板（任何位置）'],
   [isMac ? '⌥ Space' : 'Ctrl + Alt + Space', '命令面板（全局热键）'],
+  [isMac ? '⌥ S' : 'Ctrl + Alt + S', '快速截图（全局热键）'],
   ['?', '快捷键帮助（本浮层）'],
   ['Esc', '逐层退出：浮层 → 多选 → 编辑器 → 全屏'],
   [`${mod} + [`, '返回工作台'],

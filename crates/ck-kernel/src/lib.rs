@@ -30,6 +30,7 @@ pub enum DomainId {
     Bookmark,
     Clippings,
     Mods,
+    Screenshot,
 }
 
 impl DomainId {
@@ -41,6 +42,7 @@ impl DomainId {
             DomainId::Bookmark => "bookmark",
             DomainId::Clippings => "clippings",
             DomainId::Mods => "mods",
+            DomainId::Screenshot => "screenshot",
         }
     }
 }

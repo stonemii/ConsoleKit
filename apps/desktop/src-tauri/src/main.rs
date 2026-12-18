@@ -4,9 +4,11 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use tauri::WebviewUrl;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 use ck_kernel::{
@@ -31,6 +33,11 @@ pub struct AppState {
 /// 或者当前不在 MOD 页面。链接先存这里，前端挂载后调 `shell_deep_link_take` 取走。
 #[derive(Default)]
 struct NxmPending(parking_lot::Mutex<Vec<String>>);
+
+/// 钉图窗口承载的图片数据：窗口 label → PNG dataUrl。
+/// 不把几 MB 的 dataUrl 塞进 URL query，钉图页按自身窗口 label 取图。
+#[derive(Default)]
+struct PinImages(parking_lot::Mutex<HashMap<String, String>>);
 
 /// 记录一条 nxm 链接并通知前端「来活了」；真正读取走 `shell_deep_link_take`（原子取走，防重复）
 fn queue_nxm(app: &tauri::AppHandle, url: &str) {
@@ -106,6 +113,14 @@ fn build_registry(
             bm_data,
         )) as Arc<dyn DomainModule>);
     }
+    #[cfg(feature = "mod-screenshot")]
+    {
+        registry.register(Arc::new(ck_mod_screenshot::ScreenshotModule::new(
+            db.clone(),
+            bus.clone(),
+            data_dir.join("screenshots"),
+        )) as Arc<dyn DomainModule>);
+    }
 
     registry
 }
@@ -126,6 +141,7 @@ fn domain_call(
         "bookmark" => DomainId::Bookmark,
         "clippings" => DomainId::Clippings,
         "mods" => DomainId::Mods,
+        "screenshot" => DomainId::Screenshot,
         other => return Err(format!("unknown domain: {other}")),
     };
     let registry = state.registry.read();
@@ -142,6 +158,9 @@ fn domain_stats(state: tauri::State<AppState>, domain: String) -> Result<DomainS
         "skill" => DomainId::Skill,
         "command" => DomainId::Command,
         "bookmark" => DomainId::Bookmark,
+        "clippings" => DomainId::Clippings,
+        "mods" => DomainId::Mods,
+        "screenshot" => DomainId::Screenshot,
         other => return Err(format!("unknown domain: {other}")),
     };
     let found = registry
@@ -269,6 +288,94 @@ fn shell_deep_link_take(state: tauri::State<NxmPending>) -> Vec<String> {
     std::mem::take(&mut *q)
 }
 
+/// 保存 PNG 到用户选定路径（截图标注导出用）
+#[tauri::command]
+fn shell_save_png(
+    app: tauri::AppHandle,
+    title: String,
+    ext: String,
+    default_name: String,
+    data_url: String,
+) -> Result<Option<String>, String> {
+    use base64::Engine;
+    use tauri_plugin_dialog::DialogExt;
+    let b64 = match data_url.split_once(',') {
+        Some((head, rest)) if head.starts_with("data:image/") => rest,
+        _ => data_url.as_str(),
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("PNG 解码失败: {e}"))?;
+    let exts: Vec<&str> = ext.split(',').map(|e| e.trim()).filter(|e| !e.is_empty()).collect();
+    let picked = app
+        .dialog()
+        .file()
+        .set_title(&title)
+        .set_file_name(&default_name)
+        .add_filter(&title, &exts)
+        .blocking_save_file();
+    match picked {
+        Some(path) => {
+            let p = path.to_string();
+            std::fs::write(&p, bytes).map_err(|e| e.to_string())?;
+            Ok(Some(p))
+        }
+        None => Ok(None),
+    }
+}
+
+/// 钉图：弹出置顶无边框浮窗显示一张 PNG，可同时钉多张。
+/// 图片按窗口 label 存在 PinImages 里，URL 不带大体积 dataUrl。
+#[tauri::command]
+fn shell_pin_show(
+    app: tauri::AppHandle,
+    pins: tauri::State<PinImages>,
+    title: String,
+    data_url: String,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<String, String> {
+    let label = format!("pin_{:x}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64);
+    pins.0.lock().insert(label.clone(), data_url);
+    let w = width.unwrap_or(520).clamp(160, 1600);
+    let h = height.unwrap_or(420).clamp(120, 1200);
+    tauri::WebviewWindowBuilder::new(
+        &app,
+        &label,
+        WebviewUrl::App("index.html#/screenshot/pin".into()),
+    )
+    .title(if title.trim().is_empty() { "钉图".into() } else { title })
+    .inner_size(w as f64, h as f64)
+    .min_inner_size(160.0, 120.0)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(true)
+    .center()
+    .build()
+    .map_err(|e| {
+        pins.0.lock().remove(&label);
+        format!("创建钉图窗口失败: {e}")
+    })?;
+    Ok(label)
+}
+
+/// 钉图页按当前窗口 label 取自己的图片
+#[tauri::command]
+fn shell_pin_get(window: tauri::Window, pins: tauri::State<PinImages>) -> Option<String> {
+    pins.0.lock().get(window.label()).cloned()
+}
+
+/// 钉图窗口关闭时释放内存里的图片
+#[tauri::command]
+fn shell_pin_release(window: tauri::Window, pins: tauri::State<PinImages>) {
+    pins.0.lock().remove(window.label());
+}
+
 /// 保存文本到用户选定路径（书签导出用；模块拿不到 AppHandle，所以放壳层）
 #[tauri::command]
 fn shell_save_file(
@@ -346,11 +453,17 @@ fn main() {
         }))
         .on_window_event(|window, event| {
             // X-01「关闭行为」：mac 关窗 = 隐藏（应用常驻，⌘Tab 可回）；
-            // Windows 关窗 = 退出进程（decorations=false 时 win-btn close 走同一事件）
+            // Windows 关窗 = 退出进程（decorations=false 时 win-btn close 走同一事件）。
+            // 钉图浮窗是临时窗口，mac 上也必须真关，不能隐藏。
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if cfg!(target_os = "macos") {
+                if cfg!(target_os = "macos") && window.label() == "main" {
                     api.prevent_close();
                     let _ = window.hide();
+                }
+            }
+            if matches!(event, tauri::WindowEvent::Destroyed) && window.label().starts_with("pin_") {
+                if let Some(pins) = window.try_state::<PinImages>() {
+                    pins.0.lock().remove(window.label());
                 }
             }
         })
@@ -358,11 +471,18 @@ fn main() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    // 真·全局热键（brief W-02：Windows Ctrl+Alt+Space / macOS ⌥Space），
-                    // 窗口未聚焦也生效；按一次切换面板开合
+                .with_handler(|app, shortcut, event| {
+                    // 真·全局热键（窗口未聚焦也生效）：
+                    // - 面板：Windows Ctrl+Alt+Space / macOS ⌥Space
+                    // - 快速截图：Windows Ctrl+Alt+S / macOS ⌥S
                     if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                        let _ = app.emit("ck.palette", ());
+                        let key = shortcut.to_string().to_lowercase();
+                        let topic = if key == "alt+s" || key == "ctrl+alt+s" {
+                            "ck.screenshot"
+                        } else {
+                            "ck.palette"
+                        };
+                        let _ = app.emit(topic, ());
                     }
                 })
                 .build(),
@@ -470,6 +590,7 @@ fn main() {
                 config,
                 registry,
             });
+            app.manage(PinImages::default());
             // 托盘（M5 补课）：左键显示主窗口，右键菜单 显示 / 退出
             {
                 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -555,6 +676,11 @@ fn main() {
             } else {
                 app.global_shortcut().register("ctrl+alt+space")
             };
+            let _ = if cfg!(target_os = "macos") {
+                app.global_shortcut().register("alt+s")
+            } else {
+                app.global_shortcut().register("ctrl+alt+s")
+            };
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -570,7 +696,11 @@ fn main() {
             shell_pick_dir,
             shell_save_file,
             shell_open_url,
-            shell_deep_link_take
+            shell_deep_link_take,
+            shell_save_png,
+            shell_pin_show,
+            shell_pin_get,
+            shell_pin_release
         ])
         .run(tauri::generate_context!())
         .expect("error while running consolekit");

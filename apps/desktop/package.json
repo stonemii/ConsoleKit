@@ -1,6 +1,6 @@
 {
   "name": "@ck/desktop",
-  "version": "0.3.60",
+  "version": "0.3.61",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,6 +17,7 @@
     "@ck/mod-bookmark": "workspace:*",
     "@ck/mod-command": "workspace:*",
     "@ck/mod-skill": "workspace:*",
+    "@ck/mod-screenshot": "workspace:*",
     "@ck/ui": "workspace:*",
     "@tauri-apps/api": "^2.9.0",
     "pinia": "^3.0.0",
