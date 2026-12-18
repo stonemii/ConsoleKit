@@ -384,10 +384,9 @@ fn shell_pin_release(window: tauri::Window, pins: tauri::State<PinImages>) {
     pins.0.lock().remove(window.label());
 }
 
-/// 全屏选区覆盖层：按冻结帧的物理尺寸和显示器原点创建铺满目标屏幕的透明置顶窗。
-/// 图片按窗口 label 存 OverlayImages，URL 只带 sessionId。
+/// 全屏选区覆盖层：创建铺满整个虚拟桌面（所有显示器联合区域）的透明置顶无边框窗。
+/// 冻结帧与自动识别窗口列表按窗口 label 存 OverlayImages，URL 只带 sessionId。
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 fn shell_overlay_show(
     app: tauri::AppHandle,
     images: tauri::State<OverlayImages>,
@@ -395,10 +394,7 @@ fn shell_overlay_show(
     session_id: String,
     data_url: String,
     windows: serde_json::Value,
-    width: u32,
-    height: u32,
-    monitor_x: Option<i32>,
-    monitor_y: Option<i32>,
+    geometry: serde_json::Value,
 ) -> Result<String, String> {
     let label = format!("shot_overlay_{:x}", std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -406,20 +402,17 @@ fn shell_overlay_show(
         .as_nanos() as u64);
     images.0.lock().insert(
         label.clone(),
-        serde_json::json!({ "dataUrl": data_url, "windows": windows }),
+        serde_json::json!({ "dataUrl": data_url, "windows": windows, "geometry": geometry }),
     );
     finished.0.lock().insert(label.clone(), false);
 
-    // xcap 返回物理像素，Tauri 窗口几何用逻辑像素，按主窗 DPI 换算
-    let sf = app
-        .get_webview_window("main")
-        .and_then(|w| w.scale_factor().ok())
-        .unwrap_or(1.0)
-        .max(0.1);
-    let w = width.max(1) as f64 / sf;
-    let h = height.max(1) as f64 / sf;
-    let x = monitor_x.unwrap_or(0) as f64 / sf;
-    let y = monitor_y.unwrap_or(0) as f64 / sf;
+    // 几何全部为 Tauri 逻辑像素（来自 xcap::Monitor 的 x/y/width/height），
+    // 与窗口 API 同一坐标系，避免 Retina 缩放与跨屏 DPI 不一致造成偏移。
+    let g = |key: &str| geometry.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+    let dx = g("desktopX");
+    let dy = g("desktopY");
+    let dw = if g("desktopWidth") > 0.0 { g("desktopWidth") } else { g("monitorWidth").max(1.0) };
+    let dh = if g("desktopHeight") > 0.0 { g("desktopHeight") } else { g("monitorHeight").max(1.0) };
 
     tauri::WebviewWindowBuilder::new(
         &app,
@@ -427,10 +420,13 @@ fn shell_overlay_show(
         WebviewUrl::App(format!("index.html#/screenshot/overlay?session={session_id}").into()),
     )
     .title("截图选区")
-    .inner_size(w, h)
-    .position(x, y)
+    .inner_size(dw, dh)
+    .position(dx, dy)
+    .min_inner_size(1.0, 1.0)
     .decorations(false)
     .transparent(true)
+    .background_color(tauri::window::Color(0, 0, 0, 0))
+    .shadow(false)
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)

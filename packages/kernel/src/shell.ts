@@ -109,30 +109,46 @@ export function shellPinRelease(): Promise<void> {
   return shellCall('shell_pin_release', {})
 }
 
-/** 全屏选区覆盖层：按冻结帧尺寸与显示器原点弹出铺屏透明窗 */
+/** 覆盖层几何：frame 前缀为冻结帧物理像素，monitor/desktop 为屏幕逻辑像素 */
+export interface OverlayGeometry {
+  frameWidth: number
+  frameHeight: number
+  monitorX: number
+  monitorY: number
+  monitorWidth: number
+  monitorHeight: number
+  desktopX: number
+  desktopY: number
+  desktopWidth: number
+  desktopHeight: number
+}
+
+/** 全屏选区覆盖层：按所有显示器联合区域创建铺满整个桌面的透明置顶窗 */
 export function shellOverlayShow(
   sessionId: string,
   dataUrl: string,
   windows: unknown,
-  width: number,
-  height: number,
-  monitorX: number,
-  monitorY: number
+  geometry: OverlayGeometry
 ): Promise<string> {
   return shellCall<string>('shell_overlay_show', {
     sessionId,
     dataUrl,
     windows,
-    width,
-    height,
-    monitorX,
-    monitorY,
+    geometry,
   })
 }
 
-/** 覆盖层窗口按自身 label 取冻结帧和自动识别到的窗口列表 */
-export function shellOverlayGet(): Promise<{ dataUrl: string; windows: unknown } | null> {
-  return shellCall<{ dataUrl: string; windows: unknown } | null>('shell_overlay_get', {})
+/** 覆盖层窗口按自身 label 取冻结帧、窗口列表和几何信息 */
+export function shellOverlayGet(): Promise<{
+  dataUrl: string
+  windows: unknown
+  geometry: OverlayGeometry
+} | null> {
+  return shellCall<{
+    dataUrl: string
+    windows: unknown
+    geometry: OverlayGeometry
+  } | null>('shell_overlay_get', {})
 }
 
 /** 覆盖层通知主窗选区结果；事件名 ck.screenshot.done */

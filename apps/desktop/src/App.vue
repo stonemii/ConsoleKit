@@ -3,8 +3,8 @@
  * 壳根组件（M4）：窗口 chrome + 内容区 + 全局浮层（W-02 面板 / G-02 帮助）+ 全局热键。
  * brief §3：顶栏只承载窗口 chrome 与 ⌘K；accent 由设置切片应用到 CSS 变量。
  */
-import { onBeforeUnmount, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { deepLinkTake, escStack, listenTopic } from '@ck/kernel'
 import WindowChrome from './shell/WindowChrome.vue'
 import PalettePanel from './shell/PalettePanel.vue'
@@ -13,9 +13,15 @@ import { paletteState } from './shell/paletteState'
 import { useSettingsStore } from './shell/settings'
 
 const router = useRouter()
+const route = useRoute()
 const settings = useSettingsStore()
+/** 截图选区覆盖层是独立透明窗口：不能套主窗的顶栏、内边距和不透明底妆 */
+const isOverlay = computed(
+  () => route.name === 'screenshot-overlay' || window.location.hash.startsWith('#/screenshot/overlay')
+)
 
 function onKey(e: KeyboardEvent) {
+  if (isOverlay.value) return
   const el = e.target as HTMLElement | null
   const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
 
@@ -87,7 +93,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app-root">
+  <router-view v-if="isOverlay" />
+  <div v-else class="app-root">
     <WindowChrome />
     <main class="app-content">
       <router-view />

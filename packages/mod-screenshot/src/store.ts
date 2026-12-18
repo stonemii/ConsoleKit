@@ -4,7 +4,7 @@
  * 这里只拿元数据与 dataUrl，筛选/分组在前端做。
  */
 import { defineStore } from 'pinia'
-import { ipc } from '@ck/kernel'
+import { ipc, type OverlayGeometry } from '@ck/kernel'
 
 export interface ShotItem {
   id: string
@@ -56,6 +56,8 @@ export interface CaptureSession {
   width: number
   height: number
   monitor: { x: number; y: number; width: number; height: number; scaleX: number; scaleY: number }
+  desktop: { x: number; y: number; width: number; height: number }
+  geometry: OverlayGeometry
   windows: DetectedWindow[]
 }
 

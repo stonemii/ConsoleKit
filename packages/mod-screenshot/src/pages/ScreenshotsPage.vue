@@ -105,6 +105,8 @@ interface OverlayDone {
   cancelled?: boolean
   item?: ShotItem
   dataUrl?: string
+  pin?: boolean
+  copy?: boolean
 }
 
 async function startCapture() {
@@ -125,22 +127,17 @@ async function startCapture() {
     const done = new Promise<OverlayDone>((r) => { resolveDone = r })
     unlisten = await listenTopic<OverlayDone>('ck.screenshot.done', resolveDone)
 
-    await shellOverlayShow(
-      session.sessionId,
-      session.dataUrl,
-      session.windows,
-      session.width,
-      session.height,
-      session.monitor.x,
-      session.monitor.y
-    )
+    await shellOverlayShow(session.sessionId, session.dataUrl, session.windows, session.geometry)
     const result = await done
     unlisten?.()
     unlisten = null
     await store.load()
-    if (!result.cancelled && result.item && result.dataUrl) {
-      editing.value = { dataUrl: result.dataUrl, item: result.item }
-      store.flash('info', '已截取选区，可在画布中继续标注')
+    if (!result.cancelled && result.item) {
+      store.flash('info', result.pin
+        ? `已截图并钉图：${result.item.name}`
+        : result.copy
+          ? '已截图并复制到剪贴板'
+          : `已保存截图：${result.item.name}`)
     }
   } catch (e) {
     if (sessionId) await store.cancel(sessionId).catch(() => {})
@@ -314,7 +311,7 @@ watch(() => route.fullPath, () => void handleRouteQuery())
         >
           <span>{{ dayLabel(d.day) }}</span><span class="cnt">{{ d.count }}</span>
         </button>
-        <p class="side-tip">全局快捷键 {{ hotkey }} 随时截图<br />全屏框选，单击可自动识别窗口<br />首次在 macOS 使用需授予「屏幕录制」权限</p>
+        <p class="side-tip">全局快捷键 {{ hotkey }} 随时截图<br />全桌面透明遮罩框选 + 原地标注<br />首次在 macOS 使用需授予「屏幕录制」权限</p>
       </aside>
 
       <!-- 右侧：历史网格 -->

@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
   clampRect,
+  cssToFrame,
   detectContentRegion,
   findWindowAt,
+  frameToCssRect,
   normalizeRect,
   windowRect,
   type DetectedWindow,
@@ -36,6 +38,21 @@ describe('选区几何', () => {
     expect(clampRect({ x: 50, y: 30, width: 80, height: 80 }, 60, 40)).toEqual({
       x: 50, y: 30, width: 10, height: 10,
     })
+  })
+
+  it('Retina 与负坐标副屏下，鼠标坐标与选区框严格可逆', () => {
+    // 主屏 1440x900 逻辑 / 2880x1800 物理；副屏在左侧 offsetX=1440
+    const layout = { frameW: 2880, frameH: 1800, displayW: 1440, displayH: 900, offsetX: 1440, offsetY: 0 }
+    const framePt = cssToFrame(1440 + 360, 225, layout)
+    expect(framePt).toEqual({ x: 720, y: 450 })
+    const cssBox = frameToCssRect({ x: 720, y: 450, width: 400, height: 200 }, layout)
+    expect(cssBox).toEqual({ left: 1800, top: 225, width: 200, height: 100 })
+    // 再映射回去应与原帧矩形一致
+    const back = {
+      x: cssToFrame(cssBox.left, cssBox.top, layout).x,
+      y: cssToFrame(cssBox.left, cssBox.top, layout).y,
+    }
+    expect(back).toEqual({ x: 720, y: 450 })
   })
 })
 

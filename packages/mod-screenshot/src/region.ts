@@ -169,3 +169,35 @@ function longestRun(hits: Uint32Array, min: number, gap: number): [number, numbe
   }
   return best
 }
+
+/** 覆盖层坐标换算：frame 前缀为冻结帧物理像素，display/offset 前缀为屏幕逻辑（CSS）像素 */
+export interface OverlayLayout {
+  frameW: number
+  frameH: number
+  displayW: number
+  displayH: number
+  offsetX: number
+  offsetY: number
+}
+
+/** 覆盖层内鼠标位置（相对覆盖层根元素）→ 冻结帧物理像素坐标 */
+export function cssToFrame(
+  x: number,
+  y: number,
+  layout: OverlayLayout
+): { x: number; y: number } {
+  return {
+    x: ((x - layout.offsetX) / Math.max(1, layout.displayW)) * layout.frameW,
+    y: ((y - layout.offsetY) / Math.max(1, layout.displayH)) * layout.frameH,
+  }
+}
+
+/** 冻结帧物理矩形 → 覆盖层内 CSS 矩形 */
+export function frameToCssRect(q: Rect, layout: OverlayLayout) {
+  return {
+    left: layout.offsetX + (q.x / Math.max(1, layout.frameW)) * layout.displayW,
+    top: layout.offsetY + (q.y / Math.max(1, layout.frameH)) * layout.displayH,
+    width: (q.width / Math.max(1, layout.frameW)) * layout.displayW,
+    height: (q.height / Math.max(1, layout.frameH)) * layout.displayH,
+  }
+}

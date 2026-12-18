@@ -331,6 +331,31 @@ impl ScreenshotModule {
         ))
     }
 
+    /// 所有显示器逻辑坐标的联合包围盒：覆盖层窗口据此铺满整个虚拟桌面
+    fn desktop_bounds() -> (i32, i32, u32, u32) {
+        let monitors = xcap::Monitor::all().unwrap_or_default();
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for m in &monitors {
+            let (Ok(x), Ok(y), Ok(w), Ok(h)) = (m.x(), m.y(), m.width(), m.height()) else {
+                continue;
+            };
+            if w == 0 || h == 0 {
+                continue;
+            }
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x + w as i32);
+            max_y = max_y.max(y + h as i32);
+        }
+        if max_x <= min_x || max_y <= min_y {
+            return (0, 0, 1920, 1080);
+        }
+        (min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32)
+    }
+
     /// 直接抓主显示器全屏入库（兼容旧调用与真机自检；交互式截图走 prepare/commit）
     fn cmd_capture(&self, args: Value) -> Result<Value, KernelError> {
         let want_display = args.get("display").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -392,17 +417,32 @@ impl ScreenshotModule {
             map.clear(); // 同一时刻只允许一个选区会话
             map.insert(session_id.clone(), OverlaySession { img });
         }
+        let (dx, dy, dw, dh) = Self::desktop_bounds();
         Ok(json!({
             "sessionId": session_id,
             "dataUrl": data_url,
             "width": w,
             "height": h,
             "monitor": { "x": mon_x, "y": mon_y, "width": mon_w, "height": mon_h, "scaleX": sx, "scaleY": sy },
+            "desktop": { "x": dx, "y": dy, "width": dw, "height": dh },
+            "geometry": {
+                "frameWidth": w,
+                "frameHeight": h,
+                "monitorX": mon_x,
+                "monitorY": mon_y,
+                "monitorWidth": mon_w,
+                "monitorHeight": mon_h,
+                "desktopX": dx,
+                "desktopY": dy,
+                "desktopWidth": dw,
+                "desktopHeight": dh,
+            },
             "windows": windows,
         }))
     }
 
-    /// 第二步：按用户在覆盖层选定的矩形裁剪冻结帧并入库
+    /// 第二步：按用户在覆盖层选定的矩形裁剪冻结帧并入库；
+    /// 若覆盖层内已完成标注，直接以 annotatedDataUrl 作为最终图入库（只留一条历史）。
     fn cmd_commit(&self, args: Value) -> Result<Value, KernelError> {
         let session_id = args
             .get("sessionId")
@@ -413,6 +453,10 @@ impl ScreenshotModule {
             .lock()
             .remove(session_id)
             .ok_or_else(|| KernelError::Module("截图会话已过期，请重新截图".into()))?;
+        if let Some(data) = args.get("annotatedDataUrl").and_then(Value::as_str) {
+            let (png, w, h) = Self::decode_png(data)?;
+            return self.create_from_png(png, w, h, None, "capture");
+        }
         let rect = args
             .get("rect")
             .ok_or_else(|| KernelError::Module("缺少选区矩形".into()))?;
@@ -888,6 +932,20 @@ mod tests {
         m.cmd_cancel(json!({ "sessionId": "s2" })).unwrap();
         assert!(m.sessions.lock().is_empty());
         assert_eq!(m.cmd_list(json!({})).unwrap()["total"], 1);
+
+        // 覆盖层内完成标注后直接提交最终 PNG，只产生一条历史且尺寸以标注图为准
+        m.sessions.lock().insert("s3".into(), OverlaySession {
+            img: RgbaImage::from_pixel(40, 30, xcap::image::Rgba([9, 9, 9, 255])),
+        });
+        let annotated = sample_png(17, 11);
+        let res3 = m.cmd_commit(json!({
+            "sessionId": "s3",
+            "rect": { "x": 0, "y": 0, "width": 40, "height": 30 },
+            "annotatedDataUrl": format!("data:image/png;base64,{}", B64.encode(&annotated)),
+        })).unwrap();
+        assert_eq!(res3["item"]["width"], 17);
+        assert_eq!(res3["item"]["height"], 11);
+        assert_eq!(m.cmd_list(json!({})).unwrap()["total"], 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

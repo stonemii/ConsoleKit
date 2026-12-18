@@ -47,7 +47,7 @@ export const screenshotModule: DomainModule = {
             id: 'screenshot:new',
             kind: 'action',
             title: '新建截图',
-            subtitle: '截取屏幕并打开标注编辑器',
+            subtitle: '全桌面遮罩选区并原地标注',
             domain: 'screenshot',
           },
         ]
