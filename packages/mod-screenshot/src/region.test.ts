@@ -54,6 +54,19 @@ describe('选区几何', () => {
     }
     expect(back).toEqual({ x: 720, y: 450 })
   })
+
+  it('Windows 150% 缩放下 CSS 与冻结帧物理像素严格可逆', () => {
+    // 2560x1440 物理屏 @150%：CSS 视口 1706.67x960，覆盖层固定在 (0,0) 铺满
+    const layout = { frameW: 2560, frameH: 1440, displayW: 2560 / 1.5, displayH: 960, offsetX: 0, offsetY: 0 }
+    const pt = cssToFrame(853.3333, 480, layout)
+    expect(pt.x).toBeCloseTo(1280, 2)
+    expect(pt.y).toBeCloseTo(720, 2)
+    const box = frameToCssRect({ x: 1280, y: 720, width: 400, height: 200 }, layout)
+    expect(box.left).toBeCloseTo(853.3333, 2)
+    expect(box.top).toBeCloseTo(480, 2)
+    expect(box.width).toBeCloseTo(266.6667, 2)
+    expect(box.height).toBeCloseTo(133.3333, 2)
+  })
 })
 
 describe('自动识别窗口', () => {

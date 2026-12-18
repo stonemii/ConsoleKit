@@ -1,29 +1,58 @@
-# 截图模块（v0.3.63）
+# 截图模块（v0.3.64）
 
-第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建透明覆盖层 / 钉图浮窗。
+第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建**冻结画面全屏覆盖层** / 钉图浮窗。
 
-## 截图流程（全桌面透明遮罩 + 原地标注，业界习惯）
+## Snipaste 式冻结画面遮罩（核心做法）
 
-1. 全局快捷键 `⌥S`（macOS）/ `Ctrl+Alt+S`（Windows）或页内「新建截图」→ 隐藏主窗（避免截进自身），调 `screenshot__prepare` 抓主显示器冻结帧并枚举当前可见窗口，**此时不入库**；
-2. 壳层创建**铺满整个虚拟桌面（所有显示器联合区域）**的透明置顶无边框窗（`shot_overlay_*` / `#/screenshot/overlay`），`App.vue` 在该路由下只渲染 `<router-view>`，不渲染窗口顶栏、内边距和不透明底妆；冻结帧按目标显示器原点 1:1 对齐，选区外盖半透明黑遮罩，用户直接在桌面上操作：
-   - **自由框选**：拖拽矩形，选区内可拖动、8 个控制点缩放、十字准星辅助；
-   - **自动识别窗口**：悬停自动高亮最内层可见窗口并显示标题，单击整窗选中、双击/Enter 进入标注；可用「窗口识别 开/关」切换；
-   - **智能识别内容**：按外圈背景色差 + 行列投影自动框出中央内容区；
-   - 「全屏」快捷选整屏；`Escape` 取消；
-3. 按 Enter / 双击 / 选区旁「标注 ✓」后**留在同一覆盖层原地标注**（不回主窗、不弹编辑器）：
+业界截图工具（Snipaste / QQ / 微信 / PixPin）的「透明遮罩」并不是在活桌面上盖一层透明窗口，而是：
+
+1. **触发即冻结**：先把屏幕捕获成一帧位图（冻结帧）；之后桌面上的窗口再变化也与你无关，选区与标注都在这一帧上完成，不会抖动/闪烁；
+2. **全屏覆盖窗直接铺冻结帧**：目标显示器上创建一个铺满整屏的无边框置顶窗，窗口里 1:1 显示这帧截图——用户看到的就是「桌面被定格」；
+3. **暗化遮罩 + 选区镂空**：在冻结帧之上盖半透明黑遮罩（默认 ~38%）；选区用 `box-shadow` 镂空（选区内透出冻结帧原亮度，选区外保持压暗）。进入标注后选区外进一步压暗，工具条贴在选区旁；
+4. **不依赖 OS 窗口透明合成**：覆盖窗本身是不透明的（背景就是冻结帧），因此不会出现 macOS 透明窗需私有 API、Windows 高 DPI 下窗口缩放/错位、白边圆角等「弹窗感」问题。
+
+## 操作流程
+
+`触发截图 → 框选区域 → 确定区域 → 原地标注 → 完成截图`
+
+1. **触发**：全局快捷键 `⌥S`（macOS）/ `Ctrl+Alt+S`（Windows）或页内「新建截图」→ 隐藏主窗（避免截进自身）→ `screenshot__prepare` 抓目标显示器冻结帧并枚举当前可见窗口（**不入库**）；
+2. **框选区域**（`select` 阶段）：
+   - 在冻结画面上直接拖拽框选；选区可拖动、8 个控制点缩放；十字准星辅助；
+   - **自动识别窗口**：悬停自动高亮指针下最内层可见窗口并显示标题，单击整窗选中（可开关）；
+   - **智能识别内容**：降采样后按外圈背景色差 + 行列投影自动框出中央内容区；
+   - 「全屏」一键选整屏；`Esc` **任意阶段直接退出截图模式**；
+3. **确定区域**：按 `Enter` / 双击选区 / 点选区旁「确定并标注 ✓」→ 进入标注阶段（选区原地保留，不回主窗、不弹编辑器）；
+4. **绘制标注**（`annotate` 阶段）：
+
    | 工具 | 快捷键 | 操作 |
    | --- | --- | --- |
-   | 选择 | V | 点选标注后可换色 |
-   | 文字 | T | 点击后输入文字，回车确认 |
+   | 选择 | V | 点选已有标注，选中后点色块可即时换色 |
+   | 文字 | T | 点击后输入文字，回车确认（Esc 先取消输入） |
    | 序号 | N | 点击放置圆形数字序号 1、2、3…，可设起始值 |
    | 箭头 | A | 拖拽画指示箭头 |
    | 框选 | R | 拖拽画高亮矩形框 |
    | 马赛克 | M | 拖拽涂抹打码区域 |
    | 画笔 | B | 自由手绘 |
-   - 换色：8 色板 + 自定义颜色，选中标注点色块即时改色；
+
+   - 换色：8 色板 + 自定义颜色；标注粗细 / 字号 / 马赛克块按 DPI 缩放，Retina 与 Windows 高缩放下视觉一致；
    - 撤销 / 重做：`Ctrl/⌘+Z`、`Ctrl/⌘+Shift+Z`，最多 60 步；
-   - 「重选区域」退回选区阶段，`Shift+Esc` 放弃整次截图；
-4. 「保存 / 复制 / 钉图」：前端用 `exportAnnotated` 合成裁剪后的标注 PNG，以 `annotatedDataUrl` 调 `screenshot__commit` **一次入库**；复制走剪贴板 `ClipboardItem`，钉图由壳层弹置顶浮窗并回写 `pinned`；随后关闭覆盖层，主窗恢复显示并刷新历史，全程不出现主窗内的截图弹窗。取消走 `screenshot__cancel` 释放会话，不产生历史记录。
+   - 「重选区域」退回选区阶段；
+5. **完成截图**：`Enter` / 「完成 ✓」保存；「复制」先写剪贴板再入库；「钉图」入库并弹出置顶浮窗。前端用 `exportAnnotated` 合成裁剪后的标注 PNG，以 `annotatedDataUrl` 调 `screenshot__commit` **一次入库**（只留一条历史）；随后关闭覆盖层，主窗恢复并刷新历史。
+
+**Esc 语义**：`select` / `annotate` 任意阶段按 `Esc` 都退出截图模式并丢弃未保存内容；若正在编辑文字，第一次 `Esc` 只取消输入，第二次 `Esc` 退出。
+
+## 窗口与坐标系（关键修复）
+
+| 项 | 做法 |
+| --- | --- |
+| 窗口内容 | 不透明全屏窗，`.visible(false)` 创建 → 页面加载完冻结帧并铺好 DOM → 调 `shell_overlay_ready` 后 `show()` + 聚焦，避免黑屏闪帧与「弹窗感」 |
+| Windows 几何 | `xcap` 的 `dmPosition/dmPelsWidth` 是**物理像素**；窗口用 `PhysicalPosition/PhysicalSize(frameW, frameH)` 精确铺满该显示器。CSS 视口 = 物理像素 / DPI 缩放（125% → 1.25） |
+| macOS 几何 | `xcap` 的 `CGDisplayBounds` 是**逻辑点**；窗口用 `LogicalPosition/LogicalSize(monitorW, monitorH)` 铺设；页面 CSS 视口 = 冻结帧像素 / 2（Retina） |
+| 页面内映射 | 覆盖层根节点 `fixed inset:0`，冻结帧 `width/height:100%` 铺满；鼠标 CSS 坐标按 `cssToFrame` 换算到冻结帧物理像素，选区框按 `frameToCssRect` 反向映射（`region.ts`，含 Windows 150% / Retina 可逆性单测） |
+| 焦点与 Esc | Windows `show()` 后 `set_focus()`（tao 强制前台激活）；macOS 用 `objc2` 把窗口层级抬到 `NSScreenSaverWindowLevel(1000)` 覆盖菜单栏/Dock，并 `activateIgnoringOtherApps` + `makeKeyAndOrderFront`，确保全局热键唤起时键盘事件（Esc/Enter）可达 |
+| 兜底 | 8 秒内页面未就绪则关闭覆盖层，销毁事件补发取消通知，主窗不会一直隐藏；异常销毁同样补发取消 |
+
+覆盖层窗口 label 前缀 `shot_overlay_*`，`capabilities` 已放行窗口操作；`App.vue` 在该路由下只渲染 `<router-view>`（无顶栏/底妆/快捷键），并忽略覆盖层窗口内的全局热键事件，避免路由被冲掉。
 
 ## 其它能力
 
@@ -61,12 +90,11 @@
 | `screenshot__delete` | `id` | `{ id }` |
 | `screenshot__dir` | — | `{ dir }` |
 
-壳级命令：`shell_overlay_show / shell_overlay_get / shell_overlay_finish`、`shell_pin_show / shell_pin_get / shell_pin_release / shell_save_png`；窗口显隐走 `@ck/kernel` 的 `windowHide / windowShow / windowClose`。
+壳级命令：`shell_overlay_show / shell_overlay_ready / shell_overlay_get / shell_overlay_finish`、`shell_pin_show / shell_pin_get / shell_pin_release / shell_save_png`；窗口显隐走 `@ck/kernel` 的 `windowHide / windowShow / windowClose`。
 
-## 坐标系与权限
+## 权限与限制
 
-- 冻结帧为物理像素（Retina 下是逻辑尺寸的 2 倍），`prepare` 返回的 `windows` 已由 Rust 按 `monitor` 原点与缩放换算到冻结帧坐标系；`geometry` 同时给出冻结帧物理尺寸与目标屏 / 桌面逻辑边界，覆盖层通过 `region.ts` 中经过单测的 `cssToFrame` / `frameToCssRect` 做可逆映射，避免跨屏 DPI 错位。
-- 覆盖层窗口按 `desktop_bounds()`（所有显示器逻辑坐标联合包围盒）设置 `position` 与 `inner_size`，加 `transparent(true)` + `background_color(0,0,0,0)` + `shadow(false)` + `always_on_top(true)`，真正铺满整个桌面且无弹窗边框。
 - macOS 首次截屏需在「系统设置 → 隐私与安全性 → 屏幕录制」给 ConsoleKit 授权；xcap 0.10 在 macOS 走 CoreGraphics `CGWindowListCreateImage`。
+- 当前交互式截图抓取**主显示器**并铺满该屏（`display=0`）；多显示器下其它屏保持实时，后续可扩展为逐屏覆盖窗。
 - 远程桌面 / 无头会话中 `CGGetActiveDisplayList` 可能返回 0 个显示器，此时报错并提示改用「导入图片」。
 - 真机截屏自检：`cargo test -p ck-mod-screenshot -- --ignored`（需要有显示器与录屏权限）。

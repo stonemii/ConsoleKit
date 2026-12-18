@@ -311,7 +311,7 @@ watch(() => route.fullPath, () => void handleRouteQuery())
         >
           <span>{{ dayLabel(d.day) }}</span><span class="cnt">{{ d.count }}</span>
         </button>
-        <p class="side-tip">全局快捷键 {{ hotkey }} 随时截图<br />全桌面透明遮罩框选 + 原地标注<br />首次在 macOS 使用需授予「屏幕录制」权限</p>
+        <p class="side-tip">全局快捷键 {{ hotkey }} 随时截图<br />冻结画面遮罩选区 → 确定 → 标注<br />Esc 随时退出截图模式<br />首次在 macOS 使用需授予「屏幕录制」权限</p>
       </aside>
 
       <!-- 右侧：历史网格 -->

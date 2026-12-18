@@ -109,21 +109,27 @@ export function shellPinRelease(): Promise<void> {
   return shellCall('shell_pin_release', {})
 }
 
-/** 覆盖层几何：frame 前缀为冻结帧物理像素，monitor/desktop 为屏幕逻辑像素 */
+/**
+ * 覆盖层几何：
+ * - frameWidth/Height：冻结帧物理像素；
+ * - displayWidth/Height：覆盖层 CSS 视口逻辑尺寸（= 物理像素 / DPI 缩放）；
+ * - monitorX/Y/Width/Height：显示器原生几何（Windows 物理像素，macOS 逻辑点）；
+ * - scaleX/scaleY：物理像素 / CSS 逻辑像素（Retina 2、Windows 125% 为 1.25）。
+ */
 export interface OverlayGeometry {
   frameWidth: number
   frameHeight: number
+  displayWidth: number
+  displayHeight: number
   monitorX: number
   monitorY: number
   monitorWidth: number
   monitorHeight: number
-  desktopX: number
-  desktopY: number
-  desktopWidth: number
-  desktopHeight: number
+  scaleX: number
+  scaleY: number
 }
 
-/** 全屏选区覆盖层：按所有显示器联合区域创建铺满整个桌面的透明置顶窗 */
+/** 创建 Snipaste 式冻结画面覆盖层（铺满目标显示器的置顶无边框窗，隐藏创建，ready 后显示） */
 export function shellOverlayShow(
   sessionId: string,
   dataUrl: string,
@@ -136,6 +142,11 @@ export function shellOverlayShow(
     windows,
     geometry,
   })
+}
+
+/** 覆盖层页面冻结帧铺好并完成首帧渲染后调用：显示窗口、激活应用并聚焦（Esc 等键盘从此生效） */
+export function shellOverlayReady(): Promise<void> {
+  return shellCall('shell_overlay_ready', {})
 }
 
 /** 覆盖层窗口按自身 label 取冻结帧、窗口列表和几何信息 */

@@ -47,6 +47,10 @@ struct OverlayImages(parking_lot::Mutex<HashMap<String, serde_json::Value>>);
 #[derive(Default)]
 struct OverlayFinished(parking_lot::Mutex<HashMap<String, bool>>);
 
+/// 覆盖层页面是否已加载完冻结帧并请求显示；未就绪超时会兜底关闭
+#[derive(Default)]
+struct OverlayReady(parking_lot::Mutex<HashMap<String, bool>>);
+
 /// 记录一条 nxm 链接并通知前端「来活了」；真正读取走 `shell_deep_link_take`（原子取走，防重复）
 fn queue_nxm(app: &tauri::AppHandle, url: &str) {
     if !url.starts_with("nxm://") {
@@ -384,13 +388,46 @@ fn shell_pin_release(window: tauri::Window, pins: tauri::State<PinImages>) {
     pins.0.lock().remove(window.label());
 }
 
-/// 全屏选区覆盖层：创建铺满整个虚拟桌面（所有显示器联合区域）的透明置顶无边框窗。
-/// 冻结帧与自动识别窗口列表按窗口 label 存 OverlayImages，URL 只带 sessionId。
+/// macOS：把覆盖层窗口抬到菜单栏(24)/Dock(20) 之上，并固定到当前空间
+#[cfg(target_os = "macos")]
+unsafe fn macos_raise_overlay_level(window: &tauri::WebviewWindow) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    if let Ok(ptr) = window.ns_window() {
+        let ns_window = ptr as *mut AnyObject;
+        // NSScreenSaverWindowLevel = 1000
+        let _: () = msg_send![ns_window, setLevel: 1000isize];
+        // CanJoinAllSpaces(1) | Stationary(16) | FullScreenAuxiliary(256)
+        let _: () = msg_send![ns_window, setCollectionBehavior: 1usize | 16usize | 256usize];
+    }
+}
+
+/// macOS：激活本应用并让覆盖层成为 key window，否则全局热键唤起时收不到 Esc 等键盘事件
+#[cfg(target_os = "macos")]
+unsafe fn macos_activate_overlay(window: &tauri::WebviewWindow) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+    let _: () = msg_send![app, activateIgnoringOtherApps: true];
+    if let Ok(ptr) = window.ns_window() {
+        let ns_window = ptr as *mut AnyObject;
+        let _: () = msg_send![ns_window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+    }
+}
+
+/// Snipaste 式冻结画面覆盖层：在目标显示器上创建铺满整屏的不透明置顶无边框窗。
+///
+/// 关键点：覆盖层内直接铺「冻结帧截图」，暗化遮罩画在冻结帧之上，因此不依赖 OS 窗口透明
+/// 合成（Tauri 在 macOS 上透明窗需要额外 private API，Windows 高 DPI 下还容易错位）。
+/// 窗口先以隐藏状态创建，等页面把冻结帧铺好并调 `shell_overlay_ready` 后再显示，
+/// 避免用户看到黑屏闪帧；冻结帧与窗口几何按 DPI 精确对齐（见 geometry）。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn shell_overlay_show(
     app: tauri::AppHandle,
     images: tauri::State<OverlayImages>,
     finished: tauri::State<OverlayFinished>,
+    ready: tauri::State<OverlayReady>,
     session_id: String,
     data_url: String,
     windows: serde_json::Value,
@@ -405,39 +442,120 @@ fn shell_overlay_show(
         serde_json::json!({ "dataUrl": data_url, "windows": windows, "geometry": geometry }),
     );
     finished.0.lock().insert(label.clone(), false);
+    ready.0.lock().insert(label.clone(), false);
 
-    // 几何全部为 Tauri 逻辑像素（来自 xcap::Monitor 的 x/y/width/height），
-    // 与窗口 API 同一坐标系，避免 Retina 缩放与跨屏 DPI 不一致造成偏移。
     let g = |key: &str| geometry.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
-    let dx = g("desktopX");
-    let dy = g("desktopY");
-    let dw = if g("desktopWidth") > 0.0 { g("desktopWidth") } else { g("monitorWidth").max(1.0) };
-    let dh = if g("desktopHeight") > 0.0 { g("desktopHeight") } else { g("monitorHeight").max(1.0) };
+    let frame_w = g("frameWidth").max(1.0);
+    let frame_h = g("frameHeight").max(1.0);
+    let mon_x = g("monitorX");
+    let mon_y = g("monitorY");
+    let mon_w = if g("monitorWidth") > 0.0 { g("monitorWidth") } else { frame_w };
+    let mon_h = if g("monitorHeight") > 0.0 { g("monitorHeight") } else { frame_h };
+    let display_w = if g("displayWidth") > 0.0 { g("displayWidth") } else { mon_w };
+    let display_h = if g("displayHeight") > 0.0 { g("displayHeight") } else { mon_h };
 
-    tauri::WebviewWindowBuilder::new(
+    let cleanup = |images: &tauri::State<OverlayImages>, finished: &tauri::State<OverlayFinished>, ready: &tauri::State<OverlayReady>| {
+        images.0.lock().remove(&label);
+        finished.0.lock().remove(&label);
+        ready.0.lock().remove(&label);
+    };
+
+    let win = tauri::WebviewWindowBuilder::new(
         &app,
         &label,
         WebviewUrl::App(format!("index.html#/screenshot/overlay?session={session_id}").into()),
     )
-    .title("截图选区")
-    .inner_size(dw, dh)
-    .position(dx, dy)
+    .title("截图")
+    .inner_size(display_w, display_h)
+    .position(0.0, 0.0)
     .min_inner_size(1.0, 1.0)
     .decorations(false)
-    .transparent(true)
-    .background_color(tauri::window::Color(0, 0, 0, 0))
     .shadow(false)
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)
     .focused(true)
+    .visible(false)
     .build()
     .map_err(|e| {
         images.0.lock().remove(&label);
         finished.0.lock().remove(&label);
-        format!("创建截图选区窗口失败: {e}")
+        ready.0.lock().remove(&label);
+        format!("创建截图覆盖层窗口失败: {e}")
     })?;
+
+    // 精确铺满目标显示器：Windows 用物理像素定位；macOS 用逻辑点（CGDisplayBounds）
+    let place: Result<(), String> = (|| {
+        #[cfg(windows)]
+        {
+            use tauri::{PhysicalPosition, PhysicalSize};
+            // Windows xcap 返回的就是物理像素（dmPelsWidth/dmPosition），直接按物理坐标对齐
+            let _ = display_w;
+            let _ = display_h;
+            win.set_size(PhysicalSize::new(frame_w.round() as u32, frame_h.round() as u32))
+                .map_err(|e| format!("设置覆盖层尺寸失败: {e}"))?;
+            win.set_position(PhysicalPosition::new(mon_x.round() as i32, mon_y.round() as i32))
+                .map_err(|e| format!("设置覆盖层位置失败: {e}"))?;
+        }
+        #[cfg(not(windows))]
+        {
+            use tauri::{LogicalPosition, LogicalSize};
+            let _ = (frame_w, frame_h);
+            // macOS：xcap 的 monitor 几何是点（逻辑像素），与 Tauri 逻辑坐标同空间
+            win.set_size(LogicalSize::new(mon_w, mon_h))
+                .map_err(|e| format!("设置覆盖层尺寸失败: {e}"))?;
+            win.set_position(LogicalPosition::new(mon_x, mon_y))
+                .map_err(|e| format!("设置覆盖层位置失败: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = place {
+        let _ = win.close();
+        cleanup(&images, &finished, &ready);
+        return Err(e);
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe {
+        macos_raise_overlay_level(&win);
+    }
+
+    // 兜底：8 秒内页面仍未就绪（脚本崩溃/资源加载失败）就关闭覆盖层，
+    // 窗口销毁事件会广播取消通知，主窗不会一直隐藏。
+    let timeout_handle = app.clone();
+    let timeout_label = label.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        if timeout_handle.get_webview_window(&timeout_label).is_none() {
+            return;
+        }
+        let is_ready = timeout_handle
+            .try_state::<OverlayReady>()
+            .map(|st| st.0.lock().get(&timeout_label).copied().unwrap_or(false))
+            .unwrap_or(false);
+        if !is_ready {
+            if let Some(w) = timeout_handle.get_webview_window(&timeout_label) {
+                let _ = w.close();
+            }
+        }
+    });
     Ok(label)
+}
+
+/// 覆盖层页面把冻结帧铺好并完成首帧渲染后调用：显示窗口、激活应用并聚焦，开始接收鼠标/键盘
+#[tauri::command]
+fn shell_overlay_ready(
+    window: tauri::WebviewWindow,
+    ready: tauri::State<OverlayReady>,
+) -> Result<(), String> {
+    ready.0.lock().insert(window.label().to_string(), true);
+    window.show().map_err(|e| format!("显示覆盖层失败: {e}"))?;
+    #[cfg(target_os = "macos")]
+    unsafe {
+        macos_activate_overlay(&window);
+    }
+    window.set_focus().map_err(|e| format!("聚焦覆盖层失败: {e}"))?;
+    Ok(())
 }
 
 /// 覆盖层页按自身窗口 label 取冻结帧和窗口边界
@@ -449,7 +567,7 @@ fn shell_overlay_get(
     images.0.lock().get(window.label()).cloned()
 }
 
-/// 覆盖层选完/取消后通知主窗恢复；事件广播给所有窗口，主窗据此打开编辑器或结束流程
+/// 覆盖层选完/取消后通知主窗恢复；事件广播给所有窗口，主窗据此刷新历史
 #[tauri::command]
 fn shell_overlay_finish(
     app: tauri::AppHandle,
@@ -556,6 +674,9 @@ fn main() {
                 } else if label.starts_with("shot_overlay_") {
                     if let Some(images) = window.try_state::<OverlayImages>() {
                         images.0.lock().remove(&label);
+                    }
+                    if let Some(ready) = window.try_state::<OverlayReady>() {
+                        ready.0.lock().remove(&label);
                     }
                     let was_finished = window
                         .try_state::<OverlayFinished>()
@@ -697,6 +818,7 @@ fn main() {
             app.manage(PinImages::default());
             app.manage(OverlayImages::default());
             app.manage(OverlayFinished::default());
+            app.manage(OverlayReady::default());
             // 托盘（M5 补课）：左键显示主窗口，右键菜单 显示 / 退出
             {
                 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -808,6 +930,7 @@ fn main() {
             shell_pin_get,
             shell_pin_release,
             shell_overlay_show,
+            shell_overlay_ready,
             shell_overlay_get,
             shell_overlay_finish
         ])

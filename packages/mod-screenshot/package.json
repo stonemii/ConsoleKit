@@ -1,6 +1,6 @@
 {
   "name": "@ck/mod-screenshot",
-  "version": "0.3.63",
+  "version": "0.3.64",
   "type": "module",
   "main": "src/index.ts",
   "types": "src/index.ts",

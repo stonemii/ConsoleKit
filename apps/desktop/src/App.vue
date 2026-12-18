@@ -75,14 +75,18 @@ onMounted(() => {
   void settings.init()
   // 真·全局热键（Rust global-shortcut 插件）：窗口未聚焦也能唤起面板
   void listenTopic('ck.palette', () => {
+    if (isOverlay.value) return
     paletteState.open = !paletteState.open
   })
   // nxm:// 深链：网页点「Mod Manager Download」→ 切到 MOD 页并自动下载
   void listenTopic('nxm.open', () => {
+    if (isOverlay.value) return
     void drainDeepLinks()
   }).then(() => drainDeepLinks())
-  // 全局截图热键（Windows Ctrl+Alt+S / macOS ⌥S）：切到截图页并立即开抓
+  // 全局截图热键（Windows Ctrl+Alt+S / macOS ⌥S）：切到截图页并立即开抓。
+  // 覆盖层窗口里不能响应，否则会把正在进行的截图页面路由冲掉。
   void listenTopic('ck.screenshot', () => {
+    if (isOverlay.value) return
     void router.push({ path: '/screenshot', query: { capture: '1', t: String(Date.now()) } })
   })
 })

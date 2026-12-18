@@ -11,16 +11,17 @@
 //! SQLite 只存元数据（表前缀 `shot_`，R5），图片本体按日期分目录存放，
 //! 用户直接打开数据目录也能按日期翻看。
 //!
-//! 截图流程（业界全屏选区习惯）：
-//! 1. 前端隐藏主窗口 → `screenshot__prepare` 调 xcap 抓主显示器冻结帧，**不入库**，
-//!    返回 dataUrl + 当前可见窗口边界（`windows` 供自动识别区域），并把原图暂存在会话表；
-//! 2. 壳层弹出全屏透明置顶的选区覆盖层，用户自由框选 / 悬停自动高亮窗口并点击选中 /
-//!    智能识别内容区域；
-//! 3. 确认后 `screenshot__commit` 按选区矩形从冻结帧裁剪 → 落盘 + 入库 →
-//!    返回 dataUrl 给画布编辑器（裁剪/文字/序号/箭头/框选/马赛克/换色）；
-//!    取消则 `screenshot__cancel` 释放会话，不产生历史记录。
-//! 4. 编辑完调 `screenshot__save` 覆盖同一条记录的 PNG（也可 `import` 另存为新记录）；
-//! 5. 「钉图」由壳层创建置顶浮窗，模块只提供图片数据。
+//! 截图流程（Snipaste 式冻结画面）：
+//! 1. 前端隐藏主窗口 → `screenshot__prepare` 调 xcap 抓目标显示器冻结帧，**不入库**，
+//!    返回 dataUrl + 当前可见窗口边界（`windows` 供自动识别区域）+ 目标屏几何
+//!    （冻结帧物理像素 / 显示器原生尺寸 / DPI 缩放），并把原图暂存在会话表；
+//! 2. 壳层在目标显示器上创建**铺满该屏的不透明全屏覆盖窗**，页面直接把冻结帧 1:1
+//!    铺满窗口并盖暗化遮罩——视觉效果等同于「桌面被冻结后蒙了一层半透明遮罩」，
+//!    不依赖 OS 窗口透明合成，因此不会有边框 / 阴影 / 缩放错位；
+//! 3. 用户在冻结画面上框选区域（支持窗口/内容自动识别）→ 确定区域 → 原地标注
+//!    （文字/序号/箭头/框选/马赛克/画笔/换色）→ 完成；
+//! 4. 「保存 / 复制 / 钉图」以 `annotatedDataUrl` 调 `screenshot__commit` 一次入库；
+//!    取消走 `screenshot__cancel` 释放会话，不产生历史记录。
 //!
 //! 依赖红线（R1）：只依赖 `ck-kernel` 与基础库，不持有 AppHandle，不感知其它模块。
 
@@ -101,6 +102,17 @@ pub struct DetectedWindow {
     pub focused: bool,
 }
 
+/// 一次抓屏结果：冻结帧 + 显示器原生几何（mac 为点、Windows 为物理像素）+ DPI 缩放
+struct GrabbedMonitor {
+    img: RgbaImage,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    dpi_x: f32,
+    dpi_y: f32,
+}
+
 /// 冻结帧 → 显示器局部物理坐标的换算参数
 #[derive(Debug, Clone, Copy)]
 struct FrameTransform {
@@ -167,7 +179,10 @@ impl ScreenshotModule {
     }
 
     fn new_id() -> String {
-        format!("{:x}{:x}", Self::now_ms(), std::process::id())
+        // 同一毫秒内连续入库（测试 / 快速另存）也要唯一：时间戳 + 进程内自增序号
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{:x}{:x}{:x}", Self::now_ms(), std::process::id(), n)
     }
 
     /// 保存 PNG 到 `dir/<day>/<id>.png`，返回相对路径与绝对路径
@@ -292,8 +307,15 @@ impl ScreenshotModule {
         Ok(json!({ "item": item, "dataUrl": format!("data:image/png;base64,{}", B64.encode(&png)) }))
     }
 
-    /// 抓取目标显示器的冻结帧，并一并返回该显示器在桌面坐标系中的原点与尺寸
-    fn grab_monitor(want_display: usize) -> Result<(RgbaImage, i32, i32, u32, u32), KernelError> {
+    /// 抓取目标显示器的冻结帧，并一并返回该显示器的原生几何与 DPI 缩放。
+    ///
+    /// 坐标系差异（重要）：
+    /// - macOS：`xcap` 的 x/y/width/height 是点（逻辑像素），capture_image 是像素（×2）；
+    /// - Windows：`xcap` 的 x/y/width/height 是物理像素（dmPosition/dmPelsWidth），
+    ///   `scale_factor()` 才是 DPI 缩放（125% → 1.25）。
+    ///
+    /// 因此窗口定位用原生几何，CSS 视口尺寸统一用 `capture 物理像素 / dpi 缩放`。
+    fn grab_monitor(want_display: usize) -> Result<GrabbedMonitor, KernelError> {
         let monitors = xcap::Monitor::all()
             .map_err(|e| KernelError::Module(format!("无法枚举显示器（请检查屏幕录制权限）: {e}")))?;
         if monitors.is_empty() {
@@ -322,13 +344,16 @@ impl ScreenshotModule {
                 "截屏结果为空白：请在「系统设置 → 隐私与安全性 → 屏幕录制」授权 ConsoleKit 后重启应用".into(),
             ));
         }
-        Ok((
+        let dpi = monitor.scale_factor().unwrap_or(1.0).max(0.1);
+        Ok(GrabbedMonitor {
             img,
-            monitor.x().unwrap_or(0),
-            monitor.y().unwrap_or(0),
-            monitor.width().unwrap_or(0),
-            monitor.height().unwrap_or(0),
-        ))
+            x: monitor.x().unwrap_or(0),
+            y: monitor.y().unwrap_or(0),
+            width: monitor.width().unwrap_or(0),
+            height: monitor.height().unwrap_or(0),
+            dpi_x: dpi,
+            dpi_y: dpi,
+        })
     }
 
     /// 所有显示器逻辑坐标的联合包围盒：覆盖层窗口据此铺满整个虚拟桌面
@@ -359,20 +384,24 @@ impl ScreenshotModule {
     /// 直接抓主显示器全屏入库（兼容旧调用与真机自检；交互式截图走 prepare/commit）
     fn cmd_capture(&self, args: Value) -> Result<Value, KernelError> {
         let want_display = args.get("display").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let (img, _, _, _, _) = Self::grab_monitor(want_display)?;
-        let (w, h) = (img.width(), img.height());
-        let png = Self::encode_png(&img)?;
+        let grabbed = Self::grab_monitor(want_display)?;
+        let (w, h) = (grabbed.img.width(), grabbed.img.height());
+        let png = Self::encode_png(&grabbed.img)?;
         self.create_from_png(png, w, h, None, "capture")
     }
 
     /// 第一步：抓冻结帧并枚举可见窗口，暂存会话（不入库），交给全屏覆盖层选区
     fn cmd_prepare(&self, args: Value) -> Result<Value, KernelError> {
         let want_display = args.get("display").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let (img, mon_x, mon_y, mon_w, mon_h) = Self::grab_monitor(want_display)?;
+        let grabbed = Self::grab_monitor(want_display)?;
+        let GrabbedMonitor { img, x: mon_x, y: mon_y, width: mon_w, height: mon_h, dpi_x, dpi_y } = grabbed;
         let (w, h) = (img.width(), img.height());
+        // 窗口边界 → 冻结帧物理像素：mac 窗口坐标是点（×2），Windows 窗口坐标已是物理像素（×1）
         let sx = if mon_w > 0 { w as f64 / mon_w as f64 } else { 1.0 };
         let sy = if mon_h > 0 { h as f64 / mon_h as f64 } else { 1.0 };
         let tf = FrameTransform { mon_x, mon_y, sx, sy, frame_w: w, frame_h: h };
+        // 覆盖层 CSS 视口逻辑尺寸 = 冻结帧物理像素 / DPI 缩放（Win 125% → /1.25；mac Retina → /2）
+        let (display_w, display_h) = logical_display_size(w, h, dpi_x, dpi_y);
 
         // 自动识别区域：枚举当前 on-screen 窗口，换算成冻结帧内的矩形
         let mut windows = Vec::new();
@@ -423,7 +452,7 @@ impl ScreenshotModule {
             "dataUrl": data_url,
             "width": w,
             "height": h,
-            "monitor": { "x": mon_x, "y": mon_y, "width": mon_w, "height": mon_h, "scaleX": sx, "scaleY": sy },
+            "monitor": { "x": mon_x, "y": mon_y, "width": mon_w, "height": mon_h, "scaleX": dpi_x, "scaleY": dpi_y },
             "desktop": { "x": dx, "y": dy, "width": dw, "height": dh },
             "geometry": {
                 "frameWidth": w,
@@ -432,10 +461,10 @@ impl ScreenshotModule {
                 "monitorY": mon_y,
                 "monitorWidth": mon_w,
                 "monitorHeight": mon_h,
-                "desktopX": dx,
-                "desktopY": dy,
-                "desktopWidth": dw,
-                "desktopHeight": dh,
+                "displayWidth": display_w,
+                "displayHeight": display_h,
+                "scaleX": dpi_x,
+                "scaleY": dpi_y,
             },
             "windows": windows,
         }))
@@ -823,6 +852,15 @@ fn crop_rect(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Result<RgbaImag
     Ok(RgbaImage::from_fn(w, h, |dx, dy| *img.get_pixel(x + dx, y + dy)))
 }
 
+/// 冻结帧物理尺寸 → 覆盖层 CSS 视口逻辑尺寸。
+/// Windows 125%/150% 缩放下 xcap 抓到的仍是物理像素，必须除以 DPI 缩放；
+/// macOS Retina 下同样除以 2 得到点尺寸，这样窗口创建与页面布局使用同一坐标系。
+fn logical_display_size(frame_w: u32, frame_h: u32, dpi_x: f32, dpi_y: f32) -> (f64, f64) {
+    let sx = if dpi_x > 0.1 { dpi_x as f64 } else { 1.0 };
+    let sy = if dpi_y > 0.1 { dpi_y as f64 } else { 1.0 };
+    (frame_w as f64 / sx, frame_h as f64 / sy)
+}
+
 fn is_blank(img: &RgbaImage) -> bool {
     // 抽样即可：未授权时整帧都是透明/全零
     let mut has_content = false;
@@ -955,6 +993,18 @@ mod tests {
         assert_eq!(ScreenshotModule::parse_rect(&json!({"x": -5, "y": 2, "width": 100, "height": 20}), 40, 30).unwrap(), (0, 2, 40, 20));
         assert_eq!(ScreenshotModule::parse_rect(&json!({"x": 35, "y": 25, "w": 50, "h": 50}), 40, 30).unwrap(), (35, 25, 5, 5));
         assert!(ScreenshotModule::parse_rect(&json!({"x": 0, "y": 0, "width": 0, "height": 10}), 40, 30).is_err());
+    }
+
+    #[test]
+    fn logical_display_size_handles_hidpi() {
+        // Windows 150%：2560x1440 物理 → 1706.67x960 逻辑
+        let (w, h) = logical_display_size(2560, 1440, 1.5, 1.5);
+        assert!((w - 1706.6667).abs() < 0.01);
+        assert!((h - 960.0).abs() < 0.01);
+        // macOS Retina 2x：3024x1964 物理 → 1512x982 点
+        assert_eq!(logical_display_size(3024, 1964, 2.0, 2.0), (1512.0, 982.0));
+        // Windows 100%：原样
+        assert_eq!(logical_display_size(1920, 1080, 1.0, 1.0), (1920.0, 1080.0));
     }
 
     #[test]

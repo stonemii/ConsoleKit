@@ -1,12 +1,15 @@
 <script setup lang="ts">
 /**
- * 业界截图习惯：一层透明遮罩铺满整个桌面，选区 + 标注全部在这层完成。
- *
- * 阶段 1 select：冻结帧铺在目标显示器上，选区外半透明暗化；拖拽框选 /
- *   窗口悬停高亮并单击整窗选中 / 智能识别内容区 / 全屏。
- * 阶段 2 annotate：选区保持原位不变暗，直接在选区上用文字、序号、箭头、
- *   框选、马赛克、画笔、换色、撤销重做标注；保存 / 复制 / 钉图后关闭覆盖层，
- *   全程不回到主窗口，也不出现弹窗式编辑器。
+ * Snipaste 式截图覆盖层：
+ * 1. 窗口本身就是目标显示器的冻结帧（不透明全屏窗，不依赖 OS 透明合成），
+ *    暗化遮罩画在冻结帧之上，选区用 box-shadow 镂空透出原亮度 —— 视觉上就是
+ *    「桌面被冻结后盖了一层半透明遮罩」；
+ * 2. 阶段 select：拖拽框选 / 悬停高亮并单击窗口自动识别 / 智能识别内容 / 全屏；
+ *    选区可移动、8 控制点缩放；
+ * 3. 阶段 annotate：确定区域（Enter / 双击 / ✓）后原地标注（文字、序号、箭头、
+ *    框选、马赛克、画笔、换色、撤销重做），不回主窗、不弹编辑器；
+ * 4. 完成：Enter / 保存 / 复制 / 钉图 一次性合成裁剪 PNG 入库并关闭覆盖层；
+ *    Esc 在任意阶段退出截图模式（文本输入中先取消输入）。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
@@ -14,6 +17,7 @@ import {
   ipc,
   shellOverlayFinish,
   shellOverlayGet,
+  shellOverlayReady,
   shellPinShow,
   windowClose,
   type OverlayGeometry,
@@ -58,6 +62,8 @@ const textInputEl = ref<HTMLInputElement | null>(null)
 const geom = ref<OverlayGeometry | null>(null)
 const dataUrl = ref('')
 const windows = ref<DetectedWindow[]>([])
+/** 覆盖层 CSS 视口尺寸（窗口铺满目标显示器，页面根节点 fixed inset:0） */
+const viewport = ref({ w: window.innerWidth || 1, h: window.innerHeight || 1 })
 
 const phase = ref<'select' | 'annotate'>('select')
 const rect = ref<RegionRect | null>(null)
@@ -65,6 +71,7 @@ const hoverWin = ref<DetectedWindow | null>(null)
 const cursor = ref<{ x: number; y: number }>({ x: 0, y: 0 })
 const autoWindow = ref(true)
 const busy = ref(false)
+let closing = false
 const error = ref('')
 const toast = ref('')
 
@@ -92,36 +99,29 @@ let pointerId = -1
 let annCaptureEl: HTMLElement | null = null
 let toastTimer = 0
 
-// 几何换算：frame* 是冻结帧物理像素，monitor*/desktop* 是屏幕逻辑像素（CSS px）
+// 坐标换算：frame* 是冻结帧物理像素，display* 是覆盖层 CSS 逻辑像素
 const frameW = computed(() => geom.value?.frameWidth ?? 0)
 const frameH = computed(() => geom.value?.frameHeight ?? 0)
-const frameLeft = computed(() =>
-  geom.value ? geom.value.monitorX - geom.value.desktopX : 0
-)
-const frameTop = computed(() =>
-  geom.value ? geom.value.monitorY - geom.value.desktopY : 0
-)
-const frameDisplayW = computed(() => geom.value?.monitorWidth || frameW.value)
-const frameDisplayH = computed(() => geom.value?.monitorHeight || frameH.value)
-/** 物理像素 / CSS 像素，用于让标注粗细在不同 DPI 下视觉一致 */
+/** 物理像素 / CSS 像素（Win 125% → 1.25，Retina → 2），用于标注粗细与字号 */
 const dpr = computed(() =>
-  frameDisplayW.value > 0 ? frameW.value / frameDisplayW.value : 1
+  viewport.value.w > 0 && frameW.value > 0 ? frameW.value / viewport.value.w : 1
 )
 
 const layout = computed<OverlayLayout>(() => ({
   frameW: frameW.value,
   frameH: frameH.value,
-  displayW: frameDisplayW.value,
-  displayH: frameDisplayH.value,
-  offsetX: frameLeft.value,
-  offsetY: frameTop.value,
+  displayW: viewport.value.w,
+  displayH: viewport.value.h,
+  offsetX: 0,
+  offsetY: 0,
 }))
+
 /** 帧坐标 → 覆盖层 CSS 坐标 */
 const frameCss = (x: number, y: number) => {
   const p = frameToCssRect({ x, y, width: 0, height: 0 }, layout.value)
   return { left: `${p.left}px`, top: `${p.top}px` }
 }
-/** 帧矩形 → 覆盖层 CSS 矩形 */
+/** 帧矩形 → 覆盖层 CSS 矩形（px 字符串） */
 const rectCss = (q: RegionRect) => {
   const p = frameToCssRect(q, layout.value)
   return {
@@ -131,74 +131,34 @@ const rectCss = (q: RegionRect) => {
     height: `${p.height}px`,
   }
 }
+/** 帧矩形 → 覆盖层 CSS 数值矩形 */
+const rectBox = (q: RegionRect) => frameToCssRect(q, layout.value)
 
 const r = computed(() => rect.value)
+const EMPTY_RECT: RegionRect = { x: 0, y: 0, width: 0, height: 0 }
+const hasSelection = computed(
+  () => !!rect.value && rect.value.width > 1 && rect.value.height > 1
+)
 const sizeText = computed(() =>
-  r.value ? `${r.value.width} × ${r.value.height}` : '拖拽框选区域'
+  r.value ? `${Math.round(r.value.width)} × ${Math.round(r.value.height)}` : '拖拽框选区域'
 )
 const toolHint = computed(() => TOOLS.find((t) => t.id === tool.value)?.hint ?? '')
+const cursorCss = computed(() => frameCss(cursor.value.x, cursor.value.y))
 
-/** 选区外四块暗化遮罩（选区内透出原亮度）；未选区时整个目标屏轻暗化 */
-const masks = computed(() => {
-  const q = r.value
-  const base = {
-    top: { ...frameCss(0, 0), width: `${frameDisplayW.value}px`, height: `${frameDisplayH.value}px`, opacity: 0.3 },
-    bottom: null as Record<string, string | number> | null,
-    left: null as Record<string, string | number> | null,
-    right: null as Record<string, string | number> | null,
-  }
-  if (!q || q.width <= 0 || q.height <= 0) return base
-  const dim = phase.value === 'annotate' ? 0.62 : 0.42
-  return {
-    top: {
-      left: `${frameLeft.value}px`,
-      top: `${frameTop.value}px`,
-      width: `${frameDisplayW.value}px`,
-      height: `${(q.y / Math.max(1, frameH.value)) * frameDisplayH.value}px`,
-      opacity: dim,
-    },
-    bottom: {
-      left: `${frameLeft.value}px`,
-      top: `${frameTop.value + ((q.y + q.height) / Math.max(1, frameH.value)) * frameDisplayH.value}px`,
-      width: `${frameDisplayW.value}px`,
-      height: `${Math.max(0, frameDisplayH.value - ((q.y + q.height) / Math.max(1, frameH.value)) * frameDisplayH.value)}px`,
-      opacity: dim,
-    },
-    left: {
-      left: `${frameLeft.value}px`,
-      top: `${frameTop.value + (q.y / Math.max(1, frameH.value)) * frameDisplayH.value}px`,
-      width: `${(q.x / Math.max(1, frameW.value)) * frameDisplayW.value}px`,
-      height: `${(q.height / Math.max(1, frameH.value)) * frameDisplayH.value}px`,
-      opacity: dim,
-    },
-    right: {
-      left: `${frameLeft.value + ((q.x + q.width) / Math.max(1, frameW.value)) * frameDisplayW.value}px`,
-      top: `${frameTop.value + (q.y / Math.max(1, frameH.value)) * frameDisplayH.value}px`,
-      width: `${Math.max(0, frameDisplayW.value - ((q.x + q.width) / Math.max(1, frameW.value)) * frameDisplayW.value)}px`,
-      height: `${(q.height / Math.max(1, frameH.value)) * frameDisplayH.value}px`,
-      opacity: dim,
-    },
-  }
-})
-
-/** 标注工具条贴在选区下方（空间不够则贴上方），避免遮挡正在标注的内容 */
-const barStyle = computed(() => {
+/** 浮动条：贴在选区下方（空间不够则上方），水平夹在视口内 */
+function floatBarStyle(halfWidth: number, height: number) {
   const q = rect.value
   if (!q) return {}
-  const box = rectCss(q)
-  const left = parseFloat(box.left) + parseFloat(box.width) / 2
-  const bottom = parseFloat(box.top) + parseFloat(box.height) + 12
-  const above = parseFloat(box.top) - 48
-  const inBottom = bottom + 44 <= frameTop.value + frameDisplayH.value
-  const clampedLeft = Math.max(
-    frameLeft.value + 240,
-    Math.min(left, frameLeft.value + frameDisplayW.value - 240)
-  )
-  return {
-    left: `${clampedLeft}px`,
-    top: `${inBottom ? bottom : Math.max(frameTop.value + 8, above)}px`,
-  }
-})
+  const box = rectBox(q)
+  const vw = viewport.value.w
+  const vh = viewport.value.h
+  const center = Math.max(halfWidth + 10, Math.min(box.left + box.width / 2, vw - halfWidth - 10))
+  const below = box.top + box.height + 12
+  const top = below + height <= vh - 8 ? below : Math.max(8, box.top - height - 10)
+  return { left: `${center}px`, top: `${top}px` }
+}
+const miniBarStyle = computed(() => floatBarStyle(110, 40))
+const annBarStyle = computed(() => floatBarStyle(300, 118))
 
 function showToast(msg: string) {
   toast.value = msg
@@ -206,15 +166,27 @@ function showToast(msg: string) {
   toastTimer = window.setTimeout(() => { toast.value = '' }, 1800)
 }
 
+function syncViewport() {
+  viewport.value = { w: window.innerWidth || 1, h: window.innerHeight || 1 }
+}
+
 function toFrame(e: { clientX: number; clientY: number }) {
   const el = root.value
   if (!el) return { x: 0, y: 0 }
   const b = el.getBoundingClientRect()
-  return cssToFrame(e.clientX - b.left, e.clientY - b.top, layout.value)
+  return cssToFrame(e.clientX - b.left, e.clientY - b.top, {
+    frameW: frameW.value,
+    frameH: frameH.value,
+    displayW: b.width || 1,
+    displayH: b.height || 1,
+    offsetX: 0,
+    offsetY: 0,
+  })
 }
 
 function handleTolerance(): number {
-  return 9 * dpr.value
+  // 9 CSS px → 冻结帧物理像素
+  return (9 * frameW.value) / Math.max(1, viewport.value.w)
 }
 
 function handleAt(p: { x: number; y: number }): Handle | null {
@@ -286,7 +258,7 @@ function onPointerMove(e: PointerEvent) {
   cursor.value = p
   if (phase.value !== 'select' || !dragMode) {
     if (phase.value === 'select') {
-      hoverWin.value = autoWindow.value && !rect.value
+      hoverWin.value = autoWindow.value && !hasSelection.value
         ? findWindowAt(windows.value, p.x, p.y, frameW.value, frameH.value)
         : null
     }
@@ -337,8 +309,9 @@ function onPointerUp(e: PointerEvent) {
 
   if (mode === 'new') {
     const moved = Math.hypot(p.x - start.x, p.y - start.y)
-    const visualTol = handleTolerance() * 0.45
+    const visualTol = (4 * frameW.value) / Math.max(1, viewport.value.w)
     if (moved < visualTol) {
+      // 单击：命中窗口则整窗选中；否则清空选区
       rect.value = clickCandidate ? clampRect(windowRect(clickCandidate), frameW.value, frameH.value) : null
       hoverWin.value = clickCandidate ? null : autoWindow.value
         ? findWindowAt(windows.value, p.x, p.y, frameW.value, frameH.value)
@@ -352,7 +325,7 @@ function onPointerUp(e: PointerEvent) {
   clickCandidate = null
 }
 
-/** 进入标注阶段：选区原地保留，立即出现标注工具条 */
+/** 确定区域：进入标注阶段，选区原地保留，工具条出现在选区旁 */
 function enterAnnotate() {
   if (!rect.value || rectArea(rect.value) < 16 || busy.value) return
   rect.value = clampRect(rect.value, frameW.value, frameH.value)
@@ -363,9 +336,9 @@ function enterAnnotate() {
   redoStack.value = []
   selectedId.value = null
   nextNumber = numStart.value
-  stroke.value = Math.round(3 * dpr.value)
-  fontSize.value = Math.round(16 * dpr.value)
-  mosaicBlock.value = Math.round(10 * dpr.value)
+  stroke.value = Math.max(2, Math.round(3 * dpr.value))
+  fontSize.value = Math.max(12, Math.round(16 * dpr.value))
+  mosaicBlock.value = Math.max(6, Math.round(10 * dpr.value))
   void nextTick(render)
 }
 
@@ -396,7 +369,8 @@ function autoDetectContent() {
   const detected = detectContentRegion(ctx.getImageData(0, 0, sw, sh), frameW.value / sw, frameH.value / sh)
   if (detected) {
     rect.value = clampRect(detected, frameW.value, frameH.value)
-    showToast('已识别内容区域，双击或按 Enter 开始标注')
+    hoverWin.value = null
+    showToast('已识别内容区域，按 Enter 或点「确定」进入标注')
   } else {
     error.value = '未识别到明显的内容边界，请手动框选或点击窗口自动识别'
   }
@@ -410,6 +384,10 @@ function selectFull() {
 function clearSelection() {
   rect.value = null
   hoverWin.value = null
+}
+
+function onDblClick() {
+  if (phase.value === 'select' && hasSelection.value) enterAnnotate()
 }
 
 // ---------- 标注引擎 ----------
@@ -458,8 +436,10 @@ function render() {
   const canvas = canvasEl.value
   const img = imgEl.value
   if (!canvas || !img || phase.value !== 'annotate') return
-  canvas.width = frameW.value
-  canvas.height = frameH.value
+  if (canvas.width !== frameW.value || canvas.height !== frameH.value) {
+    canvas.width = frameW.value
+    canvas.height = frameH.value
+  }
   const ctx = canvas.getContext('2d')
   if (!ctx) return
   const all = draft.value ? [...anns.value, draft.value] : anns.value
@@ -602,19 +582,14 @@ async function finish(mode: 'save' | 'copy' | 'pin') {
       w: rect.value.width,
       h: rect.value.height,
     })
+    // 先完成复制：失败时留在覆盖层提示，避免「界面已关闭但没复制成功」
+    if (mode === 'copy') await copyToClipboard(png)
     const res = await ipc<{ item: { id: string; name: string; width: number; height: number }; dataUrl: string }>(
       'screenshot',
       'commit',
       { sessionId, rect: rect.value, annotatedDataUrl: png }
     )
-    if (mode === 'copy') {
-      try {
-        await copyToClipboard(png)
-        showToast('已复制到剪贴板')
-      } catch (e) {
-        showToast(`已保存，但复制失败：${String((e as { message?: string })?.message ?? e)}`)
-      }
-    } else if (mode === 'pin') {
+    if (mode === 'pin') {
       await shellPinShow(res.item.name, png, res.item.width, res.item.height)
       await ipc('screenshot', 'pin_state', { id: res.item.id, pinned: true })
     }
@@ -626,6 +601,7 @@ async function finish(mode: 'save' | 'copy' | 'pin') {
       pin: mode === 'pin',
       copy: mode === 'copy',
     })
+    closing = true
     await windowClose()
   } catch (e) {
     error.value = String((e as { message?: string })?.message ?? e)
@@ -633,29 +609,29 @@ async function finish(mode: 'save' | 'copy' | 'pin') {
   }
 }
 
+/** 退出截图模式：释放会话 → 通知主窗恢复 → 关闭覆盖层（Esc / 取消按钮共用） */
 async function cancel() {
-  if (busy.value) return
-  busy.value = true
+  if (busy.value || closing) return
+  closing = true
   try {
-    await ipc('screenshot', 'cancel', { sessionId })
-    await shellOverlayFinish({ sessionId, cancelled: true })
-  } catch {
-    /* 销毁事件会兜底通知主窗 */
+    await ipc('screenshot', 'cancel', { sessionId }).catch(() => {})
+    await shellOverlayFinish({ sessionId, cancelled: true }).catch(() => {})
+  } finally {
+    try { await windowClose() } catch { /* 窗口已销毁 */ }
   }
-  await windowClose()
 }
 
 function onKey(e: KeyboardEvent) {
   if (textInput.value) {
     if (e.key === 'Enter') { e.preventDefault(); commitText() }
-    else if (e.key === 'Escape') { e.preventDefault(); cancelText() }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancelText() }
     return
   }
   if (e.key === 'Escape') {
+    // 任意阶段 Esc 直接退出截图模式
     e.preventDefault()
-    if (e.shiftKey) void cancel()
-    else if (phase.value === 'annotate') backToSelect()
-    else void cancel()
+    e.stopPropagation()
+    void cancel()
     return
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && phase.value === 'annotate') {
@@ -665,7 +641,7 @@ function onKey(e: KeyboardEvent) {
     return
   }
   if (phase.value === 'select') {
-    if (e.key === 'Enter' && rect.value && rectArea(rect.value) >= 16) {
+    if (e.key === 'Enter' && hasSelection.value) {
       e.preventDefault()
       enterAnnotate()
     }
@@ -679,6 +655,8 @@ function onKey(e: KeyboardEvent) {
 
 onMounted(async () => {
   window.addEventListener('keydown', onKey, true)
+  window.addEventListener('resize', syncViewport)
+  syncViewport()
   try {
     const info = await shellOverlayGet()
     if (!info?.dataUrl) {
@@ -698,7 +676,8 @@ onMounted(async () => {
     })
     dataUrl.value = url
     windows.value = Array.isArray(info.windows) ? (info.windows as DetectedWindow[]) : []
-    // 确保 DOM 中的 <img> 也已解码完成，画布绘制与导出才能取到 naturalWidth
+    // 等 DOM 里的 <img> 解码完成再显示窗口，避免黑屏闪帧。
+    // 注意：此时窗口仍隐藏，浏览器会挂起 requestAnimationFrame，绝不能等 rAF（否则永远不就绪）。
     await nextTick()
     const domImg = imgEl.value
     if (domImg && !domImg.complete) {
@@ -707,83 +686,67 @@ onMounted(async () => {
         domImg.addEventListener('error', () => resolve(), { once: true })
       })
     }
+    await nextTick()
   } catch (e) {
     error.value = String((e as { message?: string })?.message ?? e)
+  } finally {
+    syncViewport()
+    // 无论成功失败都显示窗口：失败时用户能看到错误提示并按 Esc 退出
+    await shellOverlayReady().catch(() => {})
   }
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey, true)
+  window.removeEventListener('resize', syncViewport)
   window.clearTimeout(toastTimer)
 })
 </script>
 
 <template>
-  <div
-    ref="root"
-    class="overlay-root"
-    :style="geom ? { width: `${geom.desktopWidth}px`, height: `${geom.desktopHeight}px` } : undefined"
-    @pointerdown="onPointerDown"
-    @pointermove="onPointerMove"
-    @pointerup="onPointerUp"
-    @dblclick="phase === 'select' && enterAnnotate()"
-  >
-    <!-- 目标屏幕冻结帧：与桌面像素严格对齐 -->
-    <img
-      ref="imgEl"
-      class="frame"
-      :src="dataUrl"
-      alt=""
-      draggable="false"
-      :style="{
-        left: `${frameLeft}px`,
-        top: `${frameTop}px`,
-        width: `${frameDisplayW}px`,
-        height: `${frameDisplayH}px`,
-      }"
-    />
+  <div ref="root" class="overlay-root" @pointerdown="onPointerDown" @pointermove="onPointerMove"
+    @pointerup="onPointerUp" @dblclick="onDblClick">
+    <!-- 冻结帧：1:1 铺满覆盖窗，与刚才看到的桌面完全一致 -->
+    <img ref="imgEl" class="frame" :src="dataUrl" alt="" draggable="false" />
 
-    <!-- 选区外半透明暗化遮罩，选区内保持原亮度 -->
-    <div v-for="(m, k) in masks" v-show="m" :key="k" class="mask" :style="m ?? undefined" />
+    <!-- 标注画布（全帧物理分辨率，CSS 拉伸到视口，1:1 对应冻结帧） -->
+    <canvas v-if="phase === 'annotate'" ref="canvasEl" class="ann-canvas" />
 
-    <!-- 选择阶段：十字准星 + 窗口自动识别高亮 + 选区框与控制点 -->
+    <!-- 全屏暗化遮罩 / 选区镂空遮罩：选区内保持原亮度，选区外半透明压暗 -->
+    <div v-if="!hasSelection" class="mask full" />
+    <div v-else class="mask cutout" :class="{ annotating: phase === 'annotate' }" :style="rectCss(r || EMPTY_RECT)" />
+
+    <!-- 选区阶段：十字准星 + 窗口悬停高亮 + 选区框与控制点 -->
     <template v-if="phase === 'select'">
       <template v-if="!dragMode">
-        <div
-          class="cross-x"
-          :style="{ left: `${frameLeft}px`, width: `${frameDisplayW}px`, top: `${frameTop + (cursor.y / Math.max(1, frameH)) * frameDisplayH}px` }"
-        />
-        <div
-          class="cross-y"
-          :style="{ top: `${frameTop}px`, height: `${frameDisplayH}px`, left: `${frameLeft + (cursor.x / Math.max(1, frameW)) * frameDisplayW}px` }"
-        />
+        <div class="cross-x" :style="{ top: cursorCss.top }" />
+        <div class="cross-y" :style="{ left: cursorCss.left }" />
       </template>
 
-      <div
-        v-if="autoWindow && hoverWin && !r && !dragMode"
-        class="win-highlight"
-        :style="rectCss(windowRect(hoverWin))"
-      >
+      <div v-if="autoWindow && hoverWin && !hasSelection && !dragMode" class="win-highlight"
+        :style="rectCss(windowRect(hoverWin))">
         <span class="win-label">{{ hoverWin.title || hoverWin.appName || '窗口' }} · 单击选中</span>
       </div>
 
-      <template v-if="r && r.width > 0 && r.height > 0">
-        <div class="selection" :style="rectCss(r)">
-          <span v-for="h in HANDLES" :key="h" class="handle" :class="`h-${h}`" @pointerdown="onHandleDown($event, h)" />
-          <span class="size-tag" :class="{ outside: r.y < 34 }">{{ sizeText }}</span>
+      <template v-if="hasSelection">
+        <div class="selection" :style="rectCss(r || EMPTY_RECT)">
+          <span v-for="h in HANDLES" :key="h" class="handle" :class="`h-${h}`"
+            @pointerdown="onHandleDown($event, h)" />
+          <span class="size-tag" :class="{ outside: !!r && r.y < 34 * dpr }">{{ sizeText }}</span>
         </div>
       </template>
 
-      <!-- 紧凑选区操作条：贴近选区，非弹窗 -->
-      <div v-if="r && r.width > 4 && r.height > 4" class="mini-bar" :style="rectCss(r)" @pointerdown.stop>
-        <button type="button" class="mini-x" title="取消选区 (Esc)" @click="clearSelection">✕</button>
-        <button type="button" class="mini-ok" title="进入标注 (Enter / 双击)" @click="enterAnnotate">标注 ✓</button>
+      <!-- 选区操作条：贴近选区，确认后进入标注 -->
+      <div v-if="hasSelection" class="mini-bar" :style="miniBarStyle" @pointerdown.stop>
+        <button type="button" class="mini-x" title="取消选区重新框选" @click="clearSelection">✕</button>
+        <button type="button" class="mini-ok" title="确定区域并进入标注 (Enter / 双击)" @click="enterAnnotate">确定并标注 ✓</button>
       </div>
 
-      <div class="hint" :style="{ left: `${frameLeft + frameDisplayW / 2}px`, top: `${frameTop + 12}px` }">
-        拖拽框选 · 单击窗口自动识别 · 双击 / Enter 标注 · Esc 取消
+      <div class="hint" :style="{ left: `${viewport.w / 2}px`, top: '12px' }">
+        拖拽框选区域 · 单击窗口自动识别 · 双击 / Enter 确定 · Esc 退出
       </div>
-      <div class="select-bar" :style="{ left: `${frameLeft + frameDisplayW / 2}px`, top: `${frameTop + frameDisplayH - 50}px` }" @pointerdown.stop>
+      <div class="select-bar" :style="{ left: `${viewport.w / 2}px`, top: `${viewport.h - 50}px` }"
+        @pointerdown.stop>
         <button type="button" :class="{ on: autoWindow }" @click="autoWindow = !autoWindow">
           窗口识别 {{ autoWindow ? '开' : '关' }}
         </button>
@@ -792,97 +755,61 @@ onBeforeUnmount(() => {
         <span class="sep" />
         <span class="dim">{{ sizeText }}</span>
         <span class="sep" />
-        <button type="button" @click="cancel">取消</button>
+        <button type="button" @click="cancel">退出截图</button>
       </div>
     </template>
 
-    <!-- 标注阶段：画布与原图严格对齐，所有标注直接画在选区上 -->
+    <!-- 标注阶段：选区原地不变，所有标注直接画在选区上 -->
     <template v-else>
-      <canvas
-        ref="canvasEl"
-        class="ann-canvas"
-        :style="{
-          left: `${frameLeft}px`,
-          top: `${frameTop}px`,
-          width: `${frameDisplayW}px`,
-          height: `${frameDisplayH}px`,
-        }"
-      />
-      <div
-        class="ann-hit"
-        :style="rectCss(r ?? { x: 0, y: 0, width: 0, height: 0 })"
-        @pointerdown="onAnnDown"
-        @pointermove="onAnnMove"
-        @pointerup="onAnnUp"
-        @pointercancel="onAnnUp"
-      >
-        <input
-          v-if="textInput"
-          ref="textInputEl"
-          v-model="textInput.value"
-          class="text-input"
-          type="text"
-          placeholder="输入文字后回车"
-          :style="{
+      <div class="sel-frame" :style="rectCss(r || EMPTY_RECT)" />
+      <div class="ann-hit" :style="rectCss(r || EMPTY_RECT)" @pointerdown="onAnnDown" @pointermove="onAnnMove"
+        @pointerup="onAnnUp" @pointercancel="onAnnUp">
+        <input v-if="textInput" ref="textInputEl" v-model="textInput.value" class="text-input" type="text"
+          placeholder="输入文字后回车" :style="{
             left: `${((textInput.x - (r?.x ?? 0)) / Math.max(1, r?.width ?? 1)) * 100}%`,
             top: `${((textInput.y - (r?.y ?? 0)) / Math.max(1, r?.height ?? 1)) * 100}%`,
             fontSize: `${fontSize / Math.max(0.1, dpr)}px`,
             color,
-          }"
-          @keydown.enter.prevent="commitText"
-          @keydown.esc.prevent="cancelText"
-          @pointerdown.stop
-        />
+          }" @keydown.enter.prevent="commitText" @keydown.esc.prevent="cancelText" @pointerdown.stop />
       </div>
 
-      <div class="ann-bar" :style="barStyle" @pointerdown.stop>
+      <div class="ann-bar" :style="annBarStyle" @pointerdown.stop>
         <div class="ann-row">
-          <button
-            v-for="t in TOOLS"
-            :key="t.id"
-            type="button"
-            class="tool-btn"
-            :class="{ active: tool === t.id }"
-            :title="`${t.label} (${t.key})：${t.hint}`"
-            @click="chooseTool(t.id)"
-          >{{ t.label }}</button>
+          <button v-for="t in TOOLS" :key="t.id" type="button" class="tool-btn" :class="{ active: tool === t.id }"
+            :title="`${t.label} (${t.key})：${t.hint}`" @click="chooseTool(t.id)">{{ t.label }}</button>
           <span class="sep" />
           <button type="button" :disabled="!undoStack.length" title="撤销 (Ctrl+Z)" @click="undo">撤销</button>
           <button type="button" :disabled="!redoStack.length" title="重做 (Ctrl+Shift+Z)" @click="redo">重做</button>
         </div>
         <div class="ann-row">
           <span class="row-label">颜色</span>
-          <span
-            v-for="c in COLORS"
-            :key="c"
-            class="swatch"
-            :class="{ active: color === c }"
-            :style="{ background: c }"
-            :title="c"
-            @click="setColor(c)"
-          />
-          <input class="custom-color" type="color" :value="color" title="自定义颜色" @change="setColor(($event.target as HTMLInputElement).value)" />
+          <span v-for="c in COLORS" :key="c" class="swatch" :class="{ active: color === c }"
+            :style="{ background: c }" :title="c" @click="setColor(c)" />
+          <input class="custom-color" type="color" :value="color" title="自定义颜色"
+            @change="setColor(($event.target as HTMLInputElement).value)" />
           <span class="sep" />
-          <button v-if="tool === 'number'" type="button" title="下一个序号起始值" @click="numStart = (numStart % 20) + 1">序号从 {{ numStart }}</button>
+          <button v-if="tool === 'number'" type="button" title="下一个序号起始值"
+            @click="numStart = (numStart % 20) + 1">序号从 {{ numStart }}</button>
           <button v-else type="button" @click="backToSelect">重选区域</button>
           <button type="button" @click="cancel">放弃</button>
           <button type="button" @click="finish('copy')">复制</button>
           <button type="button" @click="finish('pin')">钉图</button>
-          <button type="button" class="primary" :disabled="busy" @click="finish('save')">保存</button>
+          <button type="button" class="primary" :disabled="busy" @click="finish('save')">完成 ✓</button>
         </div>
-        <div class="ann-tip">{{ toolHint }} · 选中标注后点色块可换色 · Shift+Esc 退出截图</div>
+        <div class="ann-tip">{{ toolHint }} · 选中标注后点色块可换色 · Esc 退出截图</div>
       </div>
     </template>
 
     <div v-if="toast" class="toast ok">{{ toast }}</div>
-    <div v-if="error" class="toast">{{ error }}</div>
+    <div v-if="error" class="toast err">{{ error }}</div>
   </div>
 </template>
 
 <style>
-/* 覆盖层是独立透明 webview：清掉主窗全局不透明底色，透出桌面与遮罩 */
+/* 覆盖层是独立不透明全屏窗：清掉可能露出的底色，避免窗口边缘闪白 */
 html, body, #app {
-  background: transparent !important;
+  background: #000 !important;
+  overflow: hidden !important;
 }
 </style>
 
@@ -893,28 +820,46 @@ html, body, #app {
   overflow: hidden;
   cursor: crosshair;
   user-select: none;
-  background: transparent;
+  background: #000;
   touch-action: none;
 }
 .frame, .ann-canvas {
   position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   object-fit: fill;
   pointer-events: none;
+  z-index: 0;
 }
+.ann-canvas { z-index: 1; }
 .mask {
   position: absolute;
-  background: #000;
   pointer-events: none;
+  z-index: 2;
+}
+.mask.full {
+  inset: 0;
+  background: rgba(0, 0, 0, 0.38);
+}
+/* 选区镂空：box-shadow 铺满选区之外，选区内透出冻结帧原亮度 */
+.mask.cutout {
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);
+}
+.mask.cutout.annotating {
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.58);
 }
 .cross-x, .cross-y {
   position: absolute;
   pointer-events: none;
-  background: rgba(255, 255, 255, 0.32);
-  height: 1px;
+  z-index: 3;
+  background: rgba(255, 255, 255, 0.35);
 }
-.cross-y { width: 1px; }
+.cross-x { left: 0; right: 0; height: 1px; }
+.cross-y { top: 0; bottom: 0; width: 1px; }
 .win-highlight {
   position: absolute;
+  z-index: 3;
   border: 2px solid #4da3ff;
   background: rgba(77, 163, 255, 0.1);
   pointer-events: none;
@@ -933,12 +878,14 @@ html, body, #app {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.selection {
+.selection, .sel-frame {
   position: absolute;
   border: 1px solid #4da3ff;
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
   pointer-events: none;
+  z-index: 4;
 }
+.sel-frame { z-index: 4; }
 .handle {
   position: absolute;
   width: 10px;
@@ -972,24 +919,26 @@ html, body, #app {
 .size-tag.outside { top: auto; bottom: calc(100% + 6px); }
 .mini-bar {
   position: absolute;
+  z-index: 12;
   display: flex;
   gap: 4px;
-  margin: 8px 0 0 8px;
+  transform: translateX(-50%);
 }
 .mini-bar button {
-  height: 24px;
-  padding: 0 9px;
+  height: 26px;
+  padding: 0 10px;
   border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 5px;
-  background: rgba(18, 18, 22, 0.82);
+  background: rgba(18, 18, 22, 0.86);
   color: #e8e8ee;
   font-size: 11px;
   cursor: pointer;
   white-space: nowrap;
 }
-.mini-bar button.mini-ok { background: #2d8cf0; border-color: #2d8cf0; color: #fff; }
+.mini-bar button.mini-ok { background: #2d8cf0; border-color: #2d8cf0; color: #fff; font-weight: 600; }
 .hint, .select-bar, .ann-bar {
   position: absolute;
+  z-index: 12;
   transform: translateX(-50%);
   display: flex;
   align-items: center;
@@ -1007,6 +956,7 @@ html, body, #app {
   padding: 5px 12px;
   color: rgba(232, 232, 238, 0.78);
   font-size: 11px;
+  pointer-events: none;
 }
 .select-bar { padding: 5px 8px; }
 .select-bar button, .ann-bar button {
@@ -1033,8 +983,9 @@ html, body, #app {
   gap: 4px;
   padding: 6px 8px;
   cursor: default;
+  max-width: calc(100vw - 16px);
 }
-.ann-row { display: flex; align-items: center; gap: 4px; }
+.ann-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .row-label { font-size: 11px; color: rgba(232, 232, 238, 0.65); padding: 0 2px; }
 .swatch {
   width: 14px;
@@ -1049,6 +1000,7 @@ html, body, #app {
 .ann-tip { font-size: 10px; color: rgba(232, 232, 238, 0.55); padding: 1px 2px 0; }
 .ann-hit {
   position: absolute;
+  z-index: 5;
   cursor: crosshair;
 }
 .ann-hit:has(.text-input) { cursor: text; }
@@ -1066,13 +1018,26 @@ html, body, #app {
 .toast {
   position: absolute;
   left: 50%;
-  bottom: 20px;
+  z-index: 20;
   transform: translateX(-50%);
   padding: 7px 14px;
   border-radius: 6px;
-  background: #b42318;
   color: #fff;
   font-size: 12px;
+  pointer-events: none;
+  white-space: nowrap;
 }
-.toast.ok { background: #1f7a4c; }
+.toast.ok {
+  bottom: 20px;
+  background: #1f7a4c;
+}
+.toast.err {
+  top: 50%;
+  transform: translate(-50%, -50%);
+  background: #b42318;
+  max-width: min(620px, 84vw);
+  white-space: normal;
+  text-align: center;
+  line-height: 1.5;
+}
 </style>
