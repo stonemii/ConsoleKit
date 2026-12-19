@@ -542,6 +542,18 @@ fn shell_overlay_show(
     Ok(label)
 }
 
+/// 把键盘焦点真正下发到 webview 内容本身。
+///
+/// 关键坑：Tauri 的 `WebviewWindow::set_focus` 只聚焦顶层窗口；wry 对创建时 `visible(false)`
+/// 的窗口不会执行 `makeFirstResponder(WKWebView)`（macOS）/ `MoveFocus`（Windows），结果窗口
+/// 虽然显示在最前面，页面却收不到 Esc/Enter 等键盘事件。必须单独聚焦 webview。
+fn focus_overlay_webview(app: &tauri::AppHandle, label: &str) {
+    if let Some(win) = app.get_webview_window(label) {
+        // WebviewWindow 实现 AsRef<Webview>，调的是 Webview::set_focus（不是窗口的 set_focus）
+        let _ = win.as_ref().set_focus();
+    }
+}
+
 /// 覆盖层页面把冻结帧铺好并完成首帧渲染后调用：显示窗口、激活应用并聚焦，开始接收鼠标/键盘
 #[tauri::command]
 fn shell_overlay_ready(
@@ -555,6 +567,8 @@ fn shell_overlay_ready(
         macos_activate_overlay(&window);
     }
     window.set_focus().map_err(|e| format!("聚焦覆盖层失败: {e}"))?;
+    // 窗口聚焦 ≠ webview 拿到第一响应者，必须再显式聚焦 webview（否则 Esc 无效）
+    focus_overlay_webview(window.app_handle(), window.label());
     Ok(())
 }
 
@@ -576,8 +590,12 @@ fn shell_overlay_finish(
     payload: serde_json::Value,
 ) -> Result<(), String> {
     finished.0.lock().insert(window.label().to_string(), true);
-    app.emit("ck:screenshot:done", payload)
-        .map_err(|e| format!("通知截图结果失败: {e}"))
+    let res = app
+        .emit("ck:screenshot:done", payload)
+        .map_err(|e| format!("通知截图结果失败: {e}"));
+    // 兜底关闭覆盖层：即使页面侧 windowClose 失败，Esc 取消 / 完成截图也一定能退出
+    let _ = window.close();
+    res
 }
 
 /// 保存文本到用户选定路径（书签导出用；模块拿不到 AppHandle，所以放壳层）
@@ -666,6 +684,12 @@ fn main() {
                 }
             }
             let label = window.label().to_string();
+            // 覆盖层窗口每次获得系统焦点时都把键盘焦点同步到 webview（切换应用回来、延迟激活等场景）
+            if let tauri::WindowEvent::Focused(true) = event {
+                if label.starts_with("shot_overlay_") {
+                    focus_overlay_webview(window.app_handle(), &label);
+                }
+            }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 if label.starts_with("pin_") {
                     if let Some(pins) = window.try_state::<PinImages>() {
