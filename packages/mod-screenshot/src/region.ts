@@ -134,14 +134,20 @@ export function detectContentRegion(
   const rx = longestRun(colHits, colMin, 2)
   if (!ry || !rx) return null
 
-  // 3. 外扩留白并映射回原图坐标
+  // 3. 外扩留白并映射回原图坐标，确保矩形完整落在帧内（内容贴边时不会越界）
+  const frameW = Math.max(1, Math.round(w * scaleX))
+  const frameH = Math.max(1, Math.round(h * scaleY))
   const padX = Math.max(2, Math.round(3 * scaleX))
   const padY = Math.max(2, Math.round(3 * scaleY))
+  const x0 = Math.max(0, Math.round(rx[0] * scaleX) - padX)
+  const y0 = Math.max(0, Math.round(ry[0] * scaleY) - padY)
+  const x1 = Math.min(frameW, Math.round((rx[1] + 1) * scaleX) + padX)
+  const y1 = Math.min(frameH, Math.round((ry[1] + 1) * scaleY) + padY)
   return {
-    x: Math.max(0, Math.round(rx[0] * scaleX) - padX),
-    y: Math.max(0, Math.round(ry[0] * scaleY) - padY),
-    width: Math.round((rx[1] - rx[0] + 1) * scaleX) + padX * 2,
-    height: Math.round((ry[1] - ry[0] + 1) * scaleY) + padY * 2,
+    x: x0,
+    y: y0,
+    width: Math.max(1, x1 - x0),
+    height: Math.max(1, y1 - y0),
   }
 }
 

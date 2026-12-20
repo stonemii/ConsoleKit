@@ -105,4 +105,14 @@ describe('智能识别内容区域', () => {
     const img = fakeImage(64, 64, () => [20, 20, 20])
     expect(detectContentRegion(img)).toBeNull()
   })
+
+  it('内容贴近边缘且放大倍率非整数时仍不越出帧外', () => {
+    const img = fakeImage(40, 40, (x, y) =>
+      x >= 3 && x <= 36 && y >= 3 && y <= 36 ? [30, 40, 200] : [255, 255, 255]
+    )
+    const rect = detectContentRegion(img, 2.5, 2.5)
+    expect(rect).not.toBeNull()
+    expect(rect!.x + rect!.width).toBeLessThanOrEqual(Math.round(40 * 2.5))
+    expect(rect!.y + rect!.height).toBeLessThanOrEqual(Math.round(40 * 2.5))
+  })
 })

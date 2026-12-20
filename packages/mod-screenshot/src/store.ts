@@ -39,6 +39,12 @@ interface CapturePayload {
   dataUrl: string
 }
 
+export interface ShotDetailPayload extends CapturePayload {
+  baseDataUrl?: string
+  annotations?: unknown[] | null
+  crop?: { x: number; y: number; w: number; h: number } | null
+}
+
 export interface DetectedWindow {
   title: string
   appName: string
@@ -132,13 +138,19 @@ export const useScreenshotStore = defineStore('screenshot', {
       return res
     },
 
-    async get(id: string): Promise<CapturePayload> {
-      return await ipc<CapturePayload>('screenshot', 'get', { id })
+    async get(id: string): Promise<ShotDetailPayload> {
+      return await ipc<ShotDetailPayload>('screenshot', 'get', { id })
     },
 
-    /** 保存标注结果（覆盖同一条记录） */
-    async saveEdit(id: string, dataUrl: string, name?: string): Promise<ShotItem> {
-      const res = await ipc<{ item: ShotItem }>('screenshot', 'save', { id, dataUrl, name })
+    /** 保存标注结果（覆盖同一条记录，同时持久化矢量标注底稿以支持二次编辑） */
+    async saveEdit(
+      id: string,
+      dataUrl: string,
+      name?: string,
+      annotations?: unknown[],
+      crop?: { x: number; y: number; w: number; h: number }
+    ): Promise<ShotItem> {
+      const res = await ipc<{ item: ShotItem }>('screenshot', 'save', { id, dataUrl, name, annotations, crop })
       await this.load()
       return res.item
     },

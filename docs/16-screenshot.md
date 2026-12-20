@@ -1,4 +1,4 @@
-# 截图模块（v0.3.65）
+# 截图模块（v0.3.66）
 
 第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建**冻结画面全屏覆盖层** / 钉图浮窗。
 
@@ -56,7 +56,7 @@
 
 ## 其它能力
 
-- **历史页标注编辑器**：对已存历史截图或导入图片仍可在主窗内打开 `ShotEditor`（含裁剪、另存为新图、导出 PNG 等），与覆盖层共用 `annotation.ts` 绘制内核。
+- **历史页标注编辑器**：对已存历史截图或导入图片仍可在主窗内打开 `ShotEditor`（含裁剪、另存为新图、导出 PNG 等），与覆盖层共用 `annotation.ts` 绘制内核。保存时同步持久化矢量标注底稿，重新打开可继续编辑已放置的文字/序号/箭头/框选/马赛克/画笔，而非只能重画。
 - **导入**：本机 PNG/JPG/WebP/BMP（Rust 统一重编码为 PNG 入库）。
 - **按日期管理**：左侧「全部 / 今天 / 已钉图 / 具体日期」筛选 + 关键词搜索；历史按 `YYYY-MM-DD` 分组，缩略图分批懒加载，支持标注、钉图、重命名、打开所在位置、删除。
 - **钉图**：壳层创建 `always_on_top` 无边框可拖拽浮窗（可同时钉多张），悬浮工具条提供缩放、透明度、关闭；关闭或窗口销毁时释放内存中的 PNG。
@@ -65,26 +65,40 @@
 
 ```text
 <data_dir>/
-  consolekit.db                 # shot_items 表（元数据）
+  consolekit.db                 # shot_items 表（元数据 + 矢量标注底稿）
   screenshots/
-    2026-12-18/<id>.png         # 按日期归档的图片本体
+    2026-12-18/<id>.png         # 按日期归档的最终 PNG（历史/钉图使用）
+    2026-12-18/<id>.base.png    # 不可变底图（二次编辑时还原，非破坏性）
 ```
 
-表前缀 `shot_`，迁移 v1：`shot_items(id, name, day, width, height, rel_path, bytes, created_at, updated_at, pinned, source)`，索引 `(day, created_at DESC)`。选区会话只在内存中暂存，退出即释放。
+表前缀 `shot_`，迁移 v1：`shot_items(id, name, day, width, height, rel_path, bytes, created_at, updated_at, pinned, source)`，索引 `(day, created_at DESC)`；迁移 v2 追加 `base_rel_path / anns_json / crop_json` 三列，保存矢量标注与裁剪框（对齐 Flameshot / ShareX 的矢量项场景做法）。选区会话只在内存中暂存，退出即释放。
+
+## 对齐业界的健壮性修复
+
+| 修复 | 业界对照 | 做法 |
+| --- | --- | --- |
+| 会话生命周期 | 截图失败不应作废当前帧 | `commit` 仅在入库成功后释放会话，失败可原地重试；`prepare` 只淘汰 10 分钟以上残留会话，不清空并发会话 |
+| 非破坏性编辑 | Flameshot `QGraphicsItem` / ShareX `ShapeManager` | 保存不可变 `.base.png` + 矢量 `anns_json` / `crop_json`，`get` 一并返回 `baseDataUrl / annotations / crop`，编辑器恢复场景后可继续修改 |
+| 马赛克合成 | Snipaste / ShareX 遮蔽原图像素 | `drawAnnotations` 额外缓存「未标注底图」作为马赛克取源，后加马赛克不会糊掉先画的文字/箭头 |
+| 窗口 z 序 | Windows `EnumWindows` 与 macOS `CGWindowList` 顺序相反 | Rust 按平台归一化 `normalize_window_z` 为「值小在上层」，前端 `findWindowAt` 无需分支 |
+| 空白截屏判定 | 纯黑壁纸 / 屏保是合法画面 | `is_blank` 同时看 alpha 与 RGB，仅全透明/全零判未授权，不再误报纯黑 |
+| 文件与元数据一致性 | 失败不留孤儿文件 | `save` 写临时文件 → DB 成功 → 原子替换；`delete` 先删文件再删 DB；路径只接受本模块生成的 `<day>/<id>.png` / `.base.png` |
+| 覆盖层输入 | 原生事件循环接管 Esc / 修饰键 | 根元素处理 `pointercancel`；工具快捷键忽略 `meta/ctrl/alt`，序号起始值切换即时生效；钉图失败降级为「已保存」并提示，不让截图作废 |
+| 缓存与统计 | 保存后立即看到新结果 | 编辑器保存后清对应缩略图并重载；工具栏张数与字节均取筛选后集合 |
 
 ## IPC 命令
 
 | 命令 | 参数 | 返回 |
 | --- | --- | --- |
 | `screenshot__prepare` | `display?` | `{ sessionId, dataUrl, width, height, monitor, desktop, geometry, windows }` |
-| `screenshot__commit` | `sessionId, rect, annotatedDataUrl?` | `{ item, dataUrl }` |
+| `screenshot__commit` | `sessionId, rect, annotatedDataUrl?, annotations?, crop?` | `{ item, dataUrl }` |
 | `screenshot__cancel` | `sessionId` | `{ ok }` |
 | `screenshot__capture` | `display?` | `{ item, dataUrl }`（全屏直抓，兼容/自检用） |
 | `screenshot__import` | `dataUrl, name?` | `{ item, dataUrl }` |
 | `screenshot__import_file` | `path, name?` | `{ item, dataUrl }` |
 | `screenshot__list` | `day?` | `{ items, days, total, bytes }` |
-| `screenshot__get` | `id` | `{ item, dataUrl }` |
-| `screenshot__save` | `id, dataUrl, name?` | `{ item }` |
+| `screenshot__get` | `id` | `{ item, dataUrl, baseDataUrl, annotations, crop }` |
+| `screenshot__save` | `id, dataUrl, name?, annotations?, crop?` | `{ item }` |
 | `screenshot__rename` | `id, name` | `{ item }` |
 | `screenshot__pin_state` | `id, pinned` | `{ item }` |
 | `screenshot__delete` | `id` | `{ id }` |

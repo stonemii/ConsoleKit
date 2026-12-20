@@ -30,6 +30,8 @@ import { useScreenshotStore, type ShotItem } from '../store'
 const props = defineProps<{
   dataUrl: string
   item: ShotItem | null
+  initialAnnotations?: Annotation[] | null
+  initialCrop?: Rect | null
 }>()
 
 const emit = defineEmits<{
@@ -330,7 +332,13 @@ async function save() {
   try {
     const png = currentPng()
     const store = useScreenshotStore()
-    const updated = await store.saveEdit(props.item.id, png, name.value.trim() || props.item.name)
+    const updated = await store.saveEdit(
+      props.item.id,
+      png,
+      name.value.trim() || props.item.name,
+      anns.value,
+      crop.value
+    )
     emit('saved', updated)
     notice.value = '已保存到历史'
     setTimeout(() => (notice.value = ''), 2000)
@@ -431,8 +439,14 @@ async function loadBase() {
     img.src = props.dataUrl
   })
   base.value = img
-  crop.value = { x: 0, y: 0, w: img.naturalWidth, h: img.naturalHeight }
-  anns.value = []
+  const w = img.naturalWidth
+  const h = img.naturalHeight
+  const savedCrop = props.initialCrop
+  crop.value = savedCrop && savedCrop.w > 0 && savedCrop.h > 0
+    ? clampCrop(savedCrop, w, h)
+    : { x: 0, y: 0, w, h }
+  // 恢复上次保存的矢量标注，实现非破坏性二次编辑
+  anns.value = Array.isArray(props.initialAnnotations) ? props.initialAnnotations : []
   undoStack.value = []
   redoStack.value = []
   selectedId.value = null

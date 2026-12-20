@@ -29,6 +29,7 @@ import {
   exportAnnotated,
   hitTest,
   nextAnnId,
+  shiftAnnotation,
   type Annotation,
   type BrushAnn,
   type ToolId,
@@ -422,6 +423,12 @@ function chooseTool(id: ToolId) {
   render()
 }
 
+/** 切换序号起始值时同步更新下一个待放序号，标注中途也立即生效 */
+function cycleNumberStart() {
+  numStart.value = (numStart.value % 20) + 1
+  nextNumber = numStart.value
+}
+
 function setColor(c: string) {
   color.value = c
   const a = anns.value.find((v) => v.id === selectedId.value)
@@ -576,29 +583,35 @@ async function finish(mode: 'save' | 'copy' | 'pin') {
   busy.value = true
   error.value = ''
   try {
-    const png = exportAnnotated(imgEl.value, anns.value, {
-      x: rect.value.x,
-      y: rect.value.y,
-      w: rect.value.width,
-      h: rect.value.height,
-    })
+    const q = rect.value
+    const crop = { x: 0, y: 0, w: Math.max(1, Math.round(q.width)), h: Math.max(1, Math.round(q.height)) }
+    const png = exportAnnotated(imgEl.value, anns.value, { x: q.x, y: q.y, w: q.width, h: q.height })
+    // 矢量标注换算成输出 PNG 坐标持久化，供历史截图二次编辑（非破坏性）
+    const annotations = anns.value.map((a) => shiftAnnotation(a, -q.x, -q.y))
     // 先完成复制：失败时留在覆盖层提示，避免「界面已关闭但没复制成功」
     if (mode === 'copy') await copyToClipboard(png)
     const res = await ipc<{ item: { id: string; name: string; width: number; height: number }; dataUrl: string }>(
       'screenshot',
       'commit',
-      { sessionId, rect: rect.value, annotatedDataUrl: png }
+      { sessionId, rect: q, annotatedDataUrl: png, annotations, crop }
     )
+    let pinError = ''
     if (mode === 'pin') {
-      await shellPinShow(res.item.name, png, res.item.width, res.item.height)
-      await ipc('screenshot', 'pin_state', { id: res.item.id, pinned: true })
+      try {
+        await shellPinShow(res.item.name, png, res.item.width, res.item.height)
+        await ipc('screenshot', 'pin_state', { id: res.item.id, pinned: true })
+      } catch (e) {
+        // 截图已入库，钉图失败不能让整张截图作废或卡死在覆盖层
+        pinError = String((e as { message?: string })?.message ?? e)
+      }
     }
     await shellOverlayFinish({
       sessionId,
       cancelled: false,
       item: res.item,
       dataUrl: png,
-      pin: mode === 'pin',
+      pin: mode === 'pin' && !pinError,
+      pinError,
       copy: mode === 'copy',
     })
     closing = true
@@ -640,6 +653,8 @@ function onKey(e: KeyboardEvent) {
     else undo()
     return
   }
+  // 组合键交给系统 / 浏览器（⌘A、⌘R、⌘T 等），不误切标注工具
+  if (e.metaKey || e.ctrlKey || e.altKey) return
   if (phase.value === 'select') {
     if (e.key === 'Enter' && hasSelection.value) {
       e.preventDefault()
@@ -707,7 +722,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="root" class="overlay-root" @pointerdown="onPointerDown" @pointermove="onPointerMove"
-    @pointerup="onPointerUp" @dblclick="onDblClick">
+    @pointerup="onPointerUp" @pointercancel="onPointerUp" @dblclick="onDblClick">
     <!-- 冻结帧：1:1 铺满覆盖窗，与刚才看到的桌面完全一致 -->
     <img ref="imgEl" class="frame" :src="dataUrl" alt="" draggable="false" />
 
@@ -791,7 +806,7 @@ onBeforeUnmount(() => {
             @change="setColor(($event.target as HTMLInputElement).value)" />
           <span class="sep" />
           <button v-if="tool === 'number'" type="button" title="下一个序号起始值"
-            @click="numStart = (numStart % 20) + 1">序号从 {{ numStart }}</button>
+            @click="cycleNumberStart">序号从 {{ numStart }}</button>
           <button v-else type="button" @click="backToSelect">重选区域</button>
           <button type="button" @click="cancel">放弃</button>
           <button type="button" @click="finish('copy')">复制</button>

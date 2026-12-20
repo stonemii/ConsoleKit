@@ -42,9 +42,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use xcap::image::{ImageFormat, RgbaImage};
 
-const MIGRATIONS: &[(i64, &str)] = &[(
-    1,
-    r#"
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        1,
+        r#"
     CREATE TABLE IF NOT EXISTS shot_items (
         id          TEXT PRIMARY KEY,
         name        TEXT NOT NULL,
@@ -60,7 +61,18 @@ const MIGRATIONS: &[(i64, &str)] = &[(
     );
     CREATE INDEX IF NOT EXISTS idx_shot_items_day ON shot_items(day, created_at DESC);
     "#,
-)];
+    ),
+    // 非破坏性矢量标注底稿：底图 PNG + 矢量标注 JSON + 裁剪框 JSON，
+    // 使历史截图可像 Flameshot / ShareX 一样二次编辑，而不是每次把标注烘焙进 PNG。
+    (
+        2,
+        r#"
+    ALTER TABLE shot_items ADD COLUMN base_rel_path TEXT;
+    ALTER TABLE shot_items ADD COLUMN anns_json TEXT;
+    ALTER TABLE shot_items ADD COLUMN crop_json TEXT;
+    "#,
+    ),
+];
 
 /// 前端展示的一条截图记录
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +90,9 @@ pub struct ShotItem {
     pub updated_at: i64,
     pub pinned: bool,
     pub source: String,
+    pub base_rel_path: Option<String>,
+    pub anns_json: Option<String>,
+    pub crop_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,6 +142,18 @@ struct FrameTransform {
 /// 一次选区截图会话：冻结帧仅在内存中暂存，确认时按矩形裁剪
 struct OverlaySession {
     img: RgbaImage,
+    created_at: i64,
+}
+
+/// 新入库截图的构造参数（capture / import / commit 共用）
+struct NewShot {
+    png: Vec<u8>,
+    w: u32,
+    h: u32,
+    name: Option<String>,
+    source: &'static str,
+    anns_json: Option<String>,
+    crop_json: Option<String>,
 }
 
 pub struct ScreenshotModule {
@@ -185,16 +212,39 @@ impl ScreenshotModule {
         format!("{:x}{:x}{:x}", Self::now_ms(), std::process::id(), n)
     }
 
-    /// 保存 PNG 到 `dir/<day>/<id>.png`，返回相对路径与绝对路径
-    fn write_png(&self, day: &str, id: &str, png: &[u8]) -> Result<(String, PathBuf), KernelError> {
+    /// 保存 PNG 到 `dir/<day>/<name>`，返回相对路径与绝对路径
+    fn write_png_named(&self, day: &str, filename: &str, png: &[u8]) -> Result<(String, PathBuf), KernelError> {
         let day_dir = self.dir.join(day);
         std::fs::create_dir_all(&day_dir)
             .map_err(|e| KernelError::Module(format!("创建截图目录失败: {e}")))?;
-        let rel = format!("{day}/{id}.png");
-        let abs = day_dir.join(format!("{id}.png"));
+        let rel = format!("{day}/{filename}");
+        let abs = day_dir.join(filename);
         std::fs::write(&abs, png)
             .map_err(|e| KernelError::Module(format!("写入截图失败: {e}")))?;
         Ok((rel, abs))
+    }
+
+    fn write_png(&self, day: &str, id: &str, png: &[u8]) -> Result<(String, PathBuf), KernelError> {
+        self.write_png_named(day, &format!("{id}.png"), png)
+    }
+
+    /// 只接受本模块生成的 `<day>/<id>.png` 或 `<day>/<id>.base.png`，防止 DB 被外部篡改后路径穿越
+    fn checked_rel(&self, item: &ShotItem, rel: &str) -> Result<PathBuf, KernelError> {
+        let valid_day = item.day.len() == 10
+            && item.day.as_bytes()[4] == b'-'
+            && item.day.as_bytes()[7] == b'-'
+            && item.day.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+        let valid_id = !item.id.is_empty() && item.id.bytes().all(|b| b.is_ascii_hexdigit());
+        let is_export = rel == format!("{}/{}.png", item.day, item.id);
+        let is_base = rel == format!("{}/{}.base.png", item.day, item.id);
+        if !valid_day || !valid_id || !(is_export || is_base) {
+            return Err(KernelError::Module("截图记录路径异常，已拒绝访问".into()));
+        }
+        Ok(self.dir.join(rel))
+    }
+
+    fn normalized_path(&self, rel: &str) -> String {
+        self.dir.join(rel).to_string_lossy().to_string()
     }
 
     /// 把 xcap 抓到的 RGBA 图像编码为 PNG 字节
@@ -228,7 +278,6 @@ impl ScreenshotModule {
 
     fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShotItem> {
         let rel: String = row.get(5)?;
-        let path = PathBuf::from(&rel);
         Ok(ShotItem {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -236,17 +285,20 @@ impl ScreenshotModule {
             width: row.get(3)?,
             height: row.get(4)?,
             bytes: row.get::<_, i64>(6)? as u64,
-            path: path.to_string_lossy().to_string(),
+            path: rel.clone(),
             rel_path: rel,
             created_at: row.get(7)?,
             updated_at: row.get(8)?,
             pinned: row.get::<_, i64>(9)? != 0,
             source: row.get(10)?,
+            base_rel_path: row.get(11)?,
+            anns_json: row.get(12)?,
+            crop_json: row.get(13)?,
         })
     }
 
     const SELECT_COLS: &'static str =
-        "id, name, day, width, height, rel_path, bytes, created_at, updated_at, pinned, source";
+        "id, name, day, width, height, rel_path, bytes, created_at, updated_at, pinned, source, base_rel_path, anns_json, crop_json";
 
     fn get_item(&self, id: &str) -> Result<Option<ShotItem>, KernelError> {
         self.db.with_conn(|conn| {
@@ -255,14 +307,20 @@ impl ScreenshotModule {
                 .optional()
                 .map_err(|e| KernelError::Db(e.to_string()))
         })
+        .map(|opt| {
+            opt.map(|mut it| {
+                it.path = self.normalized_path(&it.rel_path);
+                it
+            })
+        })
     }
 
     fn insert_item(&self, item: &ShotItem) -> Result<(), KernelError> {
         self.db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO shot_items
-                 (id, name, day, width, height, rel_path, bytes, created_at, updated_at, pinned, source)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 (id, name, day, width, height, rel_path, bytes, created_at, updated_at, pinned, source, base_rel_path, anns_json, crop_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     item.id,
                     item.name,
@@ -275,6 +333,9 @@ impl ScreenshotModule {
                     item.updated_at,
                     if item.pinned { 1 } else { 0 },
                     item.source,
+                    item.base_rel_path,
+                    item.anns_json,
+                    item.crop_json,
                 ],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -283,7 +344,8 @@ impl ScreenshotModule {
     }
 
     /// 前端数据Url → 新记录（capture / import 共用）
-    fn create_from_png(&self, png: Vec<u8>, w: u32, h: u32, name: Option<String>, source: &str) -> Result<Value, KernelError> {
+    fn create_from_png(&self, input: NewShot) -> Result<Value, KernelError> {
+        let NewShot { png, w, h, name, source, anns_json, crop_json } = input;
         let id = Self::new_id();
         let day = Self::today();
         let (rel_path, abs) = self.write_png(&day, &id, &png)?;
@@ -296,15 +358,25 @@ impl ScreenshotModule {
             width: w,
             height: h,
             bytes: png.len() as u64,
-            rel_path,
+            rel_path: rel_path.clone(),
             path: abs.to_string_lossy().to_string(),
             created_at: created,
             updated_at: created,
             pinned: false,
             source: source.into(),
+            base_rel_path: Some(rel_path),
+            anns_json,
+            crop_json,
         };
         self.insert_item(&item)?;
         Ok(json!({ "item": item, "dataUrl": format!("data:image/png;base64,{}", B64.encode(&png)) }))
+    }
+
+    /// 将前端传入的矢量标注/裁剪框序列化为 JSON 文本列（null 视为无）
+    fn json_col(args: &Value, key: &str) -> Option<String> {
+        args.get(key)
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::to_string(v).ok())
     }
 
     /// 抓取目标显示器的冻结帧，并一并返回该显示器的原生几何与 DPI 缩放。
@@ -387,7 +459,7 @@ impl ScreenshotModule {
         let grabbed = Self::grab_monitor(want_display)?;
         let (w, h) = (grabbed.img.width(), grabbed.img.height());
         let png = Self::encode_png(&grabbed.img)?;
-        self.create_from_png(png, w, h, None, "capture")
+        self.create_from_png(NewShot { png, w, h, name: None, source: "capture", anns_json: None, crop_json: None })
     }
 
     /// 第一步：抓冻结帧并枚举可见窗口，暂存会话（不入库），交给全屏覆盖层选区
@@ -431,20 +503,22 @@ impl ScreenshotModule {
                     y,
                     width: cw,
                     height: ch,
-                    z: win.z().unwrap_or(0),
+                    z: normalize_window_z(win.z().unwrap_or(0)),
                     focused: win.is_focused().unwrap_or(false),
                 });
             }
         }
-        // z 值小的在上层（macOS CGWindowList 顺序），前端命中时按面积小的优先
+        // 归一化为「z 值小的在上层」，前端命中时按面积小的优先
         windows.sort_by_key(|v| v.z);
 
         let session_id = Self::new_id();
         let data_url = format!("data:image/png;base64,{}", B64.encode(&Self::encode_png(&img)?));
+        let now = Self::now_ms();
         {
             let mut map = self.sessions.lock();
-            map.clear(); // 同一时刻只允许一个选区会话
-            map.insert(session_id.clone(), OverlaySession { img });
+            // 只淘汰超过 10 分钟的残留会话，不清空可能并发存在的其他会话
+            map.retain(|_, s| now.saturating_sub(s.created_at) < 10 * 60 * 1000);
+            map.insert(session_id.clone(), OverlaySession { img, created_at: now });
         }
         let (dx, dy, dw, dh) = Self::desktop_bounds();
         Ok(json!({
@@ -477,22 +551,29 @@ impl ScreenshotModule {
             .get("sessionId")
             .and_then(Value::as_str)
             .ok_or_else(|| KernelError::Module("缺少 sessionId".into()))?;
-        let session = self
+        // 仅在整条链路成功后释放会话：失败时用户仍可重试完成，不必重截
+        let img = self
             .sessions
             .lock()
-            .remove(session_id)
+            .get(session_id)
+            .map(|s| s.img.clone())
             .ok_or_else(|| KernelError::Module("截图会话已过期，请重新截图".into()))?;
-        if let Some(data) = args.get("annotatedDataUrl").and_then(Value::as_str) {
+        let anns_json = Self::json_col(&args, "annotations");
+        let crop_json = Self::json_col(&args, "crop");
+        let res = if let Some(data) = args.get("annotatedDataUrl").and_then(Value::as_str) {
             let (png, w, h) = Self::decode_png(data)?;
-            return self.create_from_png(png, w, h, None, "capture");
-        }
-        let rect = args
-            .get("rect")
-            .ok_or_else(|| KernelError::Module("缺少选区矩形".into()))?;
-        let (x, y, w, h) = Self::parse_rect(rect, session.img.width(), session.img.height())?;
-        let cropped = crop_rect(&session.img, x, y, w, h)?;
-        let png = Self::encode_png(&cropped)?;
-        self.create_from_png(png, w, h, None, "capture")
+            self.create_from_png(NewShot { png, w, h, name: None, source: "capture", anns_json, crop_json })?
+        } else {
+            let rect = args
+                .get("rect")
+                .ok_or_else(|| KernelError::Module("缺少选区矩形".into()))?;
+            let (x, y, w, h) = Self::parse_rect(rect, img.width(), img.height())?;
+            let cropped = crop_rect(&img, x, y, w, h)?;
+            let png = Self::encode_png(&cropped)?;
+            self.create_from_png(NewShot { png, w, h, name: None, source: "capture", anns_json, crop_json })?
+        };
+        self.sessions.lock().remove(session_id);
+        Ok(res)
     }
 
     /// 取消选区：释放会话，不产生历史记录
@@ -538,7 +619,7 @@ impl ScreenshotModule {
             .ok_or_else(|| KernelError::Module("缺少 dataUrl".into()))?;
         let name = args.get("name").and_then(Value::as_str).map(str::to_string);
         let (png, w, h) = Self::decode_png(data)?;
-        self.create_from_png(png, w, h, name, "import")
+        self.create_from_png(NewShot { png, w, h, name, source: "import", anns_json: None, crop_json: None })
     }
 
     /// 从本机图片文件路径导入（系统文件选择器返回路径，统一重编码为 PNG 入库）
@@ -565,7 +646,7 @@ impl ScreenshotModule {
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
             });
-        self.create_from_png(buf.into_inner(), w, h, name, "import")
+        self.create_from_png(NewShot { png: buf.into_inner(), w, h, name, source: "import", anns_json: None, crop_json: None })
     }
 
     fn cmd_list(&self, args: Value) -> Result<Value, KernelError> {
@@ -584,6 +665,9 @@ impl ScreenshotModule {
                 if day.is_none_or(|d| d == it.day) {
                     out.push(it);
                 }
+            }
+            for it in &mut out {
+                it.path = self.normalized_path(&it.rel_path);
             }
             out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
             Ok::<_, KernelError>(out)
@@ -615,12 +699,30 @@ impl ScreenshotModule {
         let item = self
             .get_item(id)?
             .ok_or_else(|| KernelError::Module(format!("截图不存在: {id}")))?;
-        let abs = self.dir.join(&item.rel_path);
+        let abs = self.checked_rel(&item, &item.rel_path)?;
         let png = std::fs::read(&abs)
             .map_err(|e| KernelError::Module(format!("读取截图文件失败: {e}")))?;
+        let base_rel = item.base_rel_path.as_deref().unwrap_or(&item.rel_path);
+        let base_png = if base_rel == item.rel_path {
+            png.clone()
+        } else {
+            let base_abs = self.checked_rel(&item, base_rel)?;
+            std::fs::read(&base_abs)
+                .map_err(|e| KernelError::Module(format!("读取底图失败: {e}")))?
+        };
+        let parse_col = |s: &Option<String>| -> Value {
+            s.as_deref()
+                .and_then(|v| serde_json::from_str(v).ok())
+                .unwrap_or(Value::Null)
+        };
+        let annotations = parse_col(&item.anns_json);
+        let crop = parse_col(&item.crop_json);
         Ok(json!({
             "item": item,
             "dataUrl": format!("data:image/png;base64,{}", B64.encode(&png)),
+            "baseDataUrl": format!("data:image/png;base64,{}", B64.encode(&base_png)),
+            "annotations": annotations,
+            "crop": crop,
         }))
     }
 
@@ -637,17 +739,50 @@ impl ScreenshotModule {
             .get_item(id)?
             .ok_or_else(|| KernelError::Module(format!("截图不存在: {id}")))?;
         let (png, w, h) = Self::decode_png(data)?;
-        self.write_png(&item.day, &item.id, &png)?;
-        let name = args.get("name").and_then(Value::as_str).unwrap_or(&item.name);
+        let export_abs = self.checked_rel(&item, &item.rel_path)?;
+        // 首次保存时把当前图固化为不可变底图，此后每次编辑都基于原图 + 矢量标注
+        let base_rel = match item.base_rel_path.as_deref() {
+            Some(rel) => {
+                self.checked_rel(&item, rel)?;
+                rel.to_string()
+            }
+            None => {
+                let base_rel = format!("{}/{}.base.png", item.day, item.id);
+                let original = std::fs::read(&export_abs)
+                    .map_err(|e| KernelError::Module(format!("读取原始截图失败: {e}")))?;
+                self.write_png_named(&item.day, &format!("{}.base.png", item.id), &original)?;
+                base_rel
+            }
+        };
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&item.name)
+            .to_string();
+        // 先写临时文件，DB 成功后再原子替换，避免 DB 失败造成内容与元数据不一致
+        let tmp_name = format!("{}.png.tmp", item.id);
+        let (_, tmp_abs) = self.write_png_named(&item.day, &tmp_name, &png)?;
         let now = Self::now_ms();
-        self.db.with_conn(|conn| {
+        let anns_json = Self::json_col(&args, "annotations");
+        let crop_json = Self::json_col(&args, "crop");
+        let db_res = self.db.with_conn(|conn| {
             conn.execute(
-                "UPDATE shot_items SET name = ?2, width = ?3, height = ?4, bytes = ?5, updated_at = ?6 WHERE id = ?1",
-                params![id, name, w as i64, h as i64, png.len() as i64, now],
+                "UPDATE shot_items SET name = ?2, width = ?3, height = ?4, bytes = ?5, updated_at = ?6, base_rel_path = ?7, anns_json = ?8, crop_json = ?9 WHERE id = ?1",
+                params![id, name, w as i64, h as i64, png.len() as i64, now, base_rel, anns_json, crop_json],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(())
-        })?;
+        });
+        if let Err(e) = db_res {
+            let _ = std::fs::remove_file(&tmp_abs);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_abs, &export_abs) {
+            let _ = std::fs::remove_file(&tmp_abs);
+            return Err(KernelError::Module(format!("替换截图文件失败: {e}")));
+        }
         let updated = self
             .get_item(id)?
             .ok_or_else(|| KernelError::Module("更新后未找到截图".into()))?;
@@ -707,17 +842,30 @@ impl ScreenshotModule {
         let item = self
             .get_item(id)?
             .ok_or_else(|| KernelError::Module(format!("截图不存在: {id}")))?;
+        let export_abs = self.checked_rel(&item, &item.rel_path)?;
+        let base_abs = item
+            .base_rel_path
+            .as_deref()
+            .map(|rel| self.checked_rel(&item, rel))
+            .transpose()?;
+        // 先删文件再删 DB，失败即保留记录以便重试，避免产生孤儿 PNG
+        if export_abs.exists() {
+            std::fs::remove_file(&export_abs)
+                .map_err(|e| KernelError::Module(format!("删除截图文件失败: {e}")))?;
+        }
+        if let Some(abs) = base_abs {
+            if abs != export_abs && abs.exists() {
+                std::fs::remove_file(&abs)
+                    .map_err(|e| KernelError::Module(format!("删除底图文件失败: {e}")))?;
+            }
+        }
         self.db.with_conn(|conn| {
             conn.execute("DELETE FROM shot_items WHERE id = ?1", params![id])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(())
         })?;
-        let abs = self.dir.join(&item.rel_path);
-        if abs.exists() {
-            let _ = std::fs::remove_file(&abs);
-        }
         // 清掉可能空掉的日期目录
-        if let Some(parent) = abs.parent() {
+        if let Some(parent) = export_abs.parent() {
             if let Ok(mut entries) = std::fs::read_dir(parent) {
                 if entries.next().is_none() {
                     let _ = std::fs::remove_dir(parent);
@@ -766,14 +914,11 @@ impl DomainModule for ScreenshotModule {
 
     fn palette(&self, query: &str) -> Vec<PaletteItem> {
         let q = query.trim().to_lowercase();
-        if !q.is_empty() && !"截图screenshot".contains(&q) {
-            return Vec::new();
-        }
         let items = self
             .db
             .with_conn(|conn| {
                 let mut stmt = conn
-                    .prepare("SELECT id, name, day FROM shot_items ORDER BY created_at DESC LIMIT 6")
+                    .prepare("SELECT id, name, day FROM shot_items ORDER BY created_at DESC LIMIT 60")
                     .map_err(|e| KernelError::Db(e.to_string()))?;
                 let rows = stmt
                     .query_map([], |r| {
@@ -788,17 +933,23 @@ impl DomainModule for ScreenshotModule {
                 for r in rows.flatten() {
                     if q.is_empty() || r.1.to_lowercase().contains(&q) || r.2.contains(&q) {
                         out.push(r);
+                        if out.len() >= 6 {
+                            break;
+                        }
                     }
                 }
                 Ok::<_, KernelError>(out)
             })
             .unwrap_or_default();
-        let mut out = vec![PaletteItem {
-            id: "screenshot:new".into(),
-            kind: "action".into(),
-            title: "新建截图".into(),
-            subtitle: Some("截取屏幕并打开标注编辑器".into()),
-        }];
+        let mut out = Vec::new();
+        if q.is_empty() || "截图screenshot新建".contains(&q) {
+            out.push(PaletteItem {
+                id: "screenshot:new".into(),
+                kind: "action".into(),
+                title: "新建截图".into(),
+                subtitle: Some("冻结画面 → 框选区域 → 原地标注 → 保存并归档".into()),
+            });
+        }
         for (id, name, day) in items {
             out.push(PaletteItem {
                 id: format!("screenshot:{id}"),
@@ -861,16 +1012,37 @@ fn logical_display_size(frame_w: u32, frame_h: u32, dpi_x: f32, dpi_y: f32) -> (
     (frame_w as f64 / sx, frame_h as f64 / sy)
 }
 
+/// 把各平台窗口 z 序归一化为「值越小越靠上层」：
+/// Windows `EnumWindows` 自顶向下，z 越大越靠上；macOS `CGWindowList` z 越小越靠上。
+#[cfg(target_os = "windows")]
+fn normalize_window_z(z: i32) -> i32 {
+    i32::MAX.saturating_sub(z)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn normalize_window_z(z: i32) -> i32 {
+    z
+}
+
 fn is_blank(img: &RgbaImage) -> bool {
-    // 抽样即可：未授权时整帧都是透明/全零
-    let mut has_content = false;
+    // 未授权时 xcap 返回全透明 / 全零；纯黑但不透明的壁纸、屏保是合法画面，不可误报。
+    let mut has_opaque = false;
+    let mut has_rgb = false;
     for (i, p) in img.pixels().enumerate() {
-        if i % 16 == 0 && (p[0] != 0 || p[1] != 0 || p[2] != 0) {
-            has_content = true;
-            break;
+        if i % 16 != 0 {
+            continue;
+        }
+        if p[3] > 0 {
+            has_opaque = true;
+        }
+        if p[0] != 0 || p[1] != 0 || p[2] != 0 {
+            has_rgb = true;
+        }
+        if has_opaque && has_rgb {
+            return false;
         }
     }
-    !has_content
+    !(has_opaque || has_rgb)
 }
 
 #[cfg(test)]
@@ -952,7 +1124,7 @@ mod tests {
         let img = RgbaImage::from_fn(40, 30, |x, y| {
             xcap::image::Rgba([(x * 5) as u8, (y * 7) as u8, 120, 255])
         });
-        m.sessions.lock().insert("s1".into(), OverlaySession { img });
+        m.sessions.lock().insert("s1".into(), OverlaySession { img, created_at: ScreenshotModule::now_ms() });
         let res = m
             .cmd_commit(json!({ "sessionId": "s1", "rect": { "x": 5, "y": 5, "width": 20, "height": 15 } }))
             .unwrap();
@@ -966,6 +1138,7 @@ mod tests {
 
         m.sessions.lock().insert("s2".into(), OverlaySession {
             img: RgbaImage::from_pixel(8, 8, xcap::image::Rgba([1, 2, 3, 255])),
+            created_at: ScreenshotModule::now_ms(),
         });
         m.cmd_cancel(json!({ "sessionId": "s2" })).unwrap();
         assert!(m.sessions.lock().is_empty());
@@ -974,6 +1147,7 @@ mod tests {
         // 覆盖层内完成标注后直接提交最终 PNG，只产生一条历史且尺寸以标注图为准
         m.sessions.lock().insert("s3".into(), OverlaySession {
             img: RgbaImage::from_pixel(40, 30, xcap::image::Rgba([9, 9, 9, 255])),
+            created_at: ScreenshotModule::now_ms(),
         });
         let annotated = sample_png(17, 11);
         let res3 = m.cmd_commit(json!({
@@ -1009,11 +1183,108 @@ mod tests {
 
     #[test]
     fn blank_capture_is_detected() {
+        // 未授权截屏：整帧全透明 / 全零
+        assert!(is_blank(&RgbaImage::from_pixel(64, 64, xcap::image::Rgba([0, 0, 0, 0]))));
+        // 纯黑但不透明是合法壁纸 / 屏保，不应误报未授权
         let black = RgbaImage::from_pixel(64, 64, xcap::image::Rgba([0, 0, 0, 255]));
-        assert!(is_blank(&black));
+        assert!(!is_blank(&black));
         let content = sample_png(64, 64);
         let img = xcap::image::load_from_memory(&content).unwrap().to_rgba8();
         assert!(!is_blank(&img));
+    }
+
+    #[test]
+    fn palette_searches_by_name_and_day() {
+        let dir = std::env::temp_dir().join(format!("ck-shot-palette-{}", ScreenshotModule::now_ms()));
+        let db = Arc::new(KernelDb::open_in_memory().unwrap());
+        let m = ScreenshotModule::new(db.clone(), Arc::new(EventBus::new()), dir.clone());
+        m.migrate(&db).unwrap();
+        let png = sample_png(8, 8);
+        m.cmd_import(json!({
+            "dataUrl": format!("data:image/png;base64,{}", B64.encode(&png)),
+            "name": "潮汐分布图"
+        })).unwrap();
+        let hits = m.palette("潮汐");
+        assert!(hits.iter().any(|p| p.title == "潮汐分布图"), "按名称搜索应命中: {hits:?}");
+        assert_eq!(m.palette("潮汐").len(), 1, "不匹配的新建动作不应出现");
+        assert_eq!(m.palette("截图")[0].id, "screenshot:new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_destructive_vector_edit_roundtrip_and_path_guard() {
+        let dir = std::env::temp_dir().join(format!("ck-shot-vec-{}", ScreenshotModule::now_ms()));
+        let db = Arc::new(KernelDb::open_in_memory().unwrap());
+        let m = ScreenshotModule::new(db.clone(), Arc::new(EventBus::new()), dir.clone());
+        m.migrate(&db).unwrap();
+
+        let png = sample_png(16, 12);
+        let created = m.cmd_import(json!({ "dataUrl": format!("data:image/png;base64,{}", B64.encode(&png)), "name": "原图" })).unwrap();
+        let id = created["item"]["id"].as_str().unwrap().to_string();
+        assert!(created["item"]["path"].as_str().unwrap().starts_with(dir.to_str().unwrap()));
+
+        let anns = json!([{ "id": "a1", "type": "text", "x": 2, "y": 3, "text": "一", "fontSize": 12, "color": "#e5484d", "stroke": 2 }]);
+        let crop = json!({ "x": 0, "y": 0, "w": 16, "h": 12 });
+        let edited_png = sample_png(16, 12);
+        let saved = m.cmd_save(json!({
+            "id": id,
+            "dataUrl": format!("data:image/png;base64,{}", B64.encode(&edited_png)),
+            "annotations": anns,
+            "crop": crop,
+            "name": "  "
+        })).unwrap();
+        assert_eq!(saved["item"]["name"], "原图", "空白名称应沿用旧名");
+        let got = m.cmd_get(json!({ "id": id })).unwrap();
+        assert_eq!(got["annotations"], anns);
+        assert_eq!(got["crop"], crop);
+        assert!(got["baseDataUrl"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        let base_rel = saved["item"]["baseRelPath"].as_str().unwrap();
+        assert!(dir.join(base_rel).exists(), "底图应独立保留供二次编辑");
+
+        // 外部篡改 DB 路径时必须拒绝读取，而不是拼接路径穿越
+        db.with_conn(|conn| {
+            conn.execute("UPDATE shot_items SET rel_path = ?2 WHERE id = ?1", params![id, "../../etc/passwd"])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        }).unwrap();
+        assert!(m.cmd_get(json!({ "id": id })).is_err());
+        assert!(m.cmd_delete(json!({ "id": id })).is_err());
+        db.with_conn(|conn| {
+            conn.execute("UPDATE shot_items SET rel_path = ?2 WHERE id = ?1", params![id, format!("{}/{}.png", ScreenshotModule::today(), id)])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        }).unwrap();
+        m.cmd_delete(json!({ "id": id })).unwrap();
+        assert!(!dir.join(base_rel).exists(), "底图也应随之删除");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_failure_keeps_session_for_retry() {
+        let dir = std::env::temp_dir().join(format!("ck-shot-retry-{}", ScreenshotModule::now_ms()));
+        let db = Arc::new(KernelDb::open_in_memory().unwrap());
+        let m = ScreenshotModule::new(db.clone(), Arc::new(EventBus::new()), dir.clone());
+        m.migrate(&db).unwrap();
+        m.sessions.lock().insert("s1".into(), OverlaySession {
+            img: RgbaImage::from_pixel(8, 8, xcap::image::Rgba([1, 2, 3, 255])),
+            created_at: ScreenshotModule::now_ms(),
+        });
+        // 非法 annotatedDataUrl 导致失败，但会话不能丢
+        assert!(m.cmd_commit(json!({ "sessionId": "s1", "annotatedDataUrl": "not-a-png" })).is_err());
+        assert!(m.sessions.lock().contains_key("s1"));
+        let ok = m.cmd_commit(json!({ "sessionId": "s1", "rect": { "x": 0, "y": 0, "width": 4, "height": 4 } })).unwrap();
+        assert_eq!(ok["item"]["width"], 4);
+        assert!(!m.sessions.lock().contains_key("s1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_z_is_normalized_for_topmost_first() {
+        // Windows 原始 z 越大越靠上；其余平台 z 越小越靠上。归一化后统一为小在上。
+        #[cfg(target_os = "windows")]
+        assert!(normalize_window_z(100) < normalize_window_z(10));
+        #[cfg(not(target_os = "windows"))]
+        assert!(normalize_window_z(10) < normalize_window_z(100));
     }
 
     /// 真机截屏自检（需要屏幕录制权限）：cargo test -p ck-mod-screenshot -- --ignored

@@ -18,6 +18,7 @@ import {
   windowHide,
   windowShow,
 } from '@ck/kernel'
+import type { Annotation, Rect } from '../annotation'
 import { useScreenshotStore, type ShotItem } from '../store'
 import ShotEditor from './ShotEditor.vue'
 
@@ -30,7 +31,12 @@ const busy = ref(false)
 const search = ref('')
 const activeDay = ref<string>('all') // all | today | pinned | YYYY-MM-DD
 const thumbs = ref<Record<string, string>>({})
-const editing = ref<{ dataUrl: string; item: ShotItem | null } | null>(null)
+const editing = ref<{
+  dataUrl: string
+  item: ShotItem | null
+  annotations?: Annotation[] | null
+  crop?: Rect | null
+} | null>(null)
 const deleteTarget = ref<ShotItem | null>(null)
 const deleting = ref(false)
 const renameTarget = ref<ShotItem | null>(null)
@@ -84,6 +90,7 @@ const grouped = computed(() => {
   return [...map.entries()].sort((a, b) => b[0].localeCompare(a[0]))
 })
 
+const filteredBytes = computed(() => filtered.value.reduce((sum, it) => sum + it.bytes, 0))
 const hotkey = computed(() => (isMac ? '⌥ S' : 'Ctrl + Alt + S'))
 
 /** 懒加载缩略图：每次最多补 18 张，避免一次性把几十 MB dataUrl 拉进前端 */
@@ -106,6 +113,7 @@ interface OverlayDone {
   item?: ShotItem
   dataUrl?: string
   pin?: boolean
+  pinError?: string
   copy?: boolean
 }
 
@@ -133,11 +141,15 @@ async function startCapture() {
     unlisten = null
     await store.load()
     if (!result.cancelled && result.item) {
-      store.flash('info', result.pin
-        ? `已截图并钉图：${result.item.name}`
-        : result.copy
-          ? '已截图并复制到剪贴板'
-          : `已保存截图：${result.item.name}`)
+      if (result.pinError) {
+        store.flash('error', `截图已保存，但钉图失败：${result.pinError}`)
+      } else {
+        store.flash('info', result.pin
+          ? `已截图并钉图：${result.item.name}`
+          : result.copy
+            ? '已截图并复制到剪贴板'
+            : `已保存截图：${result.item.name}`)
+      }
     }
   } catch (e) {
     if (sessionId) await store.cancel(sessionId).catch(() => {})
@@ -169,10 +181,21 @@ async function importImage() {
 async function openEditor(item: ShotItem) {
   try {
     const res = await store.get(item.id)
-    editing.value = { dataUrl: res.dataUrl, item }
+    editing.value = {
+      dataUrl: res.baseDataUrl || res.dataUrl,
+      item,
+      annotations: (res.annotations as Annotation[] | null) ?? null,
+      crop: (res.crop as Rect | null) ?? null,
+    }
   } catch (e) {
     store.flash('error', `打开失败：${String((e as { message?: string })?.message ?? e)}`)
   }
+}
+
+/** 保存/钉图/另存后清掉缩略图缓存并重拉，避免继续显示编辑前的旧图 */
+async function refreshAfterEdit(item?: ShotItem | null) {
+  if (item) delete thumbs.value[item.id]
+  await ensureThumbs()
 }
 
 async function pinItem(item: ShotItem) {
@@ -188,8 +211,7 @@ async function pinItem(item: ShotItem) {
 
 async function openFolder(item: ShotItem) {
   try {
-    const dir = await store.dataDir()
-    await revealPath(`${dir}/${item.relPath}`)
+    await revealPath(item.path || (await store.dataDir()) + '/' + item.relPath)
   } catch (e) {
     store.flash('error', `打开目录失败：${String((e as { message?: string })?.message ?? e)}`)
   }
@@ -239,6 +261,17 @@ async function confirmRename() {
   } finally {
     renaming.value = false
   }
+}
+
+async function onEditorSaved(item: ShotItem) {
+  editing.value = null
+  await refreshAfterEdit(item)
+}
+
+async function onEditorPin() {
+  const item = editing.value?.item
+  editing.value = null
+  await refreshAfterEdit(item)
 }
 
 async function onImportAsNew(dataUrl: string, name: string) {
@@ -319,7 +352,7 @@ watch(() => route.fullPath, () => void handleRouteQuery())
         <div class="toolbar">
           <input v-model="search" class="search" type="text" placeholder="搜索截图名称 / 日期" spellcheck="false" />
           <span class="spacer" />
-          <span class="meta">{{ filtered.length }} 张 · {{ sizeOf(store.bytes) }}</span>
+          <span class="meta">{{ filtered.length }} 张 · {{ sizeOf(filteredBytes) }}</span>
         </div>
 
         <div v-if="store.loading && !store.items.length" class="empty">加载中…</div>
@@ -364,9 +397,11 @@ watch(() => route.fullPath, () => void handleRouteQuery())
       v-if="editing"
       :data-url="editing.dataUrl"
       :item="editing.item"
+      :initial-annotations="editing.annotations"
+      :initial-crop="editing.crop"
       @close="editing = null"
-      @saved="editing = null"
-      @pin="editing = null"
+      @saved="onEditorSaved"
+      @pin="onEditorPin"
       @import-as-new="onImportAsNew"
     />
 

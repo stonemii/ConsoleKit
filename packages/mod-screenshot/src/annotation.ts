@@ -96,6 +96,17 @@ export function nextAnnId(): string {
   return `a${Date.now().toString(36)}${seq.toString(36)}`
 }
 
+/** 将标注整体平移（导出裁剪时把全帧坐标换算成输出 PNG 坐标） */
+export function shiftAnnotation(a: Annotation, dx: number, dy: number): Annotation {
+  if (a.type === 'arrow') {
+    return { ...a, x1: a.x1 + dx, y1: a.y1 + dy, x2: a.x2 + dx, y2: a.y2 + dy }
+  }
+  if (a.type === 'brush') {
+    return { ...a, points: a.points.map(([x, y]) => [x + dx, y + dy]) }
+  }
+  return { ...a, x: a.x + dx, y: a.y + dy }
+}
+
 export function normalizeRect(x1: number, y1: number, x2: number, y2: number): Rect {
   return {
     x: Math.min(x1, x2),
@@ -106,13 +117,14 @@ export function normalizeRect(x1: number, y1: number, x2: number, y2: number): R
 }
 
 export function clampCrop(rect: Rect, width: number, height: number): Rect {
+  if (width <= 0 || height <= 0) return { x: 0, y: 0, w: 0, h: 0 }
   const x = Math.max(0, Math.min(rect.x, width - 1))
   const y = Math.max(0, Math.min(rect.y, height - 1))
   return {
     x,
     y,
-    w: Math.max(1, Math.min(rect.w, width - x)),
-    h: Math.max(1, Math.min(rect.h, height - y)),
+    w: Math.max(0, Math.min(rect.w, width - x)),
+    h: Math.max(0, Math.min(rect.h, height - y)),
   }
 }
 
@@ -146,10 +158,22 @@ export function drawAnnotations(
   ctx.clearRect(0, 0, w, h)
   ctx.drawImage(base, 0, 0, w, h)
 
+  // 马赛克始终取「未标注底图」的像素，后加马赛克不会把之前画的文字/箭头一起糊掉
+  let sourceCanvas: HTMLCanvasElement | null = null
+  const sourceBase = (): HTMLCanvasElement => {
+    if (!sourceCanvas) {
+      sourceCanvas = document.createElement('canvas')
+      sourceCanvas.width = w
+      sourceCanvas.height = h
+      sourceCanvas.getContext('2d')?.drawImage(base, 0, 0, w, h)
+    }
+    return sourceCanvas
+  }
+
   for (const a of anns) {
     ctx.save()
     if (a.type === 'mosaic') {
-      drawMosaic(ctx, a)
+      drawMosaic(ctx, a, sourceBase())
     } else if (a.type === 'text') {
       drawText(ctx, a)
     } else if (a.type === 'number') {
@@ -188,7 +212,7 @@ export function drawAnnotations(
   }
 }
 
-function drawMosaic(ctx: CanvasRenderingContext2D, a: MosaicAnn): void {
+function drawMosaic(ctx: CanvasRenderingContext2D, a: MosaicAnn, source: HTMLCanvasElement): void {
   const r = normalizeRect(a.x, a.y, a.x + a.w, a.y + a.h)
   if (r.w < 2 || r.h < 2) return
   const block = Math.max(4, Math.round(a.block))
@@ -200,7 +224,7 @@ function drawMosaic(ctx: CanvasRenderingContext2D, a: MosaicAnn): void {
   const sctx = small.getContext('2d')
   if (!sctx) return
   sctx.imageSmoothingEnabled = true
-  sctx.drawImage(ctx.canvas, r.x, r.y, r.w, r.h, 0, 0, sw, sh)
+  sctx.drawImage(source, r.x, r.y, r.w, r.h, 0, 0, sw, sh)
   ctx.imageSmoothingEnabled = false
   ctx.drawImage(small, 0, 0, sw, sh, r.x, r.y, r.w, r.h)
   ctx.imageSmoothingEnabled = true
@@ -317,11 +341,18 @@ export function annBounds(a: Annotation): Rect {
     return normalizeRect(a.x1, a.y1, a.x2, a.y2)
   }
   if (a.type === 'brush') {
-    const xs = a.points.map((p) => p[0])
-    const ys = a.points.map((p) => p[1])
-    const minX = Math.min(...xs)
-    const minY = Math.min(...ys)
-    return { x: minX, y: minY, w: Math.max(...xs) - minX, h: Math.max(...ys) - minY }
+    if (!a.points.length) return { x: 0, y: 0, w: 0, h: 0 }
+    let minX = a.points[0][0]
+    let minY = a.points[0][1]
+    let maxX = minX
+    let maxY = minY
+    for (const [px, py] of a.points) {
+      minX = Math.min(minX, px)
+      minY = Math.min(minY, py)
+      maxX = Math.max(maxX, px)
+      maxY = Math.max(maxY, py)
+    }
+    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY }
   }
   return normalizeRect(a.x, a.y, a.x + a.w, a.y + a.h)
 }
@@ -331,6 +362,9 @@ export function hitTest(anns: Annotation[], x: number, y: number, pad = 8): Anno
     const a = anns[i]
     if (a.type === 'arrow' || a.type === 'brush') {
       const pts: Array<[number, number]> = a.type === 'arrow' ? [[a.x1, a.y1], [a.x2, a.y2]] : a.points
+      if (pts.length === 1) {
+        if (Math.hypot(x - pts[0][0], y - pts[0][1]) <= a.stroke + pad) return a
+      }
       for (let j = 1; j < pts.length; j++) {
         if (distToSegment(x, y, pts[j - 1], pts[j]) <= a.stroke + pad) return a
       }
