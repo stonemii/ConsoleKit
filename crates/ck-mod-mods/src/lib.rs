@@ -288,6 +288,50 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}-{n}", now_millis())
 }
 
+/// 把 MOD 显示名清洗成跨平台安全的文件夹名片段：
+/// 去掉路径分隔符与 Windows 非法字符、折叠空白、去首尾空格/点、避开保留设备名并限长。
+fn safe_dir_label(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last_space = false;
+    for c in name.chars() {
+        if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            last_space = false;
+            continue;
+        }
+        if c.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        out.push(c);
+        last_space = false;
+        if out.chars().count() >= 40 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == ' ' || c == '.').to_string();
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if trimmed.is_empty() || reserved {
+        "未命名MOD".into()
+    } else {
+        trimmed
+    }
+}
+
+/// 库目录名：`<可读 MOD 名>__<唯一 ID>`。
+/// ID 后缀避免同名/不同版本的压缩包互相覆盖；真实路径存 `mods_item.staging_dir`，不靠名字反查。
+fn staging_dir_name(name: &str, id: &str) -> String {
+    format!("{}__{}", safe_dir_label(name), id)
+}
+
 pub struct ModsHandle {
     db: Arc<KernelDb>,
     bus: Arc<EventBus>,
@@ -524,11 +568,33 @@ impl ModsHandle {
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok((mods, enabled, categories, empty))
         })?;
+        // 部署状态：计划应落盘的文件数 vs 实际部署清单记录数
+        let deploy_files = self.plan().map(|p| p.winners().count() as i64).unwrap_or(0);
+        let deployed_files = self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM mods_deployed WHERE game_id=?1",
+                [gid],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))
+        })?;
+        let deploy_status = if deploy_files == 0 && deployed_files == 0 {
+            "none"
+        } else if deployed_files == 0 {
+            "undeployed"
+        } else if deployed_files != deploy_files {
+            "partial"
+        } else {
+            "deployed"
+        };
         Ok(json!({
             "settings": s,
             "counts": { "mods": mods, "enabled": enabled, "categories": categories, "empty": empty },
             // 跨盘是硬链接的硬门槛，这里先给出判断，UI 用来说明"为何会降级"
             "sameVolume": same_volume(&s),
+            "deployStatus": deploy_status,
+            "deployFiles": deploy_files,
+            "deployedFiles": deployed_files,
         }))
     }
 
@@ -641,7 +707,7 @@ impl ModsHandle {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, name, version, author, source_url, notes, enabled, priority,
-                            category_id, empty, install_kind, file_count, bytes, created_at
+                            category_id, empty, install_kind, file_count, bytes, created_at, staging_dir
                      FROM mods_item WHERE game_id=?1 ORDER BY priority, name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -662,6 +728,8 @@ impl ModsHandle {
                         "fileCount": r.get::<_, i64>(11)?,
                         "bytes": r.get::<_, i64>(12)?,
                         "createdAt": r.get::<_, i64>(13)?,
+                        // MOD 在库目录里的真实文件夹路径（空占位为空串）
+                        "stagingDir": r.get::<_, Option<String>>(14)?.unwrap_or_default(),
                         // 覆盖/被覆盖：来自部署计划（同一路径上的候选数）
                         "overwrites": 0,
                         "overwrittenBy": 0,
@@ -2678,7 +2746,7 @@ impl ModsHandle {
                     .unwrap_or_else(|| "未命名 MOD".into())
             });
         let category = opt_str(args, "categoryId").filter(|s| !s.is_empty());
-        let staging = mods_dir.join("mods").join(&id);
+        let staging = mods_dir.join("mods").join(staging_dir_name(&name, &id));
         // 解压失败要清掉半截目录：否则库里没有这条 MOD，磁盘上却留一堆文件，
         // 用户只能自己去翻 mods/ 目录删（这种"看不见的垃圾"最难排查）
         let extracted = match engine::extract_archive(Path::new(&path), &staging, wrapper.as_deref()) {
@@ -4936,6 +5004,107 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// status 暴露真实部署状态：无 MOD → 装完未部署 → 部署完成 → 清除部署
+    #[test]
+    fn status_reports_deploy_state() {
+        let (db, reg, _game, base) = setup_with_game("depstatus");
+        let s = call(&db, &reg, "status", json!({})).unwrap();
+        assert_eq!(s["deployStatus"], "none");
+        assert_eq!(s["deployFiles"], 0);
+        assert_eq!(s["deployedFiles"], 0);
+
+        let p = base.join("a.zip");
+        make_zip(&p, &[("r6/scripts/a.reds", b"A"), ("r6/scripts/b.reds", b"B")]);
+        call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({ "path": p.to_string_lossy(), "name": "A" }),
+        )
+        .unwrap();
+        let s = call(&db, &reg, "status", json!({})).unwrap();
+        assert_eq!(s["deployStatus"], "undeployed", "{s}");
+        assert_eq!(s["deployFiles"], 2);
+        assert_eq!(s["deployedFiles"], 0);
+
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        let s = call(&db, &reg, "status", json!({})).unwrap();
+        assert_eq!(s["deployStatus"], "deployed", "{s}");
+        assert_eq!(s["deployedFiles"], 2);
+
+        call(&db, &reg, "undeploy", json!({})).unwrap();
+        let s = call(&db, &reg, "status", json!({})).unwrap();
+        assert_eq!(s["deployStatus"], "undeployed", "{s}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 库目录用「可读名 + 唯一 ID」：非法字符清洗、同名不撞、mod_list 返回真实路径、对账/卸载正确
+    #[test]
+    fn install_uses_readable_and_unique_staging_dirs() {
+        assert_eq!(safe_dir_label("  My:Mod/Name<v2>?  "), "MyModNamev2");
+        assert_eq!(safe_dir_label("  ...  "), "未命名MOD");
+        assert_eq!(safe_dir_label("CON.txt"), "未命名MOD");
+        assert_eq!(safe_dir_label("..NUL "), "未命名MOD");
+        assert_eq!(safe_dir_label("A\t\n  B"), "A B");
+        assert_eq!(safe_dir_label(&"x".repeat(100)).chars().count(), 40);
+        assert_eq!(safe_dir_label("赛博朋克 · 高清材质"), "赛博朋克 · 高清材质");
+
+        let (db, reg, _game, base) = setup_with_game("readable");
+        let store = base.join("store");
+        let p1 = base.join("one.zip");
+        let p2 = base.join("two.zip");
+        make_zip(&p1, &[("r6/scripts/one.reds", b"1")]);
+        make_zip(&p2, &[("r6/scripts/two.reds", b"2")]);
+        let a = call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({ "path": p1.to_string_lossy(), "name": "Same: Mod/Name" }),
+        )
+        .unwrap();
+        let b = call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({ "path": p2.to_string_lossy(), "name": "Same: Mod/Name" }),
+        )
+        .unwrap();
+
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let da = items
+            .iter()
+            .find(|i| i["id"] == a["id"])
+            .unwrap()["stagingDir"]
+            .as_str()
+            .unwrap();
+        let db_path = items
+            .iter()
+            .find(|i| i["id"] == b["id"])
+            .unwrap()["stagingDir"]
+            .as_str()
+            .unwrap();
+        assert!(da.contains("Same ModName__mod-"), "{da}");
+        assert_ne!(da, db_path);
+        assert!(Path::new(da).join("r6/scripts/one.reds").exists());
+        assert!(Path::new(db_path).join("r6/scripts/two.reds").exists());
+        assert_eq!(Path::new(da).parent().unwrap(), store.join("mods").as_path());
+
+        // 对账：两个可读目录都被识别，且没有孤儿 / 失效
+        let r = call(&db, &reg, "mods_rescan", json!({})).unwrap();
+        assert_eq!(r["orphans"].as_array().unwrap().len(), 0, "{r}");
+        assert_eq!(r["missing"].as_array().unwrap().len(), 0, "{r}");
+
+        // 卸载 A：只删 A 的目录，B 完好
+        call(&db, &reg, "uninstall", json!({ "id": a["id"] })).unwrap();
+        assert!(!Path::new(da).exists());
+        assert!(Path::new(db_path).exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 重扫：孤儿目录能发现、能收编；staging 丢了要报"失效"
     #[test]
     fn rescan_finds_orphans_and_missing() {
@@ -4965,7 +5134,17 @@ mod tests {
         assert!(list["items"].as_array().unwrap().iter().any(|i| i["name"] == "manual-copy"));
 
         // 删掉 A 的 staging → 下次重扫应报失效
-        std::fs::remove_dir_all(store.join("mods").join(&id)).unwrap();
+        let a_staging = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id.as_str())
+            .unwrap()["stagingDir"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(a_staging.contains("A__"), "{a_staging}");
+        std::fs::remove_dir_all(&a_staging).unwrap();
         let r3 = call(&db, &reg, "mods_rescan", json!({})).unwrap();
         let miss = r3["missing"].as_array().unwrap();
         assert_eq!(miss.len(), 1);

@@ -46,7 +46,7 @@ mm_mod(          -- 库里的每个 MOD
   priority INTEGER NOT NULL,    -- 越小越优先（1 = 最高）
   category_id TEXT,             -- 主分类；多分类见 mm_mod_category
   empty INTEGER DEFAULT 0,      -- 空占位 MOD
-  staging_dir TEXT NOT NULL,    -- 相对 MOD 库的路径
+  staging_dir TEXT NOT NULL,    -- MOD 解压目录的绝对路径
   install_kind TEXT,            -- hardlink | copy
   file_count INTEGER DEFAULT 0, bytes INTEGER DEFAULT 0,
   created_at INTEGER, updated_at INTEGER
@@ -153,11 +153,17 @@ targets: Map<rel_path, [{mod, priority, install_kind}]>
 两个默认行为值得记：
 - **格式判定按魔数而不是扩展名**（`7z\xBC\xAF\x27\x1C` / `PK\x03\x04`），
   扩展名改过的包也能正确识别；不认识就给出可操作提示
-- **装完自动部署**（可取消勾选）：否则用户装完发现没生效，还得回头找「部署」按钮
+- **装完必定自动部署一次**（不可跳过）：避免用户装完发现没生效还得回头找「部署」按钮；自动部署与手动部署共用同一套进度 / 取消 / 失败提示。顶部状态条实时显示「部署状态」（已部署 `n/n` · 部分部署 · 未部署 · 部署中 `x%` · 失败 / 漂移），由 `status` 返回的 `deployStatus / deployFiles / deployedFiles` 与最近一次部署结果共同决定
 - **同名提示**：装完会出现两条同名记录，提前说清楚，避免"为什么有两个一样的"
 
 失败清理：解压中途失败会**删掉半截 staging 目录**——库里没这条 MOD 但磁盘上留一堆文件，
 是对用户最不友好的一类残留。
+
+**库目录命名**：`<清洗后的 MOD 名>__<唯一 ID>`（如 `Cyberpunk HUD Reworked__mod-1766...-0`），
+放在 `<modsDir>/mods/` 下。名称会剔除路径分隔符与 Windows 非法字符、折叠空白、去首尾点/空格、
+避开保留设备名并限长 40 字符；ID 后缀保证同名/多版本包不撞目录，真实路径记在 `staging_dir`，
+部署与卸载都按它定位，不靠目录名反查。列表详情与右键菜单提供「打开库目录」直达该 MOD 的文件夹。
+旧版纯 ID 目录不受影响，继续按 `staging_dir` 正常对账与部署。
 
 ## 5.3 两两覆盖规则（右键「覆盖选项」）
 

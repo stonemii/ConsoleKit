@@ -1,4 +1,4 @@
-# 截图模块（v0.3.67）
+# 截图模块（v0.3.68）
 
 第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建**冻结画面全屏覆盖层** / 钉图浮窗。
 

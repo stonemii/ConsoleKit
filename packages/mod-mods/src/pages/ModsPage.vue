@@ -13,6 +13,7 @@ import {
   listenTopic,
   onDragDrop,
   openUrl,
+  revealPath,
   shellPickFile,
   shellPickFiles,
   shellSaveFile,
@@ -55,7 +56,6 @@ interface PendItem {
 }
 const pending = ref<PendItem[]>([])
 const installCat = ref<string | null>(null)
-const autoDeployAfter = ref(true)
 const installingAll = ref(false)
 const installingText = ref('')
 /** 拖文件进窗口时的整屏提示 */
@@ -226,6 +226,26 @@ const deployPct = computed(() => {
   if (!p || !p.total) return 0
   return Math.min(100, Math.round((p.done / p.total) * 100))
 })
+/** 部署状态：部署中 > 最近一次失败 > 漂移 > 后端清单比对结果 */
+const deployState = computed<{ tone: 'ok' | 'busy' | 'warn' | 'err'; text: string }>(() => {
+  if (deploying.value) return { tone: 'busy', text: `部署中 ${deployPct.value}%` }
+  if (deployIssue.value) return { tone: 'err', text: deployIssue.value }
+  if (drift.value && drift.value.drifted > 0) {
+    return { tone: 'warn', text: `有 ${drift.value.drifted} 个文件漂移，需重新部署` }
+  }
+  const done = store.deployedFiles
+  const total = store.deployFiles
+  switch (store.deployStatus) {
+    case 'deployed':
+      return { tone: 'ok', text: `已部署 ${done}/${total}` }
+    case 'partial':
+      return { tone: 'warn', text: `部分部署 ${done}/${total}，需重新部署` }
+    case 'undeployed':
+      return { tone: 'warn', text: `未部署（待部署 ${total} 个）` }
+    default:
+      return { tone: 'ok', text: '无待部署文件' }
+  }
+})
 /** 文件清单折叠态：默认只显示"共 N 个文件 · 含冲突 M 个"，点开看明细 */
 const treeOpen = ref(false)
 /** 冲突面板是否只看某个 MOD 相关的（从列表冲突列点进来） */
@@ -278,6 +298,8 @@ const treeShown = computed(() => {
 const pendingOk = computed(() => pending.value.filter((p) => p.status === 'ok'))
 const pendingChecked = computed(() => pendingOk.value.filter((p) => p.checked))
 const deploying = ref(false)
+/** 最近一次部署的异常（失败 / 取消），用于在状态条上持续可见，直到下次部署成功 */
+const deployIssue = ref('')
 const drift = ref<DriftResult | null>(null)
 const conflicts = ref<Conflicts | null>(null)
 const conflictsOpen = ref(false)
@@ -912,23 +934,12 @@ async function confirmInstallAll() {
     }
     if (lastId) selectedId.value = lastId
     pending.value = []
-    // 装完顺手部署——省掉"装了半天发现没生效"的坑
-    if (autoDeployAfter.value && ok) {
+    // 每次安装完必定部署一次，并走统一的部署状态与进度展示
+    if (ok) {
       installingText.value = '部署到游戏目录…'
-      try {
-        const d = await store.deploy()
-        drift.value = null
-        store.flash(
-          'info',
-          `已安装 ${ok} 个${fail ? `（失败 ${fail}）` : ''}，并部署完成 · 链接 ${d.linked} · 复制 ${d.copied}${
-            d.failed ? ` · 失败 ${d.failed}` : ''
-          }`
-        )
-      } catch (e) {
-        store.flash('error', `已安装 ${ok} 个，但部署失败：${e}`)
-      }
+      await runDeploy(`已安装 ${ok} 个${fail ? `（失败 ${fail}）` : ''}`)
     } else {
-      store.flash('info', `已安装 ${ok} 个${fail ? `（失败 ${fail}）` : ''}，记得点「部署」生效`)
+      store.flash('error', `安装失败 ${fail} 个`)
     }
   } finally {
     installingAll.value = false
@@ -1122,6 +1133,16 @@ async function runUpdateCheck() {
     store.flash('error', String(e))
   } finally {
     updBusy.value = false
+  }
+}
+
+/** 在系统文件管理器中直达该 MOD 的库目录（stagingDir），避免在一堆文件夹里找 */
+async function openModDir(it: ModRow | null) {
+  if (!it?.stagingDir) return
+  try {
+    await revealPath(it.stagingDir)
+  } catch (e) {
+    store.flash('error', `打开库目录失败：${String((e as { message?: string })?.message ?? e)}`)
   }
 }
 
@@ -1381,33 +1402,48 @@ async function setupDrop() {
   })
 }
 
-async function doDeploy() {
+/** 统一部署入口：安装后自动部署与手动部署共用状态、进度、取消与失败提示 */
+async function runDeploy(prefix: string) {
   deploying.value = true
+  deployIssue.value = ''
   deployProgress.value = { done: 0, total: 0 }
   try {
     const r = await store.deploy()
     drift.value = null
     if (r.cancelled) {
-      store.flash('error', `部署已取消 · 已完成 ${r.done}/${r.total} 个文件`)
+      const msg = `部署已取消 · 已完成 ${r.done}/${r.total} 个文件`
+      deployIssue.value = msg
+      store.flash('error', msg)
       return
     }
-    store.flash(
-      'info',
-      `已部署 · 链接 ${r.linked} · 复制 ${r.copied}${
-        r.downgraded ? `（其中 ${r.downgraded} 个跨盘降级）` : ''
-      } · 备份 ${r.backedUp}${r.failed ? ` · 失败 ${r.failed}` : ''}`
-    )
+    const detail = `链接 ${r.linked} · 复制 ${r.copied}${
+      r.downgraded ? `（其中 ${r.downgraded} 个跨盘降级）` : ''
+    } · 备份 ${r.backedUp}`
+    if (r.failed) {
+      const msg = `部署有 ${r.failed} 个文件失败`
+      deployIssue.value = msg
+      store.flash('error', `${prefix} · ${detail} · ${msg}`)
+    } else {
+      store.flash('info', `${prefix} · ${detail}`)
+    }
   } catch (e) {
-    store.flash('error', String(e))
+    const msg = `部署失败：${String((e as { message?: string })?.message ?? e)}`
+    deployIssue.value = msg
+    store.flash('error', `${prefix} · ${msg}`)
   } finally {
     deploying.value = false
   }
+}
+
+async function doDeploy() {
+  await runDeploy('已部署')
 }
 
 async function doUndeploy() {
   try {
     const r = await store.undeploy()
     drift.value = null
+    deployIssue.value = ''
     store.flash('info', `已清除部署 · 删 ${r.removed} · 还原 ${r.restored}`)
   } catch (e) {
     store.flash('error', String(e))
@@ -1638,6 +1674,10 @@ function kb(n: number): string {
         <span>库 {{ store.settings?.modsDir || '—' }}</span>
         <span class="sep">·</span>
         <span>{{ store.sameVolume ? '同盘（可硬链接）' : '跨盘（会降级为复制）' }}</span>
+        <span class="sep">·</span>
+        <span class="deploy-state" :class="deployState.tone" title="安装完 MOD 会自动部署一次">
+          部署状态：{{ deployState.text }}
+        </span>
       </span>
       <template v-if="store.notice">
         <span class="note" :class="store.noticeTone">{{ store.notice }}</span>
@@ -2129,6 +2169,15 @@ function kb(n: number): string {
 
 
           <div class="d-foot">
+            <button
+              v-if="selected.stagingDir"
+              class="mini wide"
+              type="button"
+              title="在系统文件管理器中打开这个 MOD 的库目录"
+              @click="openModDir(selected)"
+            >
+              打开库目录
+            </button>
             <button v-if="selected.empty" class="mini wide" type="button" @click="selected && remove(selected)">
               删除
             </button>
@@ -2171,6 +2220,14 @@ function kb(n: number): string {
           {{ ctx.mod.enabled ? '停用' : '启用' }}
         </button>
         <button class="ctx-item" type="button" @click="ctx && startPrio(ctx.mod); closeCtx()">改优先级…</button>
+        <button
+          v-if="ctx?.mod.stagingDir"
+          class="ctx-item"
+          type="button"
+          @click="ctx && openModDir(ctx.mod); closeCtx()"
+        >
+          打开库目录
+        </button>
         <div class="ctx-sep" />
         <button class="ctx-item danger" type="button" @click="ctx && askUninstall(); closeCtx()">卸载…</button>
       </div>
@@ -2715,10 +2772,7 @@ function kb(n: number): string {
             <option v-for="c in store.categories" :key="c.id" :value="c.id">{{ c.name }}</option>
           </select>
         </label>
-        <label class="opt">
-          <input v-model="autoDeployAfter" type="checkbox" />
-          <span>装完自动部署</span>
-        </label>
+        <span class="opt-hint">装完后自动部署一次</span>
       </div>
       
       
@@ -3590,6 +3644,10 @@ function kb(n: number): string {
   font-size: 11px;
   color: var(--ck-on-surface-2);
 }
+.opt-hint {
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+}
 .opt select {
   height: 24px;
   padding: 0 6px;
@@ -4388,6 +4446,34 @@ function kb(n: number): string {
 }
 .mods-bar.warn .dot {
   background: var(--ck-danger);
+}
+.deploy-state {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.deploy-state.ok {
+  color: var(--ck-success);
+  background: color-mix(in srgb, var(--ck-success) 12%, transparent);
+  border-color: color-mix(in srgb, var(--ck-success) 30%, transparent);
+}
+.deploy-state.busy {
+  color: var(--ck-accent);
+  background: color-mix(in srgb, var(--ck-accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--ck-accent) 30%, transparent);
+}
+.deploy-state.warn {
+  color: var(--ck-warning);
+  background: color-mix(in srgb, var(--ck-warning) 12%, transparent);
+  border-color: color-mix(in srgb, var(--ck-warning) 30%, transparent);
+}
+.deploy-state.err {
+  color: var(--ck-danger);
+  background: color-mix(in srgb, var(--ck-danger) 12%, transparent);
+  border-color: color-mix(in srgb, var(--ck-danger) 30%, transparent);
 }
 .bar-main {
   display: flex;

@@ -34,6 +34,8 @@ export interface ModRow {
   tags: Array<{ id: string; name: string; color: number }>
   /** 安装时间（视图排序用，与加载顺序无关） */
   createdAt: number
+  /** MOD 在库目录里的真实文件夹路径（空占位为空串） */
+  stagingDir: string
   /** 覆盖规则：我覆盖了几个 / 被几个覆盖 */
   overrideOut: number
   overrideIn: number
@@ -180,11 +182,19 @@ export interface ProfileRow {
   enabledCount: number
 }
 
+export type DeployStatus = 'none' | 'undeployed' | 'partial' | 'deployed'
+
 export interface ModsStatus {
   settings: ModsSettings
   counts: { mods: number; enabled: number; categories: number; empty: number }
   /** 游戏目录与 MOD 库是否同卷：false 时硬链接会降级为复制 */
   sameVolume: boolean
+  /** 依据部署计划文件数与实际部署清单比对得出的部署状态 */
+  deployStatus: DeployStatus
+  /** 启用 MOD 计划部署的文件数 */
+  deployFiles: number
+  /** mods_deployed 清单中实际记录的文件数 */
+  deployedFiles: number
 }
 
 export const useModsStore = defineStore('mods', {
@@ -194,6 +204,9 @@ export const useModsStore = defineStore('mods', {
     settings: null as ModsSettings | null,
     counts: { mods: 0, enabled: 0, categories: 0, empty: 0 },
     sameVolume: true,
+    deployStatus: 'none' as DeployStatus,
+    deployFiles: 0,
+    deployedFiles: 0,
     games: [] as GameRow[],
     tags: [] as TagRow[],
     /** N 网 key 状态（只有有没有 + 尾号，绝不回明文） */
@@ -270,6 +283,9 @@ export const useModsStore = defineStore('mods', {
         this.nexus = await ipc<{ hasKey: boolean; keyHint: string }>('mods', 'nexus_status')
         this.counts = status.counts
         this.sameVolume = status.sameVolume
+        this.deployStatus = status.deployStatus
+        this.deployFiles = status.deployFiles
+        this.deployedFiles = status.deployedFiles
         this.items = mods.items ?? []
         this.categories = cats.items ?? []
       } catch (e) {
