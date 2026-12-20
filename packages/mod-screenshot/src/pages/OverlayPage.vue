@@ -706,8 +706,12 @@ onMounted(async () => {
     error.value = String((e as { message?: string })?.message ?? e)
   } finally {
     syncViewport()
-    // 无论成功失败都显示窗口：失败时用户能看到错误提示并按 Esc 退出
-    await shellOverlayReady().catch(() => {})
+    // 无论成功失败都调 ready：失败时用户能看到错误提示并按 Esc /「退出截图」离开
+    try {
+      await shellOverlayReady()
+    } catch (e) {
+      error.value = `显示截图覆盖层失败：${String((e as { message?: string })?.message ?? e)}`
+    }
     // 让页面文档也抢一次焦点（webview 已是第一响应者时无副作用）
     try { window.focus() } catch { /* 浏览器预览 / 已关闭 */ }
   }

@@ -1,4 +1,4 @@
-# 截图模块（v0.3.66）
+# 截图模块（v0.3.67）
 
 第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建**冻结画面全屏覆盖层** / 钉图浮窗。
 
@@ -45,12 +45,12 @@
 
 | 项 | 做法 |
 | --- | --- |
-| 窗口内容 | 不透明全屏窗，`.visible(false)` 创建 → 页面加载完冻结帧并铺好 DOM → 调 `shell_overlay_ready` 后 `show()` + 聚焦，避免黑屏闪帧与「弹窗感」 |
+| 窗口内容 | 不透明全屏窗，`.visible(false)` 创建并按显示器几何落位后显示：Windows 由 Rust 直接 `show()` + `Webview::show()`（controller 置可见，深色底防白闪），macOS 等页面铺好冻结帧后由 `shell_overlay_ready` 显示，兼顾无闪帧与可靠性 |
 | Windows 几何 | `xcap` 的 `dmPosition/dmPelsWidth` 是**物理像素**；窗口用 `PhysicalPosition/PhysicalSize(frameW, frameH)` 精确铺满该显示器。CSS 视口 = 物理像素 / DPI 缩放（125% → 1.25） |
 | macOS 几何 | `xcap` 的 `CGDisplayBounds` 是**逻辑点**；窗口用 `LogicalPosition/LogicalSize(monitorW, monitorH)` 铺设；页面 CSS 视口 = 冻结帧像素 / 2（Retina） |
 | 页面内映射 | 覆盖层根节点 `fixed inset:0`，冻结帧 `width/height:100%` 铺满；鼠标 CSS 坐标按 `cssToFrame` 换算到冻结帧物理像素，选区框按 `frameToCssRect` 反向映射（`region.ts`，含 Windows 150% / Retina 可逆性单测） |
-| 焦点与 Esc | Windows `show()` 后 `set_focus()`（tao 强制前台激活）；macOS 用 `objc2` 把窗口层级抬到 `NSScreenSaverWindowLevel(1000)` 覆盖菜单栏/Dock，并 `activateIgnoringOtherApps` + `makeKeyAndOrderFront`。**关键**：`WebviewWindow::set_focus` 只聚焦顶层窗口，wry 对 `visible(false)` 创建的窗口不会把 WKWebView 设为第一响应者（Windows 也不会 `MoveFocus`），必须再调 `Webview::set_focus` 把焦点下沉到 webview；覆盖层窗口每次 `Focused(true)` 也会重新聚焦 webview。`shell_overlay_finish` 在通知主窗后由 Rust 侧兜底 `close()` 覆盖窗，即使页面侧 `windowClose` 失败，Esc / 完成也一定退出 |
-| 兜底 | 8 秒内页面未就绪则关闭覆盖层，销毁事件补发取消通知，主窗不会一直隐藏；异常销毁同样补发取消 |
+| 焦点与 Esc | Windows 显示后立即 `set_focus()` + `Webview::set_focus()`（含 `shell_overlay_ready` 与 `Focused(true)` 重聚焦）；macOS 用 `objc2` 把窗口层级抬到 `NSScreenSaverWindowLevel(1000)` 覆盖菜单栏/Dock，并 `activateIgnoringOtherApps` + `makeKeyAndOrderFront`。**关键**：`WebviewWindow::set_focus` 只聚焦顶层窗口，wry 对 `visible(false)` 创建的窗口不会把 WKWebView 设为第一响应者（Windows 也不会 `MoveFocus`），必须再调 `Webview::set_focus` 把焦点下沉到 webview。`shell_overlay_finish` 在通知主窗后由 Rust 侧兜底 `close()` 覆盖窗并恢复主窗，即使页面侧 `windowClose` 失败，Esc / 完成也一定退出 |
+| 兜底 | 壳层不再依赖隐藏主窗中的 JS Promise 恢复界面：`shell_overlay_finish` / `Destroyed` / 超时 / 创建失败均调用 `restore_main_window`。覆盖层 3 秒未 ready 由 Rust 强制显示并聚焦，再 5 秒仍无 ready 才关闭并补发取消；前端结果监听提前到隐藏主窗之前，另有 9 秒本地兜底。截图进行中重复按全局热键被忽略 |
 
 覆盖层窗口 label 前缀 `shot_overlay_*`，`capabilities` 已放行窗口操作；`App.vue` 在该路由下只渲染 `<router-view>`（无顶栏/底妆/快捷键），并忽略覆盖层窗口内的全局热键事件，避免路由被冲掉。
 

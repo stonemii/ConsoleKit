@@ -460,7 +460,11 @@ fn shell_overlay_show(
         ready.0.lock().remove(&label);
     };
 
-    let win = tauri::WebviewWindowBuilder::new(
+    // 窗口先隐藏创建：按显示器几何精确落位后再由 Rust 显示，避免 (0,0) 闪跳。
+    // Windows 的关键差异是不能把「显示窗口」交给隐藏窗口内的 JS 回调（WebView2 在隐藏父窗中
+    // 会被 Chromium 节流，ready 可能永不触发）；place 成功后立即由 Rust show 并显示 webview。
+    #[allow(unused_mut)] // 仅 Windows 分支需要再设 background_color
+    let mut builder = tauri::WebviewWindowBuilder::new(
         &app,
         &label,
         WebviewUrl::App(format!("index.html#/screenshot/overlay?session={session_id}").into()),
@@ -475,12 +479,16 @@ fn shell_overlay_show(
     .skip_taskbar(true)
     .resizable(false)
     .focused(true)
-    .visible(false)
-    .build()
-    .map_err(|e| {
+    .visible(false);
+    #[cfg(windows)]
+    {
+        builder = builder.background_color(tauri::window::Color(24, 24, 28, 255));
+    }
+    let win = builder.build().map_err(|e| {
         images.0.lock().remove(&label);
         finished.0.lock().remove(&label);
         ready.0.lock().remove(&label);
+        restore_main_window(&app);
         format!("创建截图覆盖层窗口失败: {e}")
     })?;
 
@@ -512,6 +520,7 @@ fn shell_overlay_show(
     if let Err(e) = place {
         let _ = win.close();
         cleanup(&images, &finished, &ready);
+        restore_main_window(&app);
         return Err(e);
     }
 
@@ -520,26 +529,50 @@ fn shell_overlay_show(
         macos_raise_overlay_level(&win);
     }
 
-    // 兜底：8 秒内页面仍未就绪（脚本崩溃/资源加载失败）就关闭覆盖层，
-    // 窗口销毁事件会广播取消通知，主窗不会一直隐藏。
+    // Windows 关键修复：Rust 侧立刻显示窗口并把 WebView2 controller 置为可见，
+    // 不等待隐藏窗口内页面的 shell_overlay_ready（隐藏状态下 JS/IPC 可能被节流）。
+    // 页面加载完冻结帧后仍会调 ready 完成聚焦，二者幂等。
+    #[cfg(windows)]
+    {
+        let _ = win.show();
+        let _ = win.as_ref().show();
+        let _ = win.set_focus();
+        focus_overlay_webview(&app, &label);
+    }
+
+    // 兜底分两级：3 秒未 ready 时强制显示并聚焦（IPC 丢失也能看到界面）；
+    // 再 5 秒仍无 ready（页面脚本彻底崩溃）才关闭覆盖层并恢复主窗。
     let timeout_handle = app.clone();
     let timeout_label = label.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(8));
-        if timeout_handle.get_webview_window(&timeout_label).is_none() {
-            return;
+        let flag = |st: &tauri::State<OverlayReady>| st.0.lock().get(&timeout_label).copied().unwrap_or(false);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let Some(w) = timeout_handle.get_webview_window(&timeout_label) else { return };
+        let ready_now = timeout_handle.try_state::<OverlayReady>().map(|st| flag(&st)).unwrap_or(false);
+        if !ready_now {
+            let _ = w.show();
+            let _ = w.as_ref().show();
+            let _ = w.set_focus();
+            focus_overlay_webview(&timeout_handle, &timeout_label);
         }
-        let is_ready = timeout_handle
-            .try_state::<OverlayReady>()
-            .map(|st| st.0.lock().get(&timeout_label).copied().unwrap_or(false))
-            .unwrap_or(false);
-        if !is_ready {
-            if let Some(w) = timeout_handle.get_webview_window(&timeout_label) {
-                let _ = w.close();
-            }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let Some(w) = timeout_handle.get_webview_window(&timeout_label) else { return };
+        let still_not_ready = timeout_handle.try_state::<OverlayReady>().map(|st| flag(&st)).unwrap_or(false);
+        if !still_not_ready {
+            let _ = w.close();
+            restore_main_window(&timeout_handle);
         }
     });
     Ok(label)
+}
+
+/// 截图结束/异常时由壳层直接恢复主窗，不依赖隐藏主窗里的 JS Promise
+fn restore_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
 }
 
 /// 把键盘焦点真正下发到 webview 内容本身。
@@ -562,11 +595,14 @@ fn shell_overlay_ready(
 ) -> Result<(), String> {
     ready.0.lock().insert(window.label().to_string(), true);
     window.show().map_err(|e| format!("显示覆盖层失败: {e}"))?;
+    // Windows：显式把 WebView2 controller 设为可见，避免隐藏创建时停在 IsVisible=false
+    let _ = window.as_ref().show();
     #[cfg(target_os = "macos")]
     unsafe {
         macos_activate_overlay(&window);
     }
-    window.set_focus().map_err(|e| format!("聚焦覆盖层失败: {e}"))?;
+    // 前台锁可能让 set_focus 暂时失败，不视为致命错误；Focused(true) 事件会再次同步焦点
+    let _ = window.set_focus();
     // 窗口聚焦 ≠ webview 拿到第一响应者，必须再显式聚焦 webview（否则 Esc 无效）
     focus_overlay_webview(window.app_handle(), window.label());
     Ok(())
@@ -595,6 +631,8 @@ fn shell_overlay_finish(
         .map_err(|e| format!("通知截图结果失败: {e}"));
     // 兜底关闭覆盖层：即使页面侧 windowClose 失败，Esc 取消 / 完成截图也一定能退出
     let _ = window.close();
+    // 壳层直接恢复主窗，不依赖隐藏主窗里可能被引擎节流的 JS Promise
+    restore_main_window(&app);
     res
 }
 
@@ -713,6 +751,7 @@ fn main() {
                             serde_json::json!({ "cancelled": true }),
                         );
                     }
+                    restore_main_window(window.app_handle());
                 }
             }
         })
@@ -726,11 +765,12 @@ fn main() {
                     // - 快速截图：Windows Ctrl+Alt+S / macOS ⌥S
                     if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed {
                         let key = shortcut.to_string().to_lowercase();
-                        let topic = if key == "alt+s" || key == "ctrl+alt+s" {
-                            "ck.screenshot"
-                        } else {
-                            "ck.palette"
-                        };
+                        let is_shot = key == "alt+s" || key == "ctrl+alt+s";
+                        // 截图覆盖层仍在时忽略重复触发，避免主窗收到新 capture 请求把当前会话冲掉
+                        if is_shot && app.webview_windows().keys().any(|l| l.starts_with("shot_overlay_")) {
+                            return;
+                        }
+                        let topic = if is_shot { "ck.screenshot" } else { "ck.palette" };
                         let _ = app.emit(topic, ());
                     }
                 })

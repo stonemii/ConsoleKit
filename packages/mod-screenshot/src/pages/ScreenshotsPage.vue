@@ -11,6 +11,7 @@ import {
   isTauri,
   listenTopic,
   revealPath,
+  shellOverlayFinish,
   shellOverlayShow,
   shellPickFile,
   shellPinShow,
@@ -122,8 +123,18 @@ async function startCapture() {
   busy.value = true
   let sessionId = ''
   let unlisten: (() => void) | null = null
+  let fallbackTimer = 0
+  let settled = false
   try {
     if (!isTauri()) throw new Error('全屏选区截图需要在桌面应用中运行')
+
+    // 先挂结果监听再隐藏主窗：Windows 隐藏窗口的 WebView2 会被节流，
+    // 晚注册可能错过覆盖层快速取消/超时发出的 done 事件。
+    let resolveDone!: (v: OverlayDone) => void
+    const done = new Promise<OverlayDone>((r) => {
+      resolveDone = (v) => { if (!settled) { settled = true; r(v) } }
+    })
+    unlisten = await listenTopic<OverlayDone>('ck.screenshot.done', resolveDone)
 
     // 主窗隐藏 → 抓冻结帧（不入库）→ 弹全屏覆盖层；期间主窗保持隐藏
     await windowHide()
@@ -131,12 +142,16 @@ async function startCapture() {
     const session = await store.prepare()
     sessionId = session.sessionId
 
-    let resolveDone!: (v: OverlayDone) => void
-    const done = new Promise<OverlayDone>((r) => { resolveDone = r })
-    unlisten = await listenTopic<OverlayDone>('ck.screenshot.done', resolveDone)
-
     await shellOverlayShow(session.sessionId, session.dataUrl, session.windows, session.geometry)
+    // 壳层兜底：覆盖层未就绪被超时关闭但主窗没收到事件时，主动结束并让壳层恢复主窗
+    fallbackTimer = window.setTimeout(() => {
+      if (settled) return
+      void shellOverlayFinish({ sessionId, cancelled: true }).catch(() => {})
+      resolveDone({ cancelled: true })
+    }, 9000)
     const result = await done
+    window.clearTimeout(fallbackTimer)
+    fallbackTimer = 0
     unlisten?.()
     unlisten = null
     await store.load()
@@ -156,6 +171,7 @@ async function startCapture() {
     const msg = String((e as { message?: string })?.message ?? e)
     store.flash('error', msg.includes('unknown') ? `截图失败：${msg}` : msg)
   } finally {
+    if (fallbackTimer) window.clearTimeout(fallbackTimer)
     unlisten?.()
     await windowShow()
     busy.value = false
