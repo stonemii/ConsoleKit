@@ -9,8 +9,11 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ConfirmDialog, Modal, PageHeader, Skeleton } from '@ck/ui'
 import {
+  deepLinkRegister,
+  deepLinkStatus,
   ipc,
   listenTopic,
+  type NxmHandlerStatus,
   onDragDrop,
   openUrl,
   revealPath,
@@ -257,13 +260,27 @@ const treeFocus = ref('')
 /** 批量操作的"归类/加组"目标 */
 const bulkCat = ref<string>('')
 const bulkGroup = ref<string>('')
-/** N 网链接安装：粘贴 nxm:// 或由协议处理器带进来 */
+/** N 网下载队列：粘贴 nxm:// 或由协议处理器带进来 */
+interface NxmDownloadItem {
+  id: string
+  url: string
+  name: string
+  status: 'downloading' | 'done' | 'error'
+  error?: string
+  bytes?: number
+  md5Ok?: boolean | null
+  at: number
+}
 const nxmOpen = ref(false)
 const nxmUrl = ref('')
-const nxmBusy = ref(false)
 const nxmError = ref('')
+const nxmDownloads = ref<NxmDownloadItem[]>([])
+const nxmDownloading = computed(() => nxmDownloads.value.filter((d) => d.status === 'downloading').length)
 /** 设置里的 N 网 key 草稿 */
 const keyDraft = ref('')
+/** nxm:// 协议关联自检状态 */
+const nxmStatus = ref<NxmHandlerStatus | null>(null)
+const nxmRegBusy = ref(false)
 
 /** 当前详情里被别的 MOD 也提供的文件（用来在文件树里打标） */
 const conflictedRels = computed(() => {
@@ -474,6 +491,34 @@ function syncForm() {
 function openSettings() {
   syncForm()
   settingsOpen.value = true
+  void refreshNxmStatus()
+}
+
+async function refreshNxmStatus() {
+  try {
+    nxmStatus.value = await deepLinkStatus()
+  } catch {
+    nxmStatus.value = null
+  }
+}
+
+async function registerNxmHandler() {
+  nxmRegBusy.value = true
+  try {
+    const r = await deepLinkRegister()
+    nxmStatus.value = r
+    if (r.error) {
+      store.flash('error', r.error)
+    } else if (r.matches || r.ok) {
+      store.flash('info', 'nxm:// 已重新注册到当前 ConsoleKit，重启浏览器后生效')
+    } else {
+      store.flash('error', r.advice || 'nxm:// 注册未完成')
+    }
+  } catch (e) {
+    store.flash('error', `注册 nxm:// 失败：${String(e)}`)
+  } finally {
+    nxmRegBusy.value = false
+  }
 }
 
 async function saveSettings() {
@@ -911,6 +956,7 @@ async function confirmInstallAll() {
   let ok = 0
   let fail = 0
   let lastId = ''
+  const errors: string[] = []
   try {
     for (const [i, item] of list.entries()) {
       if (installCancel.value) {
@@ -928,18 +974,23 @@ async function confirmInstallAll() {
         lastId = r.id
         ok++
         installDone.value = ok
-      } catch {
+      } catch (e) {
         fail++
+        errors.push(`${item.name}：${String((e as { message?: string })?.message ?? e)}`)
       }
     }
     if (lastId) selectedId.value = lastId
     pending.value = []
+    // 失败原因当场亮出来，别让用户以为「点完没反应/卡死」
+    if (errors.length) {
+      store.flash('error', `${errors[0]}${errors.length > 1 ? `（另有 ${errors.length - 1} 个失败）` : ''}`)
+    }
     // 每次安装完必定部署一次，并走统一的部署状态与进度展示
     if (ok) {
       installingText.value = '部署到游戏目录…'
       await runDeploy(`已安装 ${ok} 个${fail ? `（失败 ${fail}）` : ''}`)
-    } else {
-      store.flash('error', `安装失败 ${fail} 个`)
+    } else if (!errors.length) {
+      store.flash('error', '没有可安装的 MOD')
     }
   } finally {
     installingAll.value = false
@@ -1298,40 +1349,56 @@ function nexusPageOf(game: string) {
 
 /**
  * 拿 nxm 链接换文件：下载完直接进安装队列（不跳步骤）。
- * 手动点「下载并加入队列」与深链自动下载走同一个入口。
+ * 手动点「下载并加入队列」与深链自动下载走同一个入口；每条链接在下载面板里保留状态与错误，可重试。
  */
 async function startNxmDownload(rawUrl: string) {
   const url = rawUrl.trim()
   if (!url) return
   nxmUrl.value = url
-  if (!store.nexus.hasKey) {
-    // 弹窗里已有「还没填 API key —— 去设置里填」提示，不再重复写一条 nxmError
-    nxmError.value = ''
-    nxmOpen.value = true
-    return
-  }
-  nxmBusy.value = true
   nxmError.value = ''
-  // 自动下载也把弹窗打开展示「下载中…」；大文件下载期间能看到状态，失败原因也留在这里
   nxmOpen.value = true
+  // 弹窗里已有「还没填 API key —— 去设置里填」提示
+  if (!store.nexus.hasKey) return
+
+  // 同一链接已在下载或已完成就不重复入队；失败的复用条目重试
+  let item = nxmDownloads.value.find((d) => d.url === url && d.status !== 'error')
+  if (!item) {
+    const label = /^nxm:\/\/([^/?#]+)\/mods\/(\d+)\/files\/(\d+)/.exec(url)?.slice(1, 4).join('/')
+    item = {
+      id: `nxm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      url,
+      name: label || 'N 网 MOD',
+      status: 'downloading',
+      at: Date.now(),
+    }
+    nxmDownloads.value = [item, ...nxmDownloads.value]
+  }
+  item.status = 'downloading'
+  item.error = undefined
   try {
     const r = await store.nxmDownload(url)
+    item.status = 'done'
+    item.name = r.name
+    item.bytes = r.bytes
+    item.md5Ok = r.md5Ok
     nexusByPath.set(r.path, { game: r.game, modId: r.modId, fileId: r.fileId })
-    nxmOpen.value = false
     nxmUrl.value = ''
     if (r.md5Ok === false) store.flash('error', 'MD5 对不上：文件可能损坏，建议重新下载')
     await addPaths([r.path])
     if (r.md5Ok === true) store.flash('info', `已下载并校验通过：${r.name}`)
   } catch (e) {
-    nxmError.value = String(e).replace(/^module error:\s*/, '')
-    nxmOpen.value = true
-  } finally {
-    nxmBusy.value = false
+    item.status = 'error'
+    item.error = String(e).replace(/^module error:\s*/, '')
+    nxmError.value = item.error
   }
 }
 
 function doNxmDownload() {
   void startNxmDownload(nxmUrl.value)
+}
+
+function nxmQStatus(d: NxmDownloadItem): string {
+  return d.status === 'downloading' ? '下载中…' : d.status === 'done' ? '已完成' : '失败'
 }
 
 /**
@@ -1626,7 +1693,7 @@ function kb(n: number): string {
               role="menuitem"
               @click="moreOpen = false; openNxm()"
             >
-              从 N 网链接下载…
+              N 网下载{{ nxmDownloads.length ? `队列（${nxmDownloads.length}）` : '…' }}
             </button>
             <button
               class="ctx-item"
@@ -2685,8 +2752,14 @@ function kb(n: number): string {
         </template>
     </Modal>
 
-    <!-- 从 N 网链接安装：粘贴 nxm:// 或由浏览器协议处理器带进来 -->
-        <Modal :open="nxmOpen" @close="nxmOpen = false" title="从 N 网下载">
+    <!-- 从 N 网下载：粘贴 nxm:// 或由浏览器协议处理器带进来，附下载队列 -->
+        <Modal
+          :open="nxmOpen"
+          @close="nxmOpen = false"
+          title="从 N 网下载"
+          :subtitle="nxmDownloading ? `下载中 ${nxmDownloading}` : ''"
+          :layer="40"
+        >
       <ol class="nxm-steps">
         <li>
           打开 N 网页面，找到想装的 MOD
@@ -2717,16 +2790,53 @@ function kb(n: number): string {
       <p class="dlg-hint">
         只有链接自带 key/expires 才能下（这是免费账号的合法路径）；应用内直接搜下载需要 Premium。
       </p>
-      
-      <template #foot><button class="btn ghost" type="button" @click="nxmOpen = false">取消</button>
-        <button class="btn primary" type="button" :disabled="nxmBusy || !nxmUrl.trim()" @click="doNxmDownload">
-          {{ nxmBusy ? '下载中…' : '下载并加入队列' }}
+
+      <div v-if="nxmDownloads.length" class="nxm-queue">
+        <div class="nxm-q-head">
+          <span>下载队列 · {{ nxmDownloads.length }} 条</span>
+          <button
+            class="link"
+            type="button"
+            @click="nxmDownloads = nxmDownloads.filter((d) => d.status === 'downloading')"
+          >
+            清空记录
+          </button>
+        </div>
+        <div v-for="d in nxmDownloads" :key="d.id" class="nxm-q-row">
+          <div class="nxm-q-line">
+            <span class="nxm-q-name">{{ d.name }}</span>
+            <span class="nxm-q-state" :class="d.status">{{ nxmQStatus(d) }}</span>
+          </div>
+          <div v-if="d.error" class="nxm-q-err">{{ d.error }}</div>
+          <div v-else class="nxm-q-meta">
+            <template v-if="d.status === 'done'">
+              {{ kb(d.bytes ?? 0) }}
+              <span v-if="d.md5Ok === true">· MD5 校验通过</span>
+              <span v-else-if="d.md5Ok === false">· MD5 不匹配</span>
+              <span v-else>· 未校验</span>
+            </template>
+            <template v-else-if="d.status === 'downloading'">正在换直链并下载…</template>
+          </div>
+          <button
+            v-if="d.status === 'error'"
+            class="mini"
+            type="button"
+            @click="startNxmDownload(d.url)"
+          >
+            重试
+          </button>
+        </div>
+      </div>
+
+      <template #foot><button class="btn ghost" type="button" @click="nxmOpen = false">关闭</button>
+        <button class="btn primary" type="button" :disabled="!nxmUrl.trim()" @click="doNxmDownload">
+          下载并加入队列
         </button>
         </template>
     </Modal>
 
     <!-- 安装：批量队列（可多选 / 可拖入），坏包只标记自己 -->
-        <Modal :open="pending.length > 0" wide @close="closeInstall">
+        <Modal :open="pending.length > 0 || installingAll" wide :layer="60" @close="closeInstall">
       <template #title>安装 MOD<span v-if="pending.length > 1" class="muted"> · {{ pending.length }} 个包</span></template>
       <p class="dlg-hint">
         安装只解压到 MOD 库，不碰游戏目录。下面的落点预览是从包里实际读出来的，不是猜的。
@@ -2776,19 +2886,34 @@ function kb(n: number): string {
       </div>
       
       
-      <template #foot><span v-if="installingText" class="muted">{{ installingText }}</span>
+      <template #foot><span v-if="installingText" class="muted">{{ installingText }}{{ deploying ? ` ${deployPct}%` : '' }}</span>
         <div
-          v-if="installingAll && pendingChecked.length"
+          v-if="installingAll"
           class="inst-bar"
-          :title="`${installDone} / ${pendingChecked.length} 个已装`"
+          :title="deploying ? `部署 ${deployPct}%` : `${installDone} / ${pendingChecked.length} 个已装`"
         >
           <span
             class="inst-fill"
-            :style="{ width: Math.round((installDone / pendingChecked.length) * 100) + '%' }"
+            :style="{
+              width:
+                (deploying
+                  ? deployPct
+                  : pendingChecked.length
+                    ? Math.round((installDone / pendingChecked.length) * 100)
+                    : 100) + '%',
+            }"
           />
         </div>
         <button
-          v-if="installingAll"
+          v-if="installingAll && deploying"
+          class="btn ghost"
+          type="button"
+          @click="store.deployCancel()"
+        >
+          取消部署
+        </button>
+        <button
+          v-else-if="installingAll"
           class="btn ghost"
           type="button"
           :disabled="installCancel"
@@ -2803,7 +2928,13 @@ function kb(n: number): string {
           :disabled="installingAll || !pendingChecked.length"
           @click="confirmInstallAll"
         >
-          {{ installingAll ? '处理中…' : `安装选中的 ${pendingChecked.length} 个` }}
+          {{
+            installingAll
+              ? deploying
+                ? `部署中… ${deployPct}%`
+                : '安装中…'
+              : `安装选中的 ${pendingChecked.length} 个`
+          }}
         </button>
         </template>
     </Modal>
@@ -2919,6 +3050,21 @@ function kb(n: number): string {
       </div>
       <p class="d-hint">
         免费账号也有 key：N 网 → 设置 → API Access。它只用于换下载直链，不会上传到别处。
+      </p>
+      <div class="d-row vtop">
+        <span class="k">下载协议</span>
+        <span class="v wrap">
+          <span class="deploy-state" :class="nxmStatus?.matches ? 'ok' : 'warn'">
+            {{ !nxmStatus ? '检测中…' : nxmStatus.matches ? 'nxm:// 已关联本应用' : 'nxm:// 未关联本应用' }}
+          </span>
+          <button class="mini" type="button" :disabled="nxmRegBusy" @click="registerNxmHandler">
+            {{ nxmRegBusy ? '注册中…' : '重新注册 nxm://' }}
+          </button>
+        </span>
+      </div>
+      <p v-if="nxmStatus" class="d-hint">
+        {{ nxmStatus.advice }}
+        <span v-if="nxmStatus.handler" class="mono">当前：{{ nxmStatus.handler }}</span>
       </p>
       
       
@@ -3546,6 +3692,54 @@ function kb(n: number): string {
 .nxm-input:focus {
   border-color: var(--ck-accent);
 }
+
+.nxm-queue {
+  margin-top: 12px;
+  border-top: 1px solid var(--ck-line);
+  padding-top: 8px;
+}
+.nxm-q-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ck-on-surface-2);
+  margin-bottom: 6px;
+}
+.nxm-q-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-m);
+  background: var(--ck-panel-sunken);
+  margin-bottom: 5px;
+}
+.nxm-q-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.nxm-q-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--ck-on-surface);
+}
+.nxm-q-state {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+}
+.nxm-q-state.downloading { color: var(--ck-accent); }
+.nxm-q-state.done { color: var(--ck-success); }
+.nxm-q-state.error { color: var(--ck-danger); }
+.nxm-q-meta { font-size: 10px; color: var(--ck-on-surface-3); }
+.nxm-q-err { font-size: 10px; color: var(--ck-danger); word-break: break-word; }
 
 .pend-list {
   display: flex;

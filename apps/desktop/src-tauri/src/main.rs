@@ -300,6 +300,133 @@ fn shell_deep_link_take(state: tauri::State<NxmPending>) -> Vec<String> {
     std::mem::take(&mut *q)
 }
 
+/// 归一化可执行文件路径用于和注册表命令比对（去引号、斜杠统一、忽略大小写）
+#[cfg(any(windows, target_os = "linux"))]
+fn norm_exe_path(s: &str) -> String {
+    s.replace('"', "").replace('/', "\\").to_lowercase()
+}
+
+/// 检查 nxm:// 协议是否指向当前 ConsoleKit。
+/// Windows 读 HKCU/Software/Classes/nxm/shell/open/command（deep-link 插件的 register_all 写这里）；
+/// macOS 只能靠 .app 的 Info.plist 声明且装在 /Applications；Linux 查 xdg-mime。
+fn nxm_handler_status() -> serde_json::Value {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    #[cfg(windows)]
+    let (platform, handler, registered, matches) = {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let handler = hkcu
+            .open_subkey(r"Software\Classes\nxm\shell\open\command")
+            .and_then(|k| k.get_value::<String, _>(""))
+            .unwrap_or_default();
+        let registered = !handler.is_empty();
+        let matches = registered
+            && !exe.is_empty()
+            && norm_exe_path(&handler).contains(&norm_exe_path(&exe));
+        ("windows", handler, registered, matches)
+    };
+
+    #[cfg(target_os = "macos")]
+    let (platform, handler, registered, matches) = {
+        let app = std::env::current_exe()
+            .ok()
+            .and_then(|p| {
+                p.to_string_lossy()
+                    .rsplit_once(".app/")
+                    .map(|(a, _)| format!("{a}.app"))
+            })
+            .unwrap_or_default();
+        let plist = std::path::Path::new(&app)
+            .join("Contents/Info.plist");
+        let declared = std::fs::read_to_string(plist)
+            .map(|s| s.contains("<string>nxm</string>"))
+            .unwrap_or(false);
+        let in_apps = app.starts_with("/Applications/");
+        ("macos", app, declared, declared && in_apps)
+    };
+
+    #[cfg(target_os = "linux")]
+    let (platform, handler, registered, matches) = {
+        let handler = std::process::Command::new("xdg-mime")
+            .args(["query", "default", "x-scheme-handler/nxm"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let registered = !handler.is_empty();
+        let exe_stem = std::path::Path::new(&exe)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let matches = registered
+            && !exe_stem.is_empty()
+            && norm_exe_path(&handler).contains(&norm_exe_path(&exe_stem));
+        ("linux", handler, registered, matches)
+    };
+
+    let advice = if matches {
+        "nxm:// 已指向当前 ConsoleKit。若点「Mod Manager Download」仍无反应，请重启浏览器（Edge/Chrome 会缓存协议选择）；Firefox 需在「设置 → 文件和应用」单独确认 nxm。"
+    } else if platform == "macos" {
+        "macOS 不支持运行时注册协议：请用 Release 的 universal.dmg 把 ConsoleKit 装进 /Applications，再重启浏览器。"
+    } else {
+        "nxm:// 尚未指向当前 ConsoleKit。点「重新注册 nxm://」后重启浏览器；Firefox 还需在「设置 → 文件和应用」把 nxm 设为 ConsoleKit。"
+    };
+    serde_json::json!({
+        "platform": platform,
+        "registered": registered,
+        "matches": matches,
+        "handler": handler,
+        "currentExe": exe,
+        "advice": advice,
+    })
+}
+
+/// 前端「MOD 设置 → N 网下载协议」自检
+#[tauri::command]
+fn shell_deep_link_status() -> serde_json::Value {
+    nxm_handler_status()
+}
+
+/// 一键把当前 exe 重新注册为 nxm:// 处理器（便携版换目录后也靠它刷新）
+#[tauri::command]
+fn shell_deep_link_register(app: tauri::AppHandle) -> serde_json::Value {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        use tauri_plugin_deep_link::DeepLinkExt;
+        if let Err(e) = app.deep_link().register_all() {
+            let mut v = nxm_handler_status();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("ok".into(), serde_json::json!(false));
+                o.insert("error".into(), serde_json::json!(format!("注册失败：{e}")));
+            }
+            return v;
+        }
+        let mut v = nxm_handler_status();
+        let ok = v.get("matches").and_then(|x| x.as_bool()).unwrap_or(false);
+        if let Some(o) = v.as_object_mut() {
+            o.insert("ok".into(), serde_json::json!(ok));
+        }
+        return v;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        let mut v = nxm_handler_status();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("ok".into(), serde_json::json!(false));
+            o.insert(
+                "error".into(),
+                serde_json::json!("macOS 不支持运行时注册协议"),
+            );
+        }
+        v
+    }
+}
+
 /// 保存 PNG 到用户选定路径（截图标注导出用）
 #[tauri::command]
 fn shell_save_png(
@@ -989,6 +1116,8 @@ fn main() {
             shell_save_file,
             shell_open_url,
             shell_deep_link_take,
+            shell_deep_link_status,
+            shell_deep_link_register,
             shell_save_png,
             shell_pin_show,
             shell_pin_get,

@@ -74,6 +74,29 @@ export function deepLinkTake(): Promise<string[]> {
   return shellCall<string[]>('shell_deep_link_take')
 }
 
+/** nxm:// 协议处理器自检结果 */
+export interface NxmHandlerStatus {
+  platform: 'windows' | 'macos' | 'linux'
+  registered: boolean
+  /** 当前处理器是否指向正在运行的 ConsoleKit */
+  matches: boolean
+  handler: string
+  currentExe: string
+  advice: string
+  ok?: boolean
+  error?: string
+}
+
+/** 查询 nxm:// 当前关联的处理器是否指向本应用 */
+export function deepLinkStatus(): Promise<NxmHandlerStatus> {
+  return shellCall<NxmHandlerStatus>('shell_deep_link_status')
+}
+
+/** 把当前 exe 重新注册为 nxm:// 处理器；返回重新自检的结果 */
+export function deepLinkRegister(): Promise<NxmHandlerStatus> {
+  return shellCall<NxmHandlerStatus>('shell_deep_link_register')
+}
+
 /** 目录选择器（技能来源管理 / 命令工作目录） */
 export function shellPickDir(title: string): Promise<string | null> {
   return shellCall<string | null>('shell_pick_dir', { title })

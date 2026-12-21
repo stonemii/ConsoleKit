@@ -408,12 +408,27 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
 
 - 堆叠两层兜底：**单实例插件**（Windows 不额外开第二个窗口）+
   **Rust 待处理队列**（冷启动 / 用户不在 MOD 页 / 前端监听还没挂上时也不丢链接）
-- 收到链接后**自动开始下载**（不再只弹窗等用户点）；失败/无 key 时弹窗留在 `nxmError` 里，
-  无 key 时直接显示「还没填 API key —— 去设置里填」
-- 链接里的游戏在本机没配置时拒绝下载并说明（不装错进当前游戏库）
-- 手动粘贴入口仍保留在「更多 → 从 N 网链接下载…」，与自动下载共用同一套下载逻辑
-- **Windows 便携版**：每次启动调用 `register_all()` 把当前 exe 写入
-  `HKCU\Software\Classes\nxm`（安装版由安装器写；换目录后重启一次即可刷新指向）
+- 收到链接后**自动开始下载**（不再只弹窗等用户点）；「从 N 网下载」面板保留**下载队列**
+  （逐条显示下载中 / 已完成 / 失败、文件大小、MD5 结果、错误原因与「重试」按钮），
+  下载成功自动打开上层的「安装 MOD」队列（`layer=60`，关掉安装弹窗仍能回看下载记录）
+- 无 key 时直接显示「还没填 API key —— 去设置里填」；链接里的游戏在本机没配置时拒绝下载并说明
+- 手动粘贴入口仍在「更多 → N 网下载队列…」，与自动下载共用同一套逻辑
+- **协议关联自检与一键重新注册**（MOD 设置 → 下载协议）：
+  - `shell_deep_link_status`：Windows 读 `HKCU\Software\Classes\nxm\shell\open\command`
+    并比对当前 exe 路径；macOS 读 `.app/Contents/Info.plist` 的 `nxm` 声明且要求在 `/Applications`；
+    Linux 查 `xdg-mime query default x-scheme-handler/nxm`
+  - `shell_deep_link_register`：调用 `deep_link.register_all()` 把当前 exe 写回
+    `HKCU\Software\Classes\nxm`，结果与操作建议当场显示
+  - 浏览器（Edge/Chrome）会缓存协议选择，重新注册后需**重启浏览器**；
+    Firefox 有独立处理器设置（`设置 → 文件和应用 → nxm`），会覆盖系统默认，需单独改
+  - macOS 不支持运行时注册，必须用 Release 的 `universal.dmg` 装进 `/Applications`
+
+### 安装流程防卡死
+
+- `status()` 的 `deployFiles` 改用 `SELECT COUNT(DISTINCT f.rel_path)` 直接统计启用 MOD 的目标路径数，
+  与 `plan().winners().count()` 等价；旧实现每次 `load()` 都全库读行+排序，大库时点安装会长时间阻塞
+- 安装弹窗在「安装中 → 部署中」全程保持打开，显示分阶段进度（安装个数 / 部署百分比），
+  部署阶段可「取消部署」，每个包的失败原因当场 flash，不再静默吞掉
 
 ### 合规边界（不碰）
 

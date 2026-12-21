@@ -568,8 +568,19 @@ impl ModsHandle {
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok((mods, enabled, categories, empty))
         })?;
-        // 部署状态：计划应落盘的文件数 vs 实际部署清单记录数
-        let deploy_files = self.plan().map(|p| p.winners().count() as i64).unwrap_or(0);
+        // 部署状态：启用 MOD 的「不同相对路径」数（等价于部署计划胜者数）vs 实际部署清单记录数。
+        // ⚠ 不要用 self.plan()：它会把全库文件行读进内存并排序，大库时每次 load() 都会长时间阻塞，
+        // 表现为「点安装后界面卡死」。这里用一条 DISTINCT 计数替代，结果一致且只走 SQLite 索引。
+        let deploy_files = self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(DISTINCT f.rel_path) FROM mods_file f
+                 JOIN mods_item m ON m.id = f.mod_id
+                 WHERE m.enabled = 1 AND m.game_id = ?1",
+                [gid],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))
+        })?;
         let deployed_files = self.db.with_conn(|conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM mods_deployed WHERE game_id=?1",
@@ -5035,6 +5046,24 @@ mod tests {
         call(&db, &reg, "undeploy", json!({})).unwrap();
         let s = call(&db, &reg, "status", json!({})).unwrap();
         assert_eq!(s["deployStatus"], "undeployed", "{s}");
+
+        // 两个 MOD 覆盖同一路径：deployFiles 按 distinct rel_path 计（与 plan.winners().count() 等价）
+        let p2 = base.join("b.zip");
+        make_zip(&p2, &[("r6/scripts/a.reds", b"A2"), ("r6/scripts/c.reds", b"C")]);
+        call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({ "path": p2.to_string_lossy(), "name": "B" }),
+        )
+        .unwrap();
+        let s = call(&db, &reg, "status", json!({})).unwrap();
+        assert_eq!(s["deployFiles"], 3, "{s}");
+        assert_eq!(s["deployStatus"], "undeployed", "{s}");
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        let s = call(&db, &reg, "status", json!({})).unwrap();
+        assert_eq!(s["deployStatus"], "deployed", "{s}");
+        assert_eq!(s["deployedFiles"], 3);
 
         let _ = std::fs::remove_dir_all(&base);
     }
