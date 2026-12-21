@@ -410,7 +410,7 @@ fn shell_deep_link_register(app: tauri::AppHandle) -> serde_json::Value {
         if let Some(o) = v.as_object_mut() {
             o.insert("ok".into(), serde_json::json!(ok));
         }
-        return v;
+        v
     }
     #[cfg(target_os = "macos")]
     {
