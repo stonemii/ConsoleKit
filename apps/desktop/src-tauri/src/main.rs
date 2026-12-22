@@ -39,9 +39,25 @@ struct NxmPending(parking_lot::Mutex<Vec<String>>);
 #[derive(Default)]
 struct PinImages(parking_lot::Mutex<HashMap<String, String>>);
 
-/// 全屏选区覆盖层承载的冻结帧与自动识别到的窗口边界
+/// 全屏选区覆盖层承载的小元数据（窗口边界、几何、图片 URL），不含图片本体
 #[derive(Default)]
 struct OverlayImages(parking_lot::Mutex<HashMap<String, serde_json::Value>>);
+
+/// 覆盖层冻结帧 PNG 原始字节，按窗口 label 索引，由自定义协议 ck-shot 直接供给 <img>。
+///
+/// 关键：不让几 MB 的 base64 在主窗 ↔ 壳 ↔ 覆盖层之间来回走 IPC（Windows WebView2
+/// 隐藏节流 + 大 JSON 解析会卡住截图流程）；图片字节全程留在 Rust 进程内。
+#[derive(Default)]
+struct OverlayPngs(parking_lot::Mutex<HashMap<String, Arc<Vec<u8>>>>);
+
+/// 覆盖层冻结帧的专用图片 URL（Windows WebView2 走 http://<scheme>.localhost，其余走 <scheme>://localhost）
+fn overlay_frame_url(label: &str) -> String {
+    if cfg!(windows) {
+        format!("http://ck-shot.localhost/{label}")
+    } else {
+        format!("ck-shot://localhost/{label}")
+    }
+}
 
 /// 覆盖层是否已正常结束；异常关闭时由窗口销毁事件补发取消通知，防主窗卡住
 #[derive(Default)]
@@ -542,35 +558,86 @@ unsafe fn macos_activate_overlay(window: &tauri::WebviewWindow) {
     }
 }
 
-/// Snipaste 式冻结画面覆盖层：在目标显示器上创建铺满整屏的不透明置顶无边框窗。
+/// 一次性启动截图：Rust 内部抓冻结帧 → PNG 字节留在内存 → 建全屏覆盖层。
 ///
-/// 关键点：覆盖层内直接铺「冻结帧截图」，暗化遮罩画在冻结帧之上，因此不依赖 OS 窗口透明
-/// 合成（Tauri 在 macOS 上透明窗需要额外 private API，Windows 高 DPI 下还容易错位）。
-/// 窗口先以隐藏状态创建，等页面把冻结帧铺好并调 `shell_overlay_ready` 后再显示，
-/// 避免用户看到黑屏闪帧；冻结帧与窗口几何按 DPI 精确对齐（见 geometry）。
+/// 相比「prepare 把 base64 返回主窗 → 主窗再传给壳 → 覆盖层再取回」的老链路：
+/// 1. 几 MB 的冻结帧零跨 IPC，避免 Windows WebView2 大 JSON 解析阻塞 / 隐藏节流；
+/// 2. 覆盖层通过 ck-shot 自定义协议直接取 PNG，<img> 由浏览器原生解码；
+/// 3. 主窗只拿到 sessionId，按钮状态与结果事件照旧。
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn shell_overlay_show(
+fn shell_capture_start(
     app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    pngs: tauri::State<OverlayPngs>,
     images: tauri::State<OverlayImages>,
     finished: tauri::State<OverlayFinished>,
     ready: tauri::State<OverlayReady>,
-    session_id: String,
-    data_url: String,
-    windows: serde_json::Value,
-    geometry: serde_json::Value,
-) -> Result<String, String> {
+) -> Result<serde_json::Value, String> {
+    let prepared = {
+        let reg = state.registry.read();
+        reg.call(&state.db, DomainId::Screenshot, "prepare", serde_json::json!({}))
+            .map_err(|e| format!("抓取冻结帧失败: {e}"))?
+    };
+    let session_id = prepared
+        .get("sessionId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "截图准备结果缺少 sessionId".to_string())?
+        .to_string();
+    let data_url = prepared
+        .get("dataUrl")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "截图准备结果缺少冻结帧".to_string())?;
+    let b64 = data_url.split_once(',').map(|(_, b)| b).unwrap_or(data_url);
+    use base64::Engine;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("冻结帧解码失败: {e}"))?;
+
     let label = format!("shot_overlay_{:x}", std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64);
+    pngs.0.lock().insert(label.clone(), Arc::new(png));
     images.0.lock().insert(
         label.clone(),
-        serde_json::json!({ "dataUrl": data_url, "windows": windows, "geometry": geometry }),
+        serde_json::json!({
+            "frameUrl": overlay_frame_url(&label),
+            "windows": prepared.get("windows").cloned().unwrap_or(serde_json::json!([])),
+            "geometry": prepared.get("geometry").cloned().unwrap_or(serde_json::json!({})),
+        }),
     );
     finished.0.lock().insert(label.clone(), false);
     ready.0.lock().insert(label.clone(), false);
 
+    if let Err(e) = create_overlay_window(&app, &label, &session_id, &prepared, &pngs, &images, &finished, &ready) {
+        pngs.0.lock().remove(&label);
+        images.0.lock().remove(&label);
+        finished.0.lock().remove(&label);
+        ready.0.lock().remove(&label);
+        restore_main_window(&app);
+        return Err(e);
+    }
+    Ok(serde_json::json!({ "sessionId": session_id, "label": label }))
+}
+
+/// Snipaste 式冻结画面覆盖层：在目标显示器上创建铺满整屏的不透明置顶无边框窗。
+///
+/// 覆盖层内直接铺「冻结帧截图」，暗化遮罩画在冻结帧之上，因此不依赖 OS 窗口透明合成。
+/// Windows：直接可见创建（深色底防白闪）+ builder 一次设定物理几何，绕开隐藏 WebView2
+/// 节流与 Show 竞争；macOS：隐藏创建，等页面铺好冻结帧后由 `shell_overlay_ready` 显示。
+#[allow(clippy::too_many_arguments)]
+fn create_overlay_window(
+    app: &tauri::AppHandle,
+    label: &str,
+    session_id: &str,
+    prepared: &serde_json::Value,
+    pngs: &tauri::State<OverlayPngs>,
+    images: &tauri::State<OverlayImages>,
+    finished: &tauri::State<OverlayFinished>,
+    ready: &tauri::State<OverlayReady>,
+) -> Result<(), String> {
+    let geometry = prepared.get("geometry").unwrap_or(&serde_json::Value::Null);
     let g = |key: &str| geometry.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
     let frame_w = g("frameWidth").max(1.0);
     let frame_h = g("frameHeight").max(1.0);
@@ -581,19 +648,26 @@ fn shell_overlay_show(
     let display_w = if g("displayWidth") > 0.0 { g("displayWidth") } else { mon_w };
     let display_h = if g("displayHeight") > 0.0 { g("displayHeight") } else { mon_h };
 
-    let cleanup = |images: &tauri::State<OverlayImages>, finished: &tauri::State<OverlayFinished>, ready: &tauri::State<OverlayReady>| {
-        images.0.lock().remove(&label);
-        finished.0.lock().remove(&label);
-        ready.0.lock().remove(&label);
+    let cleanup = |images: &tauri::State<OverlayImages>,
+                   pngs: &tauri::State<OverlayPngs>,
+                   finished: &tauri::State<OverlayFinished>,
+                   ready: &tauri::State<OverlayReady>| {
+        images.0.lock().remove(label);
+        pngs.0.lock().remove(label);
+        finished.0.lock().remove(label);
+        ready.0.lock().remove(label);
     };
 
-    // 窗口先隐藏创建：按显示器几何精确落位后再由 Rust 显示，避免 (0,0) 闪跳。
-    // Windows 的关键差异是不能把「显示窗口」交给隐藏窗口内的 JS 回调（WebView2 在隐藏父窗中
-    // 会被 Chromium 节流，ready 可能永不触发）；place 成功后立即由 Rust show 并显示 webview。
-    #[allow(unused_mut)] // 仅 Windows 分支需要再设 background_color
+    // Windows 直接可见创建；macOS 隐藏创建等 ready，避免黑屏闪帧。
+    #[cfg(windows)]
+    let visible = true;
+    #[cfg(not(windows))]
+    let visible = false;
+
+    #[allow(unused_mut)] // 仅 Windows 分支需要再设 background_color 与物理几何
     let mut builder = tauri::WebviewWindowBuilder::new(
-        &app,
-        &label,
+        app,
+        label,
         WebviewUrl::App(format!("index.html#/screenshot/overlay?session={session_id}").into()),
     )
     .title("截图")
@@ -606,49 +680,30 @@ fn shell_overlay_show(
     .skip_taskbar(true)
     .resizable(false)
     .focused(true)
-    .visible(false);
+    .visible(visible);
     #[cfg(windows)]
     {
-        builder = builder.background_color(tauri::window::Color(24, 24, 28, 255));
+        use tauri::{PhysicalPosition, PhysicalSize};
+        // Windows xcap 返回物理像素（dmPelsWidth/dmPosition），builder 一次落位，
+        // 避免可见窗口创建后再 set_size/set_position 引起的闪跳或 DPI 二次换算。
+        builder = builder
+            .background_color(tauri::window::Color(24, 24, 28, 255))
+            .inner_size(PhysicalSize::new(frame_w.round() as u32, frame_h.round() as u32))
+            .position(PhysicalPosition::new(mon_x.round() as i32, mon_y.round() as i32));
     }
     let win = builder.build().map_err(|e| {
-        images.0.lock().remove(&label);
-        finished.0.lock().remove(&label);
-        ready.0.lock().remove(&label);
-        restore_main_window(&app);
+        cleanup(images, pngs, finished, ready);
         format!("创建截图覆盖层窗口失败: {e}")
     })?;
 
-    // 精确铺满目标显示器：Windows 用物理像素定位；macOS 用逻辑点（CGDisplayBounds）
-    let place: Result<(), String> = (|| {
-        #[cfg(windows)]
-        {
-            use tauri::{PhysicalPosition, PhysicalSize};
-            // Windows xcap 返回的就是物理像素（dmPelsWidth/dmPosition），直接按物理坐标对齐
-            let _ = display_w;
-            let _ = display_h;
-            win.set_size(PhysicalSize::new(frame_w.round() as u32, frame_h.round() as u32))
-                .map_err(|e| format!("设置覆盖层尺寸失败: {e}"))?;
-            win.set_position(PhysicalPosition::new(mon_x.round() as i32, mon_y.round() as i32))
-                .map_err(|e| format!("设置覆盖层位置失败: {e}"))?;
-        }
-        #[cfg(not(windows))]
-        {
-            use tauri::{LogicalPosition, LogicalSize};
-            let _ = (frame_w, frame_h);
-            // macOS：xcap 的 monitor 几何是点（逻辑像素），与 Tauri 逻辑坐标同空间
-            win.set_size(LogicalSize::new(mon_w, mon_h))
-                .map_err(|e| format!("设置覆盖层尺寸失败: {e}"))?;
-            win.set_position(LogicalPosition::new(mon_x, mon_y))
-                .map_err(|e| format!("设置覆盖层位置失败: {e}"))?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = place {
-        let _ = win.close();
-        cleanup(&images, &finished, &ready);
-        restore_main_window(&app);
-        return Err(e);
+    // macOS 用逻辑点（CGDisplayBounds）精确铺满目标显示器；Windows 已在 builder 落位。
+    #[cfg(not(windows))]
+    {
+        use tauri::{LogicalPosition, LogicalSize};
+        win.set_size(LogicalSize::new(mon_w, mon_h))
+            .map_err(|e| format!("设置覆盖层尺寸失败: {e}"))?;
+        win.set_position(LogicalPosition::new(mon_x, mon_y))
+            .map_err(|e| format!("设置覆盖层位置失败: {e}"))?;
     }
 
     #[cfg(target_os = "macos")]
@@ -656,21 +711,19 @@ fn shell_overlay_show(
         macos_raise_overlay_level(&win);
     }
 
-    // Windows 关键修复：Rust 侧立刻显示窗口并把 WebView2 controller 置为可见，
-    // 不等待隐藏窗口内页面的 shell_overlay_ready（隐藏状态下 JS/IPC 可能被节流）。
-    // 页面加载完冻结帧后仍会调 ready 完成聚焦，二者幂等。
+    // Windows：显式把 WebView2 controller 置为可见并聚焦，页面 ready 后仍幂等再调一次。
     #[cfg(windows)]
     {
         let _ = win.show();
         let _ = win.as_ref().show();
         let _ = win.set_focus();
-        focus_overlay_webview(&app, &label);
+        focus_overlay_webview(app, label);
     }
 
     // 兜底分两级：3 秒未 ready 时强制显示并聚焦（IPC 丢失也能看到界面）；
     // 再 5 秒仍无 ready（页面脚本彻底崩溃）才关闭覆盖层并恢复主窗。
     let timeout_handle = app.clone();
-    let timeout_label = label.clone();
+    let timeout_label = label.to_string();
     std::thread::spawn(move || {
         let flag = |st: &tauri::State<OverlayReady>| st.0.lock().get(&timeout_label).copied().unwrap_or(false);
         std::thread::sleep(std::time::Duration::from_secs(3));
@@ -690,7 +743,7 @@ fn shell_overlay_show(
             restore_main_window(&timeout_handle);
         }
     });
-    Ok(label)
+    Ok(())
 }
 
 /// 截图结束/异常时由壳层直接恢复主窗，不依赖隐藏主窗里的 JS Promise
@@ -828,6 +881,27 @@ static BOOT_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::n
 fn main() {
     let _ = BOOT_T0.set(std::time::Instant::now());
     tauri::Builder::default()
+        // 覆盖层冻结帧直出：PNG 字节留在 Rust 内存，由 <img src="ck-shot://..."> 原生加载解码，
+        // 不经 IPC 传 base64（Windows WebView2 大 payload + 隐藏节流下会卡住截图流程）。
+        .register_uri_scheme_protocol("ck-shot", |ctx, request| {
+            let label = request.uri().path().trim_start_matches('/');
+            let png = ctx
+                .app_handle()
+                .try_state::<OverlayPngs>()
+                .and_then(|st| st.0.lock().get(label).cloned());
+            match png {
+                Some(bytes) => tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", "image/png")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(bytes.as_ref().clone())
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new())),
+                None => tauri::http::Response::builder()
+                    .status(404)
+                    .body(Vec::new())
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new())),
+            }
+        })
         // 必须是第一个插件：浏览器把 nxm:// 交给已运行的 ConsoleKit 时会启动第二个进程，
         // 由它把参数转发给第一个进程（Cargo feature = "deep-link" 会喂给 deep-link 插件），
         // 并把主窗口叫出来。没有它，点网页下载只会多开一个进程，原窗口毫无反应。
@@ -861,6 +935,9 @@ fn main() {
                         pins.0.lock().remove(&label);
                     }
                 } else if label.starts_with("shot_overlay_") {
+                    if let Some(pngs) = window.try_state::<OverlayPngs>() {
+                        pngs.0.lock().remove(&label);
+                    }
                     if let Some(images) = window.try_state::<OverlayImages>() {
                         images.0.lock().remove(&label);
                     }
@@ -1008,6 +1085,7 @@ fn main() {
             });
             app.manage(PinImages::default());
             app.manage(OverlayImages::default());
+            app.manage(OverlayPngs::default());
             app.manage(OverlayFinished::default());
             app.manage(OverlayReady::default());
             // 托盘（M5 补课）：左键显示主窗口，右键菜单 显示 / 退出
@@ -1122,7 +1200,7 @@ fn main() {
             shell_pin_show,
             shell_pin_get,
             shell_pin_release,
-            shell_overlay_show,
+            shell_capture_start,
             shell_overlay_ready,
             shell_overlay_get,
             shell_overlay_finish

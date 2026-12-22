@@ -11,8 +11,8 @@ import {
   isTauri,
   listenTopic,
   revealPath,
+  shellCaptureStart,
   shellOverlayFinish,
-  shellOverlayShow,
   shellPickFile,
   shellPinShow,
   usePlatform,
@@ -136,13 +136,11 @@ async function startCapture() {
     })
     unlisten = await listenTopic<OverlayDone>('ck.screenshot.done', resolveDone)
 
-    // 主窗隐藏 → 抓冻结帧（不入库）→ 弹全屏覆盖层；期间主窗保持隐藏
+    // 主窗隐藏 → Rust 内部抓冻结帧并弹全屏覆盖层；期间主窗保持隐藏
     await windowHide()
     await new Promise((r) => setTimeout(r, 260))
-    const session = await store.prepare()
-    sessionId = session.sessionId
-
-    await shellOverlayShow(session.sessionId, session.dataUrl, session.windows, session.geometry)
+    const started = await shellCaptureStart()
+    sessionId = started.sessionId
     // 壳层兜底：覆盖层未就绪被超时关闭但主窗没收到事件时，主动结束并让壳层恢复主窗
     fallbackTimer = window.setTimeout(() => {
       if (settled) return

@@ -1,4 +1,4 @@
-# 截图模块（v0.3.70）
+# 截图模块（v0.3.71）
 
 第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建**冻结画面全屏覆盖层** / 钉图浮窗。
 
@@ -15,7 +15,7 @@
 
 `触发截图 → 框选区域 → 确定区域 → 原地标注 → 完成截图`
 
-1. **触发**：全局快捷键 `⌥S`（macOS）/ `Ctrl+Alt+S`（Windows）或页内「新建截图」→ 隐藏主窗（避免截进自身）→ `screenshot__prepare` 抓目标显示器冻结帧并枚举当前可见窗口（**不入库**）；
+1. **触发**：全局快捷键 `⌥S`（macOS）/ `Ctrl+Alt+S`（Windows）或页内「新建截图」→ 隐藏主窗（避免截进自身）→ `shell_capture_start` 在 Rust 进程内调用 `screenshot__prepare` 抓目标显示器冻结帧并枚举当前可见窗口（**不入库**），PNG 字节留在内存、由 `ck-shot` 自定义协议直供覆盖层 `<img>`，不跨 IPC 传 base64；
 2. **框选区域**（`select` 阶段）：
    - 在冻结画面上直接拖拽框选；选区可拖动、8 个控制点缩放；十字准星辅助；
    - **自动识别窗口**：悬停自动高亮指针下最内层可见窗口并显示标题，单击整窗选中（可开关）；
@@ -45,8 +45,8 @@
 
 | 项 | 做法 |
 | --- | --- |
-| 窗口内容 | 不透明全屏窗，`.visible(false)` 创建并按显示器几何落位后显示：Windows 由 Rust 直接 `show()` + `Webview::show()`（controller 置可见，深色底防白闪），macOS 等页面铺好冻结帧后由 `shell_overlay_ready` 显示，兼顾无闪帧与可靠性 |
-| Windows 几何 | `xcap` 的 `dmPosition/dmPelsWidth` 是**物理像素**；窗口用 `PhysicalPosition/PhysicalSize(frameW, frameH)` 精确铺满该显示器。CSS 视口 = 物理像素 / DPI 缩放（125% → 1.25） |
+| 窗口内容 | 不透明全屏窗：Windows **直接可见创建**（深色底防白闪）+ builder 一次设物理几何，绕开隐藏 WebView2 节流与 `Show` 竞争；macOS `.visible(false)` 隐藏创建，等页面铺好冻结帧后由 `shell_overlay_ready` 显示。冻结帧由 `ck-shot` 自定义协议从 Rust 内存直供 `<img crossorigin="anonymous">`（几 MB 图片不跨 IPC，Canvas 导出不污染） |
+| Windows 几何 | `xcap` 的 `dmPosition/dmPelsWidth` 是**物理像素**；builder 用 `PhysicalPosition/PhysicalSize(frameW, frameH)` 一次铺满该显示器。CSS 视口 = 物理像素 / DPI 缩放（125% → 1.25） |
 | macOS 几何 | `xcap` 的 `CGDisplayBounds` 是**逻辑点**；窗口用 `LogicalPosition/LogicalSize(monitorW, monitorH)` 铺设；页面 CSS 视口 = 冻结帧像素 / 2（Retina） |
 | 页面内映射 | 覆盖层根节点 `fixed inset:0`，冻结帧 `width/height:100%` 铺满；鼠标 CSS 坐标按 `cssToFrame` 换算到冻结帧物理像素，选区框按 `frameToCssRect` 反向映射（`region.ts`，含 Windows 150% / Retina 可逆性单测） |
 | 焦点与 Esc | Windows 显示后立即 `set_focus()` + `Webview::set_focus()`（含 `shell_overlay_ready` 与 `Focused(true)` 重聚焦）；macOS 用 `objc2` 把窗口层级抬到 `NSScreenSaverWindowLevel(1000)` 覆盖菜单栏/Dock，并 `activateIgnoringOtherApps` + `makeKeyAndOrderFront`。**关键**：`WebviewWindow::set_focus` 只聚焦顶层窗口，wry 对 `visible(false)` 创建的窗口不会把 WKWebView 设为第一响应者（Windows 也不会 `MoveFocus`），必须再调 `Webview::set_focus` 把焦点下沉到 webview。`shell_overlay_finish` 在通知主窗后由 Rust 侧兜底 `close()` 覆盖窗并恢复主窗，即使页面侧 `windowClose` 失败，Esc / 完成也一定退出 |
@@ -104,7 +104,7 @@
 | `screenshot__delete` | `id` | `{ id }` |
 | `screenshot__dir` | — | `{ dir }` |
 
-壳级命令：`shell_overlay_show / shell_overlay_ready / shell_overlay_get / shell_overlay_finish`、`shell_pin_show / shell_pin_get / shell_pin_release / shell_save_png`；窗口显隐走 `@ck/kernel` 的 `windowHide / windowShow / windowClose`。
+壳级命令：`shell_capture_start / shell_overlay_ready / shell_overlay_get / shell_overlay_finish`、`shell_pin_show / shell_pin_get / shell_pin_release / shell_save_png`；窗口显隐走 `@ck/kernel` 的 `windowHide / windowShow / windowClose`。
 
 ## 权限与限制
 

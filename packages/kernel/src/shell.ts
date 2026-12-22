@@ -152,19 +152,9 @@ export interface OverlayGeometry {
   scaleY: number
 }
 
-/** 创建 Snipaste 式冻结画面覆盖层（铺满目标显示器的置顶无边框窗，隐藏创建，ready 后显示） */
-export function shellOverlayShow(
-  sessionId: string,
-  dataUrl: string,
-  windows: unknown,
-  geometry: OverlayGeometry
-): Promise<string> {
-  return shellCall<string>('shell_overlay_show', {
-    sessionId,
-    dataUrl,
-    windows,
-    geometry,
-  })
+/** 一次启动截图：Rust 内部抓冻结帧并创建全屏覆盖层；图片字节不走 IPC，仅返回 sessionId */
+export function shellCaptureStart(): Promise<{ sessionId: string; label: string }> {
+  return shellCall<{ sessionId: string; label: string }>('shell_capture_start', {})
 }
 
 /** 覆盖层页面冻结帧铺好并完成首帧渲染后调用：显示窗口、激活应用并聚焦（Esc 等键盘从此生效） */
@@ -172,14 +162,14 @@ export function shellOverlayReady(): Promise<void> {
   return shellCall('shell_overlay_ready', {})
 }
 
-/** 覆盖层窗口按自身 label 取冻结帧、窗口列表和几何信息 */
+/** 覆盖层窗口按自身 label 取冻结帧 URL（ck-shot 自定义协议）、窗口列表与几何 */
 export function shellOverlayGet(): Promise<{
-  dataUrl: string
+  frameUrl: string
   windows: unknown
   geometry: OverlayGeometry
 } | null> {
   return shellCall<{
-    dataUrl: string
+    frameUrl: string
     windows: unknown
     geometry: OverlayGeometry
   } | null>('shell_overlay_get', {})
