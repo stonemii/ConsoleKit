@@ -683,23 +683,33 @@ fn create_overlay_window(
     .visible(visible);
     #[cfg(windows)]
     {
-        use tauri::{PhysicalPosition, PhysicalSize};
-        // Windows xcap 返回物理像素（dmPelsWidth/dmPosition），builder 一次落位，
-        // 避免可见窗口创建后再 set_size/set_position 引起的闪跳或 DPI 二次换算。
+        // builder 的 position/inner_size 只接受逻辑 f64；先按 xcap 的 DPI 缩放给近似落位，
+        // build 后再用 PhysicalPosition/PhysicalSize 精确对齐物理像素。
+        let scale = g("scaleX").max(0.1);
         builder = builder
             .background_color(tauri::window::Color(24, 24, 28, 255))
-            .inner_size(PhysicalSize::new(frame_w.round() as u32, frame_h.round() as u32))
-            .position(PhysicalPosition::new(mon_x.round() as i32, mon_y.round() as i32));
+            .inner_size(display_w, display_h)
+            .position(mon_x / scale, mon_y / scale);
     }
     let win = builder.build().map_err(|e| {
         cleanup(images, pngs, finished, ready);
         format!("创建截图覆盖层窗口失败: {e}")
     })?;
 
-    // macOS 用逻辑点（CGDisplayBounds）精确铺满目标显示器；Windows 已在 builder 落位。
+    // 按显示器几何精确铺满目标显示器：Windows 用物理像素，macOS 用逻辑点（CGDisplayBounds）
+    #[cfg(windows)]
+    {
+        use tauri::{PhysicalPosition, PhysicalSize};
+        let _ = (mon_w, mon_h);
+        win.set_size(PhysicalSize::new(frame_w.round() as u32, frame_h.round() as u32))
+            .map_err(|e| format!("设置覆盖层尺寸失败: {e}"))?;
+        win.set_position(PhysicalPosition::new(mon_x.round() as i32, mon_y.round() as i32))
+            .map_err(|e| format!("设置覆盖层位置失败: {e}"))?;
+    }
     #[cfg(not(windows))]
     {
         use tauri::{LogicalPosition, LogicalSize};
+        let _ = (frame_w, frame_h, display_w, display_h);
         win.set_size(LogicalSize::new(mon_w, mon_h))
             .map_err(|e| format!("设置覆盖层尺寸失败: {e}"))?;
         win.set_position(LogicalPosition::new(mon_x, mon_y))
