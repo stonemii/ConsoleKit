@@ -779,7 +779,7 @@ fn force_foreground_window(win: &tauri::WebviewWindow) {
     let hwnd = win32.hwnd.get() as HWND;
     unsafe {
         let fg = GetForegroundWindow();
-        let fg_tid = if fg != 0 {
+        let fg_tid = if !fg.is_null() {
             let mut pid = 0u32;
             GetWindowThreadProcessId(fg, &mut pid)
         } else {
