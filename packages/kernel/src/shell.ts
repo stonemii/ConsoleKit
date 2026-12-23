@@ -162,14 +162,14 @@ export function shellOverlayReady(): Promise<void> {
   return shellCall('shell_overlay_ready', {})
 }
 
-/** 覆盖层窗口按自身 label 取冻结帧 URL（ck-shot 自定义协议）、窗口列表与几何 */
+/** 覆盖层窗口按自身 label 一次性取冻结帧 dataUrl、窗口列表与几何 */
 export function shellOverlayGet(): Promise<{
-  frameUrl: string
+  dataUrl: string
   windows: unknown
   geometry: OverlayGeometry
 } | null> {
   return shellCall<{
-    frameUrl: string
+    dataUrl: string
     windows: unknown
     geometry: OverlayGeometry
   } | null>('shell_overlay_get', {})

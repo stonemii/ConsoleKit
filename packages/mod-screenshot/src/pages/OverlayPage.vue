@@ -674,12 +674,12 @@ onMounted(async () => {
   syncViewport()
   try {
     const info = await shellOverlayGet()
-    if (!info?.frameUrl) {
+    if (!info?.dataUrl) {
       error.value = '截图会话已失效，按 Esc 退出'
       return
     }
-    // 冻结帧由 ck-shot 自定义协议从 Rust 内存直出，不经 IPC 传 base64
-    dataUrl.value = info.frameUrl
+    // 冻结帧由 Rust 内存一次性直出 dataUrl，同源加载、不污染 Canvas
+    dataUrl.value = info.dataUrl
     geom.value = info.geometry
     windows.value = Array.isArray(info.windows) ? (info.windows as DetectedWindow[]) : []
     // 等 DOM 里的 <img> 解码完成再显示窗口，避免黑屏闪帧。
@@ -722,7 +722,7 @@ onBeforeUnmount(() => {
   <div ref="root" class="overlay-root" @pointerdown="onPointerDown" @pointermove="onPointerMove"
     @pointerup="onPointerUp" @pointercancel="onPointerUp" @dblclick="onDblClick">
     <!-- 冻结帧：1:1 铺满覆盖窗，与刚才看到的桌面完全一致 -->
-    <img ref="imgEl" class="frame" :src="dataUrl" crossorigin="anonymous" alt="" draggable="false" />
+    <img ref="imgEl" class="frame" :src="dataUrl" alt="" draggable="false" />
 
     <!-- 标注画布（全帧物理分辨率，CSS 拉伸到视口，1:1 对应冻结帧） -->
     <canvas v-if="phase === 'annotate'" ref="canvasEl" class="ann-canvas" />

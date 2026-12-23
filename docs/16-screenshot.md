@@ -1,4 +1,4 @@
-# 截图模块（v0.3.72）
+# 截图模块（v0.3.73）
 
 第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建**冻结画面全屏覆盖层** / 钉图浮窗。
 
@@ -15,7 +15,7 @@
 
 `触发截图 → 框选区域 → 确定区域 → 原地标注 → 完成截图`
 
-1. **触发**：全局快捷键 `⌥S`（macOS）/ `Ctrl+Alt+S`（Windows）或页内「新建截图」→ 隐藏主窗（避免截进自身）→ `shell_capture_start` 在 Rust 进程内调用 `screenshot__prepare` 抓目标显示器冻结帧并枚举当前可见窗口（**不入库**），PNG 字节留在内存、由 `ck-shot` 自定义协议直供覆盖层 `<img>`，不跨 IPC 传 base64；
+1. **触发**：全局快捷键 `⌥S`（macOS）/ `Ctrl+Alt+S`（Windows）或页内「新建截图」→ 隐藏主窗（避免截进自身）→ `shell_capture_start` 在 Rust 进程内调用 `screenshot__prepare` 抓目标显示器冻结帧并枚举当前可见窗口（**不入库**），主窗只拿 `sessionId`，dataUrl 留在 Rust 内存由可见的覆盖层单次 `shell_overlay_get` 取回；
 2. **框选区域**（`select` 阶段）：
    - 在冻结画面上直接拖拽框选；选区可拖动、8 个控制点缩放；十字准星辅助；
    - **自动识别窗口**：悬停自动高亮指针下最内层可见窗口并显示标题，单击整窗选中（可开关）；
@@ -45,11 +45,11 @@
 
 | 项 | 做法 |
 | --- | --- |
-| 窗口内容 | 不透明全屏窗：Windows **直接可见创建**（深色底防白闪），绕开隐藏 WebView2 节流与 `Show` 竞争；macOS `.visible(false)` 隐藏创建，等页面铺好冻结帧后由 `shell_overlay_ready` 显示。冻结帧由 `ck-shot` 自定义协议从 Rust 内存直供 `<img crossorigin="anonymous">`（几 MB 图片不跨 IPC，Canvas 导出不污染） |
+| 窗口内容 | 不透明全屏窗：Windows **直接可见创建**（深色底防白闪），绕开隐藏 WebView2 节流与 `Show` 竞争；macOS `.visible(false)` 隐藏创建，等页面铺好冻结帧后由 `shell_overlay_ready` 显示。冻结帧用同源 `data:image/png` 由覆盖层单次 IPC 取回（不用自定义协议：Windows WebView2 跨源 `WebResourceRequested` 拦截易失败导致黑底，且 dataUrl 不会污染 Canvas） |
 | Windows 几何 | `xcap` 的 `dmPosition/dmPelsWidth` 是**物理像素**；builder 按 DPI 换算给逻辑初值，build 后再用 `PhysicalPosition/PhysicalSize(frameW, frameH)` 精确铺满该显示器。CSS 视口 = 物理像素 / DPI 缩放（125% → 1.25） |
 | macOS 几何 | `xcap` 的 `CGDisplayBounds` 是**逻辑点**；窗口用 `LogicalPosition/LogicalSize(monitorW, monitorH)` 铺设；页面 CSS 视口 = 冻结帧像素 / 2（Retina） |
 | 页面内映射 | 覆盖层根节点 `fixed inset:0`，冻结帧 `width/height:100%` 铺满；鼠标 CSS 坐标按 `cssToFrame` 换算到冻结帧物理像素，选区框按 `frameToCssRect` 反向映射（`region.ts`，含 Windows 150% / Retina 可逆性单测） |
-| 焦点与 Esc | Windows 显示后立即 `set_focus()` + `Webview::set_focus()`（含 `shell_overlay_ready` 与 `Focused(true)` 重聚焦）；macOS 用 `objc2` 把窗口层级抬到 `NSScreenSaverWindowLevel(1000)` 覆盖菜单栏/Dock，并 `activateIgnoringOtherApps` + `makeKeyAndOrderFront`。**关键**：`WebviewWindow::set_focus` 只聚焦顶层窗口，wry 对 `visible(false)` 创建的窗口不会把 WKWebView 设为第一响应者（Windows 也不会 `MoveFocus`），必须再调 `Webview::set_focus` 把焦点下沉到 webview。`shell_overlay_finish` 在通知主窗后由 Rust 侧兜底 `close()` 覆盖窗并恢复主窗，即使页面侧 `windowClose` 失败，Esc / 完成也一定退出 |
+| 焦点与 Esc | Windows 显示后用 `AttachThreadInput` 绕过前台锁强制 `SetForegroundWindow`，再 `set_focus()` + `Webview::set_focus()`；macOS 用 `objc2` 抬升到 `NSScreenSaverWindowLevel(1000)` 并激活应用。**关键**：主窗刚隐藏时 Windows 前台锁会让普通 `SetForegroundWindow` 静默失败，覆盖层虽置顶却非活动窗口、WebView2 不渲染也不收键盘；且 **Esc 由 Rust 级全局快捷键在覆盖层存在期间接管**，直接 `cancel_active_overlay` 发取消事件、关覆盖层并恢复主窗，完全不依赖 WebView2 焦点，覆盖层销毁时立即注销以免干扰其他应用。`shell_overlay_finish` 在通知主窗后由 Rust 侧兜底 `close()` 并恢复主窗 |
 | 兜底 | 壳层不再依赖隐藏主窗中的 JS Promise 恢复界面：`shell_overlay_finish` / `Destroyed` / 超时 / 创建失败均调用 `restore_main_window`。覆盖层 3 秒未 ready 由 Rust 强制显示并聚焦，再 5 秒仍无 ready 才关闭并补发取消；前端结果监听提前到隐藏主窗之前，另有 9 秒本地兜底。截图进行中重复按全局热键被忽略 |
 
 覆盖层窗口 label 前缀 `shot_overlay_*`，`capabilities` 已放行窗口操作；`App.vue` 在该路由下只渲染 `<router-view>`（无顶栏/底妆/快捷键），并忽略覆盖层窗口内的全局热键事件，避免路由被冲掉。
