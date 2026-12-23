@@ -673,6 +673,7 @@ onMounted(async () => {
   window.addEventListener('keydown', onKey, true)
   window.addEventListener('resize', syncViewport)
   syncViewport()
+  let gotInfo = false
   try {
     const info = await shellOverlayGet()
     if (!info?.imagePath) {
@@ -684,25 +685,14 @@ onMounted(async () => {
     dataUrl.value = fileAssetUrl(info.imagePath)
     geom.value = info.geometry
     windows.value = Array.isArray(info.windows) ? (info.windows as DetectedWindow[]) : []
-    // 等 DOM 里的 <img> 解码完成再显示窗口，避免黑屏闪帧。
-    // 注意：macOS 隐藏窗口时浏览器会挂起 requestAnimationFrame，绝不能等 rAF（否则永远不就绪）。
-    await nextTick()
-    const domImg = imgEl.value
-    if (domImg && !(domImg.complete && domImg.naturalWidth > 0)) {
-      await new Promise<void>((resolve) => {
-        domImg.addEventListener('load', () => resolve(), { once: true })
-        domImg.addEventListener('error', () => {
-          error.value = '冻结帧加载失败，按 Esc 退出后重试'
-          resolve()
-        }, { once: true })
-      })
-    }
+    gotInfo = true
     await nextTick()
   } catch (e) {
     error.value = String((e as { message?: string })?.message ?? e)
   } finally {
     syncViewport()
-    // 无论成功失败都调 ready：失败时用户能看到错误提示并按 Esc /「退出截图」离开
+    // 拿到会话/几何就立刻 ready 解除壳层看门狗（8s 未 ready 会兜底关窗）：
+    // 图像解码哪怕卡住也不能连带把整个覆盖层拖到超时关闭。
     try {
       await shellOverlayReady()
     } catch (e) {
@@ -710,6 +700,23 @@ onMounted(async () => {
     }
     // 让页面文档也抢一次焦点（webview 已是第一响应者时无副作用）
     try { window.focus() } catch { /* 浏览器预览 / 已关闭 */ }
+  }
+  if (!gotInfo) return
+  // 等 <img> 解码完成把冻结帧画出来；失败只提示（按 Esc / 退出按钮仍可离开）。
+  // 注意：macOS 隐藏窗口时浏览器会挂起 requestAnimationFrame，绝不能等 rAF。
+  await nextTick()
+  const domImg = imgEl.value
+  if (domImg && !(domImg.complete && domImg.naturalWidth > 0)) {
+    await new Promise<void>((resolve) => {
+      const finish = () => resolve()
+      domImg.addEventListener('load', finish, { once: true })
+      domImg.addEventListener('error', () => {
+        error.value = '冻结帧加载失败，按 Esc 退出后重试'
+        finish()
+      }, { once: true })
+      // 极端情况协议请求既不 load 也不 error：最多等 4s 不再挂着
+      window.setTimeout(finish, 4000)
+    })
   }
 })
 

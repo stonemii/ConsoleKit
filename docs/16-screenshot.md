@@ -1,4 +1,4 @@
-# 截图模块（v0.3.75）
+# 截图模块（v0.3.76）
 
 第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建**冻结画面全屏覆盖层** / 钉图浮窗。
 
@@ -86,14 +86,20 @@
 | 覆盖层输入 | 原生事件循环接管 Esc / 修饰键 | 根元素处理 `pointercancel`；工具快捷键忽略 `meta/ctrl/alt`，序号起始值切换即时生效；钉图失败降级为「已保存」并提示，不让截图作废 |
 | 缓存与统计 | 保存后立即看到新结果 | 编辑器保存后清对应缩略图并重载；工具栏张数与字节均取筛选后集合 |
 
-## Windows 覆盖层黑屏 / Esc 失效根治（v0.3.75）
+## Windows 覆盖层黑屏 / Esc 失效根治（v0.3.76）
 
 1. **异步建窗，避开 WebView2 重入**：`shell_capture_start` / `shell_pin_show` 改为 `async fn`（跑在 tokio 工作线程）。同步命令跑在 WebView2 的 `WebMessageReceived` 回调栈里，在其中 `WebviewWindowBuilder::build()` 会触发 WebView2 创建重入——窗口能建出来，但新 WebView2 控制器不初始化，留下整屏深色空窗（黑屏遮罩）。改 async 后 `build()` 从工作线程向主事件循环投递 `CreateWindow`，主线程空闲时处理，WebView2 正常初始化。
 2. **冻结帧不再走 IPC**：几 MB 的 base64 通过 `runCallback` eval 注入在 Windows 上不可靠；改为写 `%TEMP%/consolekit-shots/<sessionId>.png` → `asset_protocol_scope().allow_file()` 单文件放行 → 覆盖层 `convertFileSrc` 加载（`crossorigin="anonymous"`，asset 协议带 `Access-Control-Allow-Origin`，Canvas 不被污染）。`<img v-if="dataUrl">` 等 load 完成再 ready。
 3. **Esc 走 Windows 低级键盘钩子**：`WH_KEYBOARD_LL` 常驻专用线程泵消息循环，仅当存在 `shot_overlay_*` 窗口时拦截 `VK_ESCAPE` → 后台线程 `cancel_active_overlay`，不依赖 WebView2 焦点，也不依赖可能被占用/静默失败的 `RegisterHotKey("Escape")`；macOS 保留全局快捷键。
 4. **辅助窗口不再闪启动页**：`main.ts` 识别 `#/screenshot/overlay` 与 `#/screenshot/pin`，直接移除 `#ck-splash` 且不调用 `revealWindow()`（覆盖层仍由 `shell_overlay_ready` 统一显示与聚焦）。
-5. **主窗兜底不误关自己**：`shell_overlay_finish` 从主窗调用时只查找并关闭覆盖层；主窗侧全程 12s 兜底超时，抓屏/建窗阶段卡住也能收尾恢复主窗。
+5. **主窗兜底不误关自己**：`shell_overlay_finish` 从主窗调用时只查找并关闭覆盖层，主窗自身永不被兜底关闭。
 6. **诊断日志**：`%TEMP%/consolekit-shots/debug.log` 记录 capture_start / allow_file / overlay_ready / overlay_finish / watchdog / 钩子安装结果；覆盖层销毁时删除对应临时 PNG。
+
+## 进入截图后一段时间自动退出（v0.3.76）
+
+- **根因**：主窗 `startCapture` 曾用固定 9~12s 的「总兜底」定时器，超时后无论用户是否还在框选/标注都调用 `shell_overlay_finish` 关掉覆盖层并恢复主窗——覆盖层能正常进入后，这个定时器必然在到点时把截图误关。
+- **修复**：删除会话级总超时，只对「启动阶段」（`windowHide` → `shellCaptureStart` 抓冻结帧 + 建窗）做 15s `Promise.race` 超时；进入覆盖层后由用户完成/取消触发 `done`，异常退出由 Rust 看门狗（仅未 ready 时）和 Destroyed 补发 `done` 兜底。
+- **覆盖层就绪时机**：`shellOverlayGet` 一拿到几何就调用 `shell_overlay_ready`（解除壳层 8s 看门狗），再异步等 `<img>` 解码；解码失败或 4s 未完成只提示，不再拖垮/误关覆盖层。
 
 ## IPC 命令
 

@@ -12,7 +12,6 @@ import {
   listenTopic,
   revealPath,
   shellCaptureStart,
-  shellOverlayFinish,
   shellPickFile,
   shellPinShow,
   usePlatform,
@@ -123,7 +122,7 @@ async function startCapture() {
   busy.value = true
   let sessionId = ''
   let unlisten: (() => void) | null = null
-  let fallbackTimer = 0
+  let startTimer = 0
   let settled = false
   try {
     if (!isTauri()) throw new Error('全屏选区截图需要在桌面应用中运行')
@@ -136,22 +135,25 @@ async function startCapture() {
     })
     unlisten = await listenTopic<OverlayDone>('ck.screenshot.done', resolveDone)
 
-    // 全程兜底（含抓屏/建窗阶段）：12s 内没有任何结果就主动收尾并恢复主窗，
-    // 避免主窗隐藏后卡在「截图中」；壳层的 shell_overlay_finish 从主窗调用只关覆盖层、不关主窗
-    fallbackTimer = window.setTimeout(() => {
-      if (settled) return
-      void shellOverlayFinish({ sessionId, cancelled: true }).catch(() => {})
-      resolveDone({ cancelled: true })
-    }, 12000)
-
-    // 主窗隐藏 → Rust 后台线程抓冻结帧并弹全屏覆盖层；期间主窗保持隐藏
+    // 主窗隐藏 → Rust 后台线程抓冻结帧并弹全屏覆盖层；期间主窗保持隐藏。
+    // 只给「启动阶段」（抓屏 + 建窗）设超时：覆盖层就绪前卡住就报错恢复主窗。
+    // ⚠ 绝不能给整个截图会话设总超时——否则用户还在框选/标注，覆盖层到点会被
+    //   主窗兜底误关（旧版 9~12s 固定兜底就导致「进入后一段时间自动退出」）。
+    // 覆盖层未就绪时由 Rust 看门狗负责关闭并由 Destroyed 补发 done；
+    // 用户完成/取消时覆盖层 emit done 唤醒这里。
     await windowHide()
     await new Promise((r) => setTimeout(r, 260))
-    const started = await shellCaptureStart()
+    const started = await Promise.race([
+      shellCaptureStart(),
+      new Promise<never>((_, reject) => {
+        startTimer = window.setTimeout(
+          () => reject(new Error('启动截图超时，已恢复主窗，请重试')),
+          15000
+        )
+      }),
+    ]).finally(() => window.clearTimeout(startTimer))
     sessionId = started.sessionId
     const result = await done
-    window.clearTimeout(fallbackTimer)
-    fallbackTimer = 0
     unlisten?.()
     unlisten = null
     await store.load()
@@ -171,7 +173,7 @@ async function startCapture() {
     const msg = String((e as { message?: string })?.message ?? e)
     store.flash('error', msg.includes('unknown') ? `截图失败：${msg}` : msg)
   } finally {
-    if (fallbackTimer) window.clearTimeout(fallbackTimer)
+    window.clearTimeout(startTimer)
     unlisten?.()
     await windowShow()
     busy.value = false
