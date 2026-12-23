@@ -76,9 +76,22 @@ async function boot() {
   await router.isReady()
   dismissSplash()
 }
-void boot()
-// 兜底：前端卡住（数据层异常等）时最多 6s 也要把启动页撤掉
-window.setTimeout(dismissSplash, 6000)
+
+/**
+ * 截图覆盖层 / 钉图浮窗是独立辅助窗口：不需要启动页，也不该在冻结帧铺好前自己 show()
+ * （覆盖层由 Rust 侧 shell_overlay_ready 统一显示与聚焦）。
+ */
+const isAuxWindow =
+  window.location.hash.startsWith('#/screenshot/overlay') ||
+  window.location.hash.startsWith('#/screenshot/pin')
+if (isAuxWindow) {
+  document.getElementById('ck-splash')?.remove()
+  void router.isReady()
+} else {
+  void boot()
+  // 兜底：前端卡住（数据层异常等）时最多 6s 也要把启动页撤掉
+  window.setTimeout(dismissSplash, 6000)
+}
 
 // 错误边界（白屏诊断）：渲染错误 / 未捕获异常 / 未处理 rejection 一律可见
 function showFatal(msg: string) {

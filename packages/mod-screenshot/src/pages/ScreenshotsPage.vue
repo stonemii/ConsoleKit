@@ -136,17 +136,19 @@ async function startCapture() {
     })
     unlisten = await listenTopic<OverlayDone>('ck.screenshot.done', resolveDone)
 
-    // 主窗隐藏 → Rust 内部抓冻结帧并弹全屏覆盖层；期间主窗保持隐藏
-    await windowHide()
-    await new Promise((r) => setTimeout(r, 260))
-    const started = await shellCaptureStart()
-    sessionId = started.sessionId
-    // 壳层兜底：覆盖层未就绪被超时关闭但主窗没收到事件时，主动结束并让壳层恢复主窗
+    // 全程兜底（含抓屏/建窗阶段）：12s 内没有任何结果就主动收尾并恢复主窗，
+    // 避免主窗隐藏后卡在「截图中」；壳层的 shell_overlay_finish 从主窗调用只关覆盖层、不关主窗
     fallbackTimer = window.setTimeout(() => {
       if (settled) return
       void shellOverlayFinish({ sessionId, cancelled: true }).catch(() => {})
       resolveDone({ cancelled: true })
-    }, 9000)
+    }, 12000)
+
+    // 主窗隐藏 → Rust 后台线程抓冻结帧并弹全屏覆盖层；期间主窗保持隐藏
+    await windowHide()
+    await new Promise((r) => setTimeout(r, 260))
+    const started = await shellCaptureStart()
+    sessionId = started.sessionId
     const result = await done
     window.clearTimeout(fallbackTimer)
     fallbackTimer = 0

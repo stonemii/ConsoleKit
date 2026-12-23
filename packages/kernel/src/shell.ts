@@ -3,6 +3,7 @@
  * 是 shell 自有的四个 tauri 命令；模块不得使用（R2 边界的壳侧对应物）。
  */
 import { invoke } from '@tauri-apps/api/core'
+import { convertFileSrc } from '@tauri-apps/api/core'
 import { isTauri } from './ipc'
 
 export interface ShellInfo {
@@ -162,14 +163,26 @@ export function shellOverlayReady(): Promise<void> {
   return shellCall('shell_overlay_ready', {})
 }
 
-/** 覆盖层窗口按自身 label 一次性取冻结帧 dataUrl、窗口列表与几何 */
+/**
+ * 把本地文件路径转成 asset 协议 URL（`http://asset.localhost/...`）。
+ * 大体积图片（截图冻结帧等）走这条流式通道，避免经 IPC 回传几 MB base64。
+ */
+export function fileAssetUrl(path: string): string {
+  try {
+    return convertFileSrc(path)
+  } catch {
+    return path
+  }
+}
+
+/** 覆盖层窗口按自身 label 一次性取冻结帧文件路径、窗口列表与几何 */
 export function shellOverlayGet(): Promise<{
-  dataUrl: string
+  imagePath: string
   windows: unknown
   geometry: OverlayGeometry
 } | null> {
   return shellCall<{
-    dataUrl: string
+    imagePath: string
     windows: unknown
     geometry: OverlayGeometry
   } | null>('shell_overlay_get', {})

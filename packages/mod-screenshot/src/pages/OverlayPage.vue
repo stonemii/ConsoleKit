@@ -14,6 +14,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import {
+  fileAssetUrl,
   ipc,
   shellOverlayFinish,
   shellOverlayGet,
@@ -674,23 +675,24 @@ onMounted(async () => {
   syncViewport()
   try {
     const info = await shellOverlayGet()
-    if (!info?.dataUrl) {
+    if (!info?.imagePath) {
       error.value = '截图会话已失效，按 Esc 退出'
       return
     }
-    // 冻结帧由 Rust 内存一次性直出 dataUrl，同源加载、不污染 Canvas
-    dataUrl.value = info.dataUrl
+    // 冻结帧走 Tauri asset 协议流式读取（Rust 已把临时 PNG 加入 asset scope）；
+    // 同源 CORS 头 + crossorigin="anonymous" 保证 Canvas 不被污染
+    dataUrl.value = fileAssetUrl(info.imagePath)
     geom.value = info.geometry
     windows.value = Array.isArray(info.windows) ? (info.windows as DetectedWindow[]) : []
     // 等 DOM 里的 <img> 解码完成再显示窗口，避免黑屏闪帧。
     // 注意：macOS 隐藏窗口时浏览器会挂起 requestAnimationFrame，绝不能等 rAF（否则永远不就绪）。
     await nextTick()
     const domImg = imgEl.value
-    if (domImg && !domImg.complete) {
+    if (domImg && !(domImg.complete && domImg.naturalWidth > 0)) {
       await new Promise<void>((resolve) => {
         domImg.addEventListener('load', () => resolve(), { once: true })
         domImg.addEventListener('error', () => {
-          error.value = '冻结帧加载失败，请按 Esc 退出后重试'
+          error.value = '冻结帧加载失败，按 Esc 退出后重试'
           resolve()
         }, { once: true })
       })
@@ -721,8 +723,9 @@ onBeforeUnmount(() => {
 <template>
   <div ref="root" class="overlay-root" @pointerdown="onPointerDown" @pointermove="onPointerMove"
     @pointerup="onPointerUp" @pointercancel="onPointerUp" @dblclick="onDblClick">
-    <!-- 冻结帧：1:1 铺满覆盖窗，与刚才看到的桌面完全一致 -->
-    <img ref="imgEl" class="frame" :src="dataUrl" alt="" draggable="false" />
+    <!-- 冻结帧：1:1 铺满覆盖窗，与刚才看到的桌面完全一致（asset 协议 + CORS 保证可读 Canvas） -->
+    <img v-if="dataUrl" ref="imgEl" class="frame" :src="dataUrl" crossorigin="anonymous" alt=""
+      draggable="false" />
 
     <!-- 标注画布（全帧物理分辨率，CSS 拉伸到视口，1:1 对应冻结帧） -->
     <canvas v-if="phase === 'annotate'" ref="canvasEl" class="ann-canvas" />

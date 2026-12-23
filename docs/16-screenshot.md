@@ -1,4 +1,4 @@
-# 截图模块（v0.3.74）
+# 截图模块（v0.3.75）
 
 第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建**冻结画面全屏覆盖层** / 钉图浮窗。
 
@@ -15,7 +15,7 @@
 
 `触发截图 → 框选区域 → 确定区域 → 原地标注 → 完成截图`
 
-1. **触发**：全局快捷键 `⌥S`（macOS）/ `Ctrl+Alt+S`（Windows）或页内「新建截图」→ 隐藏主窗（避免截进自身）→ `shell_capture_start` 在 Rust 进程内调用 `screenshot__prepare` 抓目标显示器冻结帧并枚举当前可见窗口（**不入库**），主窗只拿 `sessionId`，dataUrl 留在 Rust 内存由可见的覆盖层单次 `shell_overlay_get` 取回；
+1. **触发**：全局快捷键 `⌥S`（macOS）/ `Ctrl+Alt+S`（Windows）或页内「新建截图」→ 隐藏主窗（避免截进自身）→ `shell_capture_start` 在 **async 工作线程**里调用 `screenshot__prepare` 抓目标显示器冻结帧并枚举当前可见窗口（**不入库**），冻结帧写入临时 PNG 并加入 asset scope，覆盖层通过 `shell_overlay_get` 只拿 `imagePath / windows / geometry`（小 JSON），再用 Tauri asset 协议流式读图；
 2. **框选区域**（`select` 阶段）：
    - 在冻结画面上直接拖拽框选；选区可拖动、8 个控制点缩放；十字准星辅助；
    - **自动识别窗口**：悬停自动高亮指针下最内层可见窗口并显示标题，单击整窗选中（可开关）；
@@ -85,6 +85,15 @@
 | 文件与元数据一致性 | 失败不留孤儿文件 | `save` 写临时文件 → DB 成功 → 原子替换；`delete` 先删文件再删 DB；路径只接受本模块生成的 `<day>/<id>.png` / `.base.png` |
 | 覆盖层输入 | 原生事件循环接管 Esc / 修饰键 | 根元素处理 `pointercancel`；工具快捷键忽略 `meta/ctrl/alt`，序号起始值切换即时生效；钉图失败降级为「已保存」并提示，不让截图作废 |
 | 缓存与统计 | 保存后立即看到新结果 | 编辑器保存后清对应缩略图并重载；工具栏张数与字节均取筛选后集合 |
+
+## Windows 覆盖层黑屏 / Esc 失效根治（v0.3.75）
+
+1. **异步建窗，避开 WebView2 重入**：`shell_capture_start` / `shell_pin_show` 改为 `async fn`（跑在 tokio 工作线程）。同步命令跑在 WebView2 的 `WebMessageReceived` 回调栈里，在其中 `WebviewWindowBuilder::build()` 会触发 WebView2 创建重入——窗口能建出来，但新 WebView2 控制器不初始化，留下整屏深色空窗（黑屏遮罩）。改 async 后 `build()` 从工作线程向主事件循环投递 `CreateWindow`，主线程空闲时处理，WebView2 正常初始化。
+2. **冻结帧不再走 IPC**：几 MB 的 base64 通过 `runCallback` eval 注入在 Windows 上不可靠；改为写 `%TEMP%/consolekit-shots/<sessionId>.png` → `asset_protocol_scope().allow_file()` 单文件放行 → 覆盖层 `convertFileSrc` 加载（`crossorigin="anonymous"`，asset 协议带 `Access-Control-Allow-Origin`，Canvas 不被污染）。`<img v-if="dataUrl">` 等 load 完成再 ready。
+3. **Esc 走 Windows 低级键盘钩子**：`WH_KEYBOARD_LL` 常驻专用线程泵消息循环，仅当存在 `shot_overlay_*` 窗口时拦截 `VK_ESCAPE` → 后台线程 `cancel_active_overlay`，不依赖 WebView2 焦点，也不依赖可能被占用/静默失败的 `RegisterHotKey("Escape")`；macOS 保留全局快捷键。
+4. **辅助窗口不再闪启动页**：`main.ts` 识别 `#/screenshot/overlay` 与 `#/screenshot/pin`，直接移除 `#ck-splash` 且不调用 `revealWindow()`（覆盖层仍由 `shell_overlay_ready` 统一显示与聚焦）。
+5. **主窗兜底不误关自己**：`shell_overlay_finish` 从主窗调用时只查找并关闭覆盖层；主窗侧全程 12s 兜底超时，抓屏/建窗阶段卡住也能收尾恢复主窗。
+6. **诊断日志**：`%TEMP%/consolekit-shots/debug.log` 记录 capture_start / allow_file / overlay_ready / overlay_finish / watchdog / 钩子安装结果；覆盖层销毁时删除对应临时 PNG。
 
 ## IPC 命令
 

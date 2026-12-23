@@ -1,6 +1,6 @@
 [package]
 name = "consolekit"
-version = "0.3.74"
+version = "0.3.75"
 edition = "2021"
 description = "ConsoleKit desktop shell"
 
@@ -12,7 +12,7 @@ tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-deep-link = "2"
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 parking_lot = { workspace = true }
@@ -37,7 +37,9 @@ winreg = "0.56"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_System_LibraryLoader",
   "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
 

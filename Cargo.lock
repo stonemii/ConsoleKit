@@ -686,7 +686,7 @@ checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
 
 [[package]]
 name = "ck-kernel"
-version = "0.3.74"
+version = "0.3.75"
 dependencies = [
  "base64 0.22.1",
  "parking_lot",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-app"
-version = "0.3.74"
+version = "0.3.75"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-bookmark"
-version = "0.3.74"
+version = "0.3.75"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-clippings"
-version = "0.3.74"
+version = "0.3.75"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-command"
-version = "0.3.74"
+version = "0.3.75"
 dependencies = [
  "ck-kernel",
  "portable-pty",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-mods"
-version = "0.3.74"
+version = "0.3.75"
 dependencies = [
  "ck-kernel",
  "md5",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-screenshot"
-version = "0.3.74"
+version = "0.3.75"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-skill"
-version = "0.3.74"
+version = "0.3.75"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "consolekit"
-version = "0.3.74"
+version = "0.3.75"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -2221,6 +2221,12 @@ dependencies = [
  "http-body",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "http-range"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "094497de5e699d605388519b2b6f00ee17bd079043eb6de017d17e62ebcb701b"
 
 [[package]]
 name = "httparse"
@@ -4942,6 +4948,7 @@ dependencies = [
  "gtk",
  "heck 0.5.0",
  "http",
+ "http-range",
  "jni",
  "libc",
  "log",
