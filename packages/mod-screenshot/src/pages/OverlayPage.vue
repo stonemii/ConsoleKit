@@ -20,17 +20,23 @@ import {
   shellOverlayGet,
   shellOverlayReady,
   shellPinShow,
+  shellTextEditing,
   windowClose,
   type OverlayGeometry,
 } from '@ck/kernel'
 import {
   COLORS,
   TOOLS,
+  annBounds,
+  annHandles,
   drawAnnotations,
   exportAnnotated,
   hitTest,
+  hitTestAnnHandle,
   nextAnnId,
+  resizeAnnotation,
   shiftAnnotation,
+  type AnnHandleId,
   type Annotation,
   type BrushAnn,
   type ToolId,
@@ -60,6 +66,7 @@ const root = ref<HTMLElement | null>(null)
 const imgEl = ref<HTMLImageElement | null>(null)
 const canvasEl = ref<HTMLCanvasElement | null>(null)
 const textInputEl = ref<HTMLInputElement | null>(null)
+const sizeWEl = ref<HTMLInputElement | null>(null)
 
 const geom = ref<OverlayGeometry | null>(null)
 const dataUrl = ref('')
@@ -91,6 +98,32 @@ const draft = ref<Annotation | null>(null)
 const textInput = ref<{ x: number; y: number; value: string } | null>(null)
 const undoStack = ref<Annotation[][]>([])
 const redoStack = ref<Annotation[][]>([])
+/** 选区尺寸自定义编辑（左下角尺寸 / 选区角标点击打开） */
+const sizeEdit = ref<{ w: string; h: string } | null>(null)
+/** 已选中的标注：可拖动移动、拖控制点缩放 */
+const selectedAnn = computed(
+  () => anns.value.find((a) => a.id === selectedId.value) ?? null
+)
+const selectedBox = computed(() => {
+  const a = selectedAnn.value
+  if (!a) return null
+  const b = annBounds(a)
+  return rectBox({ x: b.x, y: b.y, width: b.w, height: b.h })
+})
+const selectedHandles = computed(() => {
+  const a = selectedAnn.value
+  if (!a) return []
+  return annHandles(a).map((h) => ({ ...h, css: frameCss(h.x, h.y) }))
+})
+
+interface AnnDragState {
+  mode: 'move' | 'resize'
+  id: string
+  handle?: AnnHandleId
+  start: { x: number; y: number }
+  orig: Annotation
+}
+let annDrag: AnnDragState | null = null
 
 let dragMode: DragMode | null = null
 let activeHandle: Handle | null = null
@@ -100,6 +133,12 @@ let clickCandidate: DetectedWindow | null = null
 let pointerId = -1
 let annCaptureEl: HTMLElement | null = null
 let toastTimer = 0
+let focusTimer = 0
+
+/** 文本框编辑期间让 Windows 低级 Esc 钩子放行，Esc 只取消输入而不退出截图 */
+function syncTextEditing() {
+  void shellTextEditing(!!textInput.value || !!sizeEdit.value).catch(() => {})
+}
 
 // 坐标换算：frame* 是冻结帧物理像素，display* 是覆盖层 CSS 逻辑像素
 const frameW = computed(() => geom.value?.frameWidth ?? 0)
@@ -213,6 +252,10 @@ function handleAt(p: { x: number; y: number }): Handle | null {
 
 function onPointerDown(e: PointerEvent) {
   if (busy.value || phase.value !== 'select' || e.button !== 0) return
+  if (sizeEdit.value) {
+    cancelSizeEdit()
+    return
+  }
   error.value = ''
   const p = toFrame(e)
   start = p
@@ -258,6 +301,10 @@ function onHandleDown(e: PointerEvent, h: Handle) {
 function onPointerMove(e: PointerEvent) {
   const p = toFrame(e)
   cursor.value = p
+  if (phase.value === 'annotate') {
+    onAnnMove(e, p)
+    return
+  }
   if (phase.value !== 'select' || !dragMode) {
     if (phase.value === 'select') {
       hoverWin.value = autoWindow.value && !hasSelection.value
@@ -299,6 +346,10 @@ function onPointerMove(e: PointerEvent) {
 }
 
 function onPointerUp(e: PointerEvent) {
+  if (phase.value === 'annotate') {
+    onAnnUp()
+    return
+  }
   if (phase.value !== 'select' || !dragMode) return
   if (pointerId >= 0) {
     try { root.value?.releasePointerCapture(pointerId) } catch { /* 已释放 */ }
@@ -333,6 +384,8 @@ function enterAnnotate() {
   rect.value = clampRect(rect.value, frameW.value, frameH.value)
   phase.value = 'annotate'
   hoverWin.value = null
+  sizeEdit.value = null
+  syncTextEditing()
   anns.value = []
   undoStack.value = []
   redoStack.value = []
@@ -349,10 +402,12 @@ function backToSelect() {
   anns.value = []
   draft.value = null
   textInput.value = null
+  annDrag = null
   selectedId.value = null
   undoStack.value = []
   redoStack.value = []
   error.value = ''
+  syncTextEditing()
 }
 
 /** 智能识别内容区域：降采样后走背景色差 + 投影算法 */
@@ -386,6 +441,51 @@ function selectFull() {
 function clearSelection() {
   rect.value = null
   hoverWin.value = null
+  sizeEdit.value = null
+  syncTextEditing()
+}
+
+/** 打开左下角尺寸编辑：直接输入选区宽 × 高（像素） */
+function openSizeEdit() {
+  if (phase.value !== 'select' || busy.value) return
+  const q = rect.value
+  sizeEdit.value = {
+    w: q && q.width > 1 ? String(Math.round(q.width)) : '',
+    h: q && q.height > 1 ? String(Math.round(q.height)) : '',
+  }
+  void nextTick(() => {
+    sizeWEl.value?.focus()
+    sizeWEl.value?.select()
+  })
+  syncTextEditing()
+}
+
+function cancelSizeEdit() {
+  sizeEdit.value = null
+  syncTextEditing()
+}
+
+function applyCustomSize() {
+  const edit = sizeEdit.value
+  if (!edit) return
+  const w = Math.round(Number(edit.w))
+  const h = Math.round(Number(edit.h))
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w < 1 || h < 1) {
+    showToast('请输入有效的宽和高（正整数像素）')
+    return
+  }
+  const cw = Math.min(w, frameW.value)
+  const ch = Math.min(h, frameH.value)
+  const q = rect.value
+  const baseX = q ? q.x : cursor.value.x
+  const baseY = q ? q.y : cursor.value.y
+  const x = Math.max(0, Math.min(baseX, frameW.value - cw))
+  const y = Math.max(0, Math.min(baseY, frameH.value - ch))
+  rect.value = { x, y, width: cw, height: ch }
+  hoverWin.value = null
+  sizeEdit.value = null
+  syncTextEditing()
+  showToast(`选区已设为 ${Math.round(cw)} × ${Math.round(ch)}`)
 }
 
 function onDblClick() {
@@ -421,6 +521,7 @@ function redo() {
 function chooseTool(id: ToolId) {
   tool.value = id
   textInput.value = null
+  syncTextEditing()
   render()
 }
 
@@ -454,34 +555,92 @@ function render() {
   const crop = rect.value
     ? { x: rect.value.x, y: rect.value.y, w: rect.value.width, h: rect.value.height }
     : { x: 0, y: 0, w: 0, h: 0 }
-  drawAnnotations(ctx, img, all, crop, {
-    showCropMask: false,
-    selectedId: selectedId.value,
-  })
+  // 选中框与控制点由 DOM 层绘制（命中精度高、且不进入导出）
+  drawAnnotations(ctx, img, all, crop, { showCropMask: false })
+}
+
+function captureAnnPointer(e: PointerEvent) {
+  pointerId = e.pointerId
+  // 统一把指针捕获到覆盖层根节点：无论从选区还是控制点按下，move/up 都能收到
+  annCaptureEl = root.value
+  try { annCaptureEl?.setPointerCapture(e.pointerId) } catch { /* 已释放 */ }
+}
+
+function focusTextInput() {
+  const el = textInputEl.value
+  if (!el) return
+  el.focus({ preventScroll: true })
+  window.clearTimeout(focusTimer)
+  // pointerup 之后浏览器默认焦点处理可能把焦点抢走，补一次聚焦确保键盘/IME 落在输入框
+  focusTimer = window.setTimeout(() => {
+    if (textInput.value) textInputEl.value?.focus({ preventScroll: true })
+  }, 40)
+}
+
+/** 拖动选中标注的控制点：调整箭头端点、矩形/马赛克/画笔大小、序号半径、文字字号 */
+function onAnnHandleDown(e: PointerEvent, handle: AnnHandleId) {
+  if (busy.value || e.button !== 0 || textInput.value || !selectedAnn.value) return
+  e.stopPropagation()
+  e.preventDefault()
+  error.value = ''
+  captureAnnPointer(e)
+  start = toFrame(e)
+  pushUndo()
+  annDrag = { mode: 'resize', id: selectedAnn.value.id, handle, start, orig: selectedAnn.value }
 }
 
 function onAnnDown(e: PointerEvent) {
-  if (busy.value || e.button !== 0 || !rect.value || textInput.value) return
+  if (busy.value || e.button !== 0 || !rect.value || textInput.value || sizeEdit.value) return
   e.stopPropagation()
   const p = toFrame(e)
   if (!pointInRect(p.x, p.y, rect.value)) return
   error.value = ''
-  pointerId = e.pointerId
-  annCaptureEl = e.currentTarget as HTMLElement
-  annCaptureEl.setPointerCapture(e.pointerId)
   start = p
 
-  if (tool.value === 'select') {
-    const hit = hitTest(anns.value, p.x, p.y, 8 * dpr.value)
-    selectedId.value = hit?.id ?? null
-    render()
+  if (tool.value === 'crop') {
+    backToSelect()
+    showToast('请重新框选区域')
     return
   }
   if (tool.value === 'text') {
+    // 文字工具不需要指针捕获：捕获会让 WebView2 的焦点留在画布上，导致输入框打不了字
     textInput.value = { x: p.x, y: p.y, value: '' }
-    void nextTick(() => textInputEl.value?.focus())
+    syncTextEditing()
+    void nextTick(focusTextInput)
     return
   }
+
+  const tol = 8 * dpr.value
+  // 1) 命中选中标注的控制点 → 缩放
+  if (!e.altKey && selectedAnn.value) {
+    const handle = hitTestAnnHandle(selectedAnn.value, p.x, p.y, tol)
+    if (handle) {
+      captureAnnPointer(e)
+      pushUndo()
+      annDrag = { mode: 'resize', id: selectedAnn.value.id, handle, start: p, orig: selectedAnn.value }
+      return
+    }
+  }
+  // 2) 命中已有标注 → 随时选中并拖动移动（Alt + 点击可强制在已有标注上叠加新标注）
+  if (!e.altKey) {
+    const hit = hitTest(anns.value, p.x, p.y, tol)
+    if (hit) {
+      captureAnnPointer(e)
+      selectedId.value = hit.id
+      pushUndo()
+      annDrag = { mode: 'move', id: hit.id, start: p, orig: hit }
+      render()
+      return
+    }
+  }
+
+  if (tool.value === 'select') {
+    selectedId.value = null
+    render()
+    return
+  }
+  captureAnnPointer(e)
+  selectedId.value = null
   pushUndo()
   const common = { id: nextAnnId(), color: color.value, stroke: stroke.value }
   if (tool.value === 'number') {
@@ -508,9 +667,18 @@ function onAnnDown(e: PointerEvent) {
   render()
 }
 
-function onAnnMove(e: PointerEvent) {
+function onAnnMove(e: PointerEvent, p: { x: number; y: number }) {
+  if (annDrag) {
+    const dx = p.x - annDrag.start.x
+    const dy = p.y - annDrag.start.y
+    const updated = annDrag.mode === 'move'
+      ? shiftAnnotation(annDrag.orig, dx, dy)
+      : resizeAnnotation(annDrag.orig, annDrag.handle ?? 'se', dx, dy)
+    anns.value = anns.value.map((a) => (a.id === annDrag?.id ? updated : a))
+    render()
+    return
+  }
   if (!draft.value || !rect.value) return
-  const p = toFrame(e)
   const x = Math.max(rect.value.x, Math.min(p.x, rect.value.x + rect.value.width))
   const y = Math.max(rect.value.y, Math.min(p.y, rect.value.y + rect.value.height))
   const d = draft.value
@@ -531,6 +699,7 @@ function onAnnUp() {
   }
   pointerId = -1
   annCaptureEl = null
+  annDrag = null
   if (!draft.value) return
   const d = draft.value
   draft.value = null
@@ -544,11 +713,21 @@ function onAnnUp() {
   render()
 }
 
+function deleteSelected() {
+  if (!selectedId.value) return
+  pushUndo()
+  anns.value = anns.value.filter((a) => a.id !== selectedId.value)
+  selectedId.value = null
+  render()
+}
+
 function commitText() {
   const input = textInput.value
   if (!input || !rect.value) return
   const value = input.value.trim()
   textInput.value = null
+  window.clearTimeout(focusTimer)
+  syncTextEditing()
   if (!value) return
   pushUndo()
   anns.value.push({
@@ -566,6 +745,8 @@ function commitText() {
 
 function cancelText() {
   textInput.value = null
+  window.clearTimeout(focusTimer)
+  syncTextEditing()
 }
 
 // ---------- 输出 ----------
@@ -636,9 +817,16 @@ async function cancel() {
 }
 
 function onKey(e: KeyboardEvent) {
+  // 文本框编辑中：只拦 Enter / Esc，其余按键（含中文 IME 组合）原样交给输入框
   if (textInput.value) {
+    if (e.isComposing || e.keyCode === 229) return
     if (e.key === 'Enter') { e.preventDefault(); commitText() }
     else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancelText() }
+    return
+  }
+  if (sizeEdit.value) {
+    if (e.key === 'Enter') { e.preventDefault(); applyCustomSize() }
+    else if (e.key === 'Escape') { e.preventDefault(); cancelSizeEdit() }
     return
   }
   if (e.key === 'Escape') {
@@ -661,6 +849,11 @@ function onKey(e: KeyboardEvent) {
       e.preventDefault()
       enterAnnotate()
     }
+    return
+  }
+  if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId.value) {
+    e.preventDefault()
+    deleteSelected()
     return
   }
   if (e.key === 'Enter') { e.preventDefault(); void finish('save'); return }
@@ -724,6 +917,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey, true)
   window.removeEventListener('resize', syncViewport)
   window.clearTimeout(toastTimer)
+  window.clearTimeout(focusTimer)
+  void shellTextEditing(false).catch(() => {})
 })
 </script>
 
@@ -757,7 +952,8 @@ onBeforeUnmount(() => {
         <div class="selection" :style="rectCss(r || EMPTY_RECT)">
           <span v-for="h in HANDLES" :key="h" class="handle" :class="`h-${h}`"
             @pointerdown="onHandleDown($event, h)" />
-          <span class="size-tag" :class="{ outside: !!r && r.y < 34 * dpr }">{{ sizeText }}</span>
+          <span class="size-tag" :class="{ outside: !!r && r.y < 34 * dpr }" title="点击自定义选区尺寸"
+            @pointerdown.stop @click.stop="openSizeEdit">{{ sizeText }} ✎</span>
         </div>
       </template>
 
@@ -778,24 +974,47 @@ onBeforeUnmount(() => {
         <button type="button" @click="autoDetectContent">智能识别内容</button>
         <button type="button" @click="selectFull">全屏</button>
         <span class="sep" />
-        <span class="dim">{{ sizeText }}</span>
+        <button type="button" class="dim-btn" :class="{ on: !!sizeEdit }"
+          title="点击输入自定义选区尺寸（宽 × 高，像素）" @click="openSizeEdit">{{ sizeText }} ✎</button>
         <span class="sep" />
         <button type="button" @click="cancel">退出截图</button>
+      </div>
+      <div v-if="sizeEdit" class="size-editor" :style="{ left: `${viewport.w / 2}px`, top: `${viewport.h - 96}px` }"
+        @pointerdown.stop>
+        <span class="row-label">自定义尺寸</span>
+        <span>宽</span>
+        <input ref="sizeWEl" v-model="sizeEdit.w" type="number" min="1" step="1" placeholder="宽"
+          @keydown.enter.prevent="applyCustomSize" @keydown.esc.prevent.stop="cancelSizeEdit" />
+        <span>×</span>
+        <span>高</span>
+        <input v-model="sizeEdit.h" type="number" min="1" step="1" placeholder="高"
+          @keydown.enter.prevent="applyCustomSize" @keydown.esc.prevent.stop="cancelSizeEdit" />
+        <button type="button" class="primary" @click="applyCustomSize">应用</button>
+        <button type="button" @click="cancelSizeEdit">取消</button>
       </div>
     </template>
 
     <!-- 标注阶段：选区原地不变，所有标注直接画在选区上 -->
     <template v-else>
       <div class="sel-frame" :style="rectCss(r || EMPTY_RECT)" />
-      <div class="ann-hit" :style="rectCss(r || EMPTY_RECT)" @pointerdown="onAnnDown" @pointermove="onAnnMove"
-        @pointerup="onAnnUp" @pointercancel="onAnnUp">
+      <div class="ann-hit" :style="rectCss(r || EMPTY_RECT)" @pointerdown="onAnnDown">
         <input v-if="textInput" ref="textInputEl" v-model="textInput.value" class="text-input" type="text"
           placeholder="输入文字后回车" :style="{
             left: `${((textInput.x - (r?.x ?? 0)) / Math.max(1, r?.width ?? 1)) * 100}%`,
             top: `${((textInput.y - (r?.y ?? 0)) / Math.max(1, r?.height ?? 1)) * 100}%`,
             fontSize: `${fontSize / Math.max(0.1, dpr)}px`,
             color,
-          }" @keydown.enter.prevent="commitText" @keydown.esc.prevent="cancelText" @pointerdown.stop />
+          }" @pointerdown.stop />
+      </div>
+      <!-- 选中标注的缩放框与控制点（仅覆盖层显示，不进入导出） -->
+      <div v-if="selectedBox" class="ann-selection" :style="{
+        left: `${selectedBox.left}px`,
+        top: `${selectedBox.top}px`,
+        width: `${selectedBox.width}px`,
+        height: `${selectedBox.height}px`,
+      }">
+        <span v-for="h in selectedHandles" :key="h.id" class="ann-handle" :class="`ah-${h.id}`"
+          :style="h.css" :title="`拖动调整 (${h.id})`" @pointerdown="onAnnHandleDown($event, h.id)" />
       </div>
 
       <div class="ann-bar" :style="annBarStyle" @pointerdown.stop>
@@ -821,7 +1040,7 @@ onBeforeUnmount(() => {
           <button type="button" @click="finish('pin')">钉图</button>
           <button type="button" class="primary" :disabled="busy" @click="finish('save')">完成 ✓</button>
         </div>
-        <div class="ann-tip">{{ toolHint }} · 选中标注后点色块可换色 · Esc 退出截图</div>
+        <div class="ann-tip">{{ toolHint }} · 点已有标注可直接拖动 / 拖控制点缩放 · Alt+点击叠加 · Del 删除 · Esc 退出</div>
       </div>
     </template>
 
@@ -940,7 +1159,10 @@ html, body, #app {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  pointer-events: auto;
+  cursor: pointer;
 }
+.size-tag:hover { background: rgba(45, 140, 240, 0.92); }
 .size-tag.outside { top: auto; bottom: calc(100% + 6px); }
 .mini-bar {
   position: absolute;
@@ -1001,7 +1223,49 @@ html, body, #app {
 .ann-bar button.primary:hover { background: #4da3ff; }
 .ann-bar button:disabled { opacity: 0.35; cursor: default; }
 .sep { width: 1px; height: 16px; background: rgba(255, 255, 255, 0.18); margin: 0 2px; }
-.dim { padding: 0 4px; font-variant-numeric: tabular-nums; color: rgba(232, 232, 238, 0.7); }
+.dim-btn { font-variant-numeric: tabular-nums; color: #8cc8ff !important; }
+.size-editor {
+  position: absolute;
+  z-index: 13;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: rgba(18, 18, 22, 0.94);
+  color: #e8e8ee;
+  font-size: 11px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.38);
+  white-space: nowrap;
+}
+.size-editor input {
+  width: 64px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font-size: 12px;
+  font-family: inherit;
+  user-select: text;
+  -webkit-user-select: text;
+  outline: none;
+}
+.size-editor input:focus { border-color: #4da3ff; }
+.size-editor button {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #e8e8ee;
+  font-size: 11px;
+  cursor: pointer;
+}
+.size-editor button.primary { background: #2d8cf0; color: #fff; font-weight: 600; }
 .ann-bar {
   flex-direction: column;
   align-items: stretch;
@@ -1031,6 +1295,7 @@ html, body, #app {
 .ann-hit:has(.text-input) { cursor: text; }
 .text-input {
   position: absolute;
+  z-index: 7;
   min-width: 140px;
   padding: 3px 6px;
   border: 1px solid #4da3ff;
@@ -1039,7 +1304,38 @@ html, body, #app {
   outline: none;
   font-family: inherit;
   font-weight: 600;
+  /* 覆盖 .overlay-root 的 user-select: none，否则 WebView2 中光标/IME 会异常 */
+  user-select: text;
+  -webkit-user-select: text;
+  caret-color: #fff;
+  pointer-events: auto;
 }
+.ann-selection {
+  position: absolute;
+  z-index: 6;
+  border: 1px dashed #4da3ff;
+  pointer-events: none;
+}
+.ann-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  background: #fff;
+  border: 1px solid #2d8cf0;
+  border-radius: 2px;
+  pointer-events: auto;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 3px rgba(0, 0, 0, 0.5);
+}
+.ah-nw { cursor: nwse-resize; }
+.ah-n  { cursor: ns-resize; }
+.ah-ne { cursor: nesw-resize; }
+.ah-e  { cursor: ew-resize; }
+.ah-se { cursor: nwse-resize; }
+.ah-s  { cursor: ns-resize; }
+.ah-sw { cursor: nesw-resize; }
+.ah-w  { cursor: ew-resize; }
+.ah-start, .ah-end { cursor: move; border-color: #e5484d; }
 .toast {
   position: absolute;
   left: 50%;

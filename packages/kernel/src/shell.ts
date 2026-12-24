@@ -188,6 +188,15 @@ export function shellOverlayGet(): Promise<{
   } | null>('shell_overlay_get', {})
 }
 
+/**
+ * 通知壳层「覆盖层内有文本框正在输入」：
+ * Windows 的 WH_KEYBOARD_LL Esc 钩子与 macOS 全局 Esc 在编辑期间放行，
+ * 让 Esc 只取消文字输入/尺寸编辑，不直接退出整个截图模式。
+ */
+export function shellTextEditing(editing: boolean): Promise<void> {
+  return shellCall('shell_text_editing', { editing })
+}
+
 /** 覆盖层通知主窗选区结果；事件名 ck.screenshot.done */
 export function shellOverlayFinish(payload: Record<string, unknown>): Promise<void> {
   return shellCall('shell_overlay_finish', { payload })

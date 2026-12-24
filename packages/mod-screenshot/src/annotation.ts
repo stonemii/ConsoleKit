@@ -80,9 +80,9 @@ export const COLORS = [
 ]
 
 export const TOOLS: Array<{ id: ToolId; label: string; hint: string; key: string }> = [
-  { id: 'select', label: '选择', hint: '点选标注后换色 / 删除', key: 'V' },
-  { id: 'crop', label: '裁剪', hint: '框选保留区域，可反复调整', key: 'C' },
-  { id: 'text', label: '文字', hint: '点击放置并输入文字', key: 'T' },
+  { id: 'select', label: '选择', hint: '点选标注后拖动 / 缩放 / 换色 / Del 删除', key: 'V' },
+  { id: 'crop', label: '重选', hint: '重新框选截图区域', key: 'C' },
+  { id: 'text', label: '文字', hint: '点击放置并输入文字（Enter 完成）', key: 'T' },
   { id: 'number', label: '序号', hint: '点击放置 1、2、3… 圆形序号', key: 'N' },
   { id: 'arrow', label: '箭头', hint: '拖拽画指示箭头', key: 'A' },
   { id: 'rect', label: '框选', hint: '拖拽画高亮矩形框', key: 'R' },
@@ -332,7 +332,16 @@ function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: numbe
 export function annBounds(a: Annotation): Rect {
   if (a.type === 'text') {
     const lines = a.text.split('\n').length || 1
-    return { x: a.x, y: a.y, w: Math.max(48, a.text.length * a.fontSize * 0.7), h: lines * a.fontSize * 1.35 }
+    const width = Array.from(a.text).reduce(
+      (sum, ch) => sum + (ch.charCodeAt(0) > 255 ? 1 : 0.62),
+      0
+    ) * a.fontSize
+    return {
+      x: a.x,
+      y: a.y,
+      w: Math.max(48, width + a.fontSize * 0.6),
+      h: lines * a.fontSize * 1.35 + a.fontSize * 0.6,
+    }
   }
   if (a.type === 'number') {
     return { x: a.x - a.radius, y: a.y - a.radius, w: a.radius * 2, h: a.radius * 2 }
@@ -376,6 +385,107 @@ export function hitTest(anns: Annotation[], x: number, y: number, pad = 8): Anno
     }
   }
   return null
+}
+
+export type AnnHandleId =
+  | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
+  | 'start' | 'end'
+
+export interface AnnHandlePoint {
+  id: AnnHandleId
+  x: number
+  y: number
+}
+
+const BOX_HANDLES: Array<{ id: AnnHandleId; fx: number; fy: number }> = [
+  { id: 'nw', fx: 0, fy: 0 },
+  { id: 'n', fx: 0.5, fy: 0 },
+  { id: 'ne', fx: 1, fy: 0 },
+  { id: 'e', fx: 1, fy: 0.5 },
+  { id: 'se', fx: 1, fy: 1 },
+  { id: 's', fx: 0.5, fy: 1 },
+  { id: 'sw', fx: 0, fy: 1 },
+  { id: 'w', fx: 0, fy: 0.5 },
+]
+
+/** 选中标注后可调的控制点：箭头为双端点，矩形/马赛克/画笔为包围框 8 点，序号为四角，文字为右下字号点 */
+export function annHandles(a: Annotation): AnnHandlePoint[] {
+  if (a.type === 'arrow') {
+    return [
+      { id: 'start', x: a.x1, y: a.y1 },
+      { id: 'end', x: a.x2, y: a.y2 },
+    ]
+  }
+  const b = annBounds(a)
+  if (a.type === 'number') {
+    return BOX_HANDLES.filter((h) => h.id === 'nw' || h.id === 'ne' || h.id === 'se' || h.id === 'sw')
+      .map((h) => ({ id: h.id, x: b.x + b.w * h.fx, y: b.y + b.h * h.fy }))
+  }
+  if (a.type === 'text') {
+    return [{ id: 'se', x: b.x + b.w, y: b.y + b.h }]
+  }
+  return BOX_HANDLES.map((h) => ({ id: h.id, x: b.x + b.w * h.fx, y: b.y + b.h * h.fy }))
+}
+
+export function hitTestAnnHandle(
+  a: Annotation,
+  x: number,
+  y: number,
+  tol: number
+): AnnHandleId | null {
+  for (const h of annHandles(a)) {
+    if (Math.abs(x - h.x) <= tol && Math.abs(y - h.y) <= tol) return h.id
+  }
+  return null
+}
+
+/** 按控制点缩放标注，返回新对象（orig 不变，便于撤销栈与响应式替换） */
+export function resizeAnnotation(
+  orig: Annotation,
+  handle: AnnHandleId,
+  dx: number,
+  dy: number
+): Annotation {
+  const minBox = 4
+  if (orig.type === 'arrow') {
+    if (handle === 'start') return { ...orig, x1: orig.x1 + dx, y1: orig.y1 + dy }
+    if (handle === 'end') return { ...orig, x2: orig.x2 + dx, y2: orig.y2 + dy }
+    return orig
+  }
+  if (orig.type === 'number') {
+    if (handle === 'start' || handle === 'end') return orig
+    const h = annHandles(orig).find((v) => v.id === handle)
+    if (!h) return orig
+    const radius = Math.hypot(h.x + dx - orig.x, h.y + dy - orig.y)
+    return { ...orig, radius: Math.max(8, Math.min(120, radius)) }
+  }
+  if (orig.type === 'text') {
+    if (handle !== 'se') return orig
+    return {
+      ...orig,
+      fontSize: Math.max(10, Math.min(96, Math.round(orig.fontSize + (dx + dy) / 4))),
+    }
+  }
+  const b = annBounds(orig)
+  let x1 = b.x
+  let y1 = b.y
+  let x2 = b.x + b.w
+  let y2 = b.y + b.h
+  if (handle.includes('w')) x1 = Math.min(Math.max(0, x1 + dx), x2 - minBox)
+  if (handle.includes('e')) x2 = Math.max(x1 + minBox, x2 + dx)
+  if (handle.includes('n')) y1 = Math.min(Math.max(0, y1 + dy), y2 - minBox)
+  if (handle.includes('s')) y2 = Math.max(y1 + minBox, y2 + dy)
+  const w = Math.max(minBox, x2 - x1)
+  const h = Math.max(minBox, y2 - y1)
+  if (orig.type === 'brush') {
+    const sx = b.w > 0 ? w / b.w : 1
+    const sy = b.h > 0 ? h / b.h : 1
+    return {
+      ...orig,
+      points: orig.points.map(([px, py]) => [x1 + (px - b.x) * sx, y1 + (py - b.y) * sy]),
+    }
+  }
+  return { ...orig, x: x1, y: y1, w, h }
 }
 
 function distToSegment(px: number, py: number, a: [number, number], b: [number, number]): number {

@@ -1,4 +1,4 @@
-# 截图模块（v0.3.76）
+# 截图模块（v0.3.77）
 
 第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建**冻结画面全屏覆盖层** / 钉图浮窗。
 
@@ -18,6 +18,7 @@
 1. **触发**：全局快捷键 `⌥S`（macOS）/ `Ctrl+Alt+S`（Windows）或页内「新建截图」→ 隐藏主窗（避免截进自身）→ `shell_capture_start` 在 **async 工作线程**里调用 `screenshot__prepare` 抓目标显示器冻结帧并枚举当前可见窗口（**不入库**），冻结帧写入临时 PNG 并加入 asset scope，覆盖层通过 `shell_overlay_get` 只拿 `imagePath / windows / geometry`（小 JSON），再用 Tauri asset 协议流式读图；
 2. **框选区域**（`select` 阶段）：
    - 在冻结画面上直接拖拽框选；选区可拖动、8 个控制点缩放；十字准星辅助；
+   - **自定义尺寸**：点击左下角尺寸显示（或选区角标）输入「宽 × 高」像素，回车应用；以原选区左上角为原点，超出屏幕时自动左移/上移容纳；
    - **自动识别窗口**：悬停自动高亮指针下最内层可见窗口并显示标题，单击整窗选中（可开关）；
    - **智能识别内容**：降采样后按外圈背景色差 + 行列投影自动框出中央内容区；
    - 「全屏」一键选整屏；`Esc` **任意阶段直接退出截图模式**；
@@ -26,26 +27,28 @@
 
    | 工具 | 快捷键 | 操作 |
    | --- | --- | --- |
-   | 选择 | V | 点选已有标注，选中后点色块可即时换色 |
-   | 文字 | T | 点击后输入文字，回车确认（Esc 先取消输入） |
+   | 选择 | V | 点选已有标注后拖动 / 缩放 / 换色 / `Del` 删除 |
+   | 重选 | C | 退回选区阶段重新框选 |
+   | 文字 | T | 点击放置并直接输入（支持中文 IME），回车确认，Esc 先取消输入 |
    | 序号 | N | 点击放置圆形数字序号 1、2、3…，可设起始值 |
    | 箭头 | A | 拖拽画指示箭头 |
    | 框选 | R | 拖拽画高亮矩形框 |
    | 马赛克 | M | 拖拽涂抹打码区域 |
    | 画笔 | B | 自由手绘 |
 
+   - **随时移动 / 缩放**：任意工具下点击已有标注即可拖动移动（Alt+点击可在旧标注上叠加新标注）；选中后出现控制点，箭头可拖双端点，矩形/马赛克/画笔可拖 8 个包围点，序号可拖四角改半径，文字可拖右下角改字号；
    - 换色：8 色板 + 自定义颜色；标注粗细 / 字号 / 马赛克块按 DPI 缩放，Retina 与 Windows 高缩放下视觉一致；
    - 撤销 / 重做：`Ctrl/⌘+Z`、`Ctrl/⌘+Shift+Z`，最多 60 步；
    - 「重选区域」退回选区阶段；
 5. **完成截图**：`Enter` / 「完成 ✓」保存；「复制」先写剪贴板再入库；「钉图」入库并弹出置顶浮窗。前端用 `exportAnnotated` 合成裁剪后的标注 PNG，以 `annotatedDataUrl` 调 `screenshot__commit` **一次入库**（只留一条历史）；随后关闭覆盖层，主窗恢复并刷新历史。
 
-**Esc 语义**：`select` / `annotate` 任意阶段按 `Esc` 都退出截图模式并丢弃未保存内容；若正在编辑文字，第一次 `Esc` 只取消输入，第二次 `Esc` 退出。
+**Esc 语义**：`select` / `annotate` 任意阶段按 `Esc` 都退出截图模式并丢弃未保存内容；若正在编辑文字或选区尺寸，第一次 `Esc` 只取消输入，第二次 `Esc` 退出（Windows 低级键盘钩子通过 `shell_text_editing` 放行编辑态的 Esc）。
 
 ## 窗口与坐标系（关键修复）
 
 | 项 | 做法 |
 | --- | --- |
-| 窗口内容 | 不透明全屏窗：Windows **直接可见创建**（深色底防白闪），绕开隐藏 WebView2 节流与 `Show` 竞争；macOS `.visible(false)` 隐藏创建，等页面铺好冻结帧后由 `shell_overlay_ready` 显示。冻结帧用同源 `data:image/png` 由覆盖层单次 IPC 取回（不用自定义协议：Windows WebView2 跨源 `WebResourceRequested` 拦截易失败导致黑底，且 dataUrl 不会污染 Canvas） |
+| 窗口内容 | 不透明全屏窗：Windows **直接可见创建**（深色底防白闪），绕开隐藏 WebView2 节流与 `Show` 竞争；macOS `.visible(false)` 隐藏创建，等页面铺好冻结帧后由 `shell_overlay_ready` 显示。冻结帧写临时 PNG 并加入 asset scope，覆盖层用 `convertFileSrc` 流式读取（不用自定义协议：Windows WebView2 跨源 `WebResourceRequested` 拦截易失败导致黑底；同源 CORS 头 + `crossorigin="anonymous"` 保证 Canvas 不被污染） |
 | Windows 几何 | `xcap` 的 `dmPosition/dmPelsWidth` 是**物理像素**；builder 按 DPI 换算给逻辑初值，build 后再用 `PhysicalPosition/PhysicalSize(frameW, frameH)` 精确铺满该显示器。CSS 视口 = 物理像素 / DPI 缩放（125% → 1.25） |
 | macOS 几何 | `xcap` 的 `CGDisplayBounds` 是**逻辑点**；窗口用 `LogicalPosition/LogicalSize(monitorW, monitorH)` 铺设；页面 CSS 视口 = 冻结帧像素 / 2（Retina） |
 | 页面内映射 | 覆盖层根节点 `fixed inset:0`，冻结帧 `width/height:100%` 铺满；鼠标 CSS 坐标按 `cssToFrame` 换算到冻结帧物理像素，选区框按 `frameToCssRect` 反向映射（`region.ts`，含 Windows 150% / Retina 可逆性单测） |
@@ -101,6 +104,12 @@
 - **修复**：删除会话级总超时，只对「启动阶段」（`windowHide` → `shellCaptureStart` 抓冻结帧 + 建窗）做 15s `Promise.race` 超时；进入覆盖层后由用户完成/取消触发 `done`，异常退出由 Rust 看门狗（仅未 ready 时）和 Destroyed 补发 `done` 兜底。
 - **覆盖层就绪时机**：`shellOverlayGet` 一拿到几何就调用 `shell_overlay_ready`（解除壳层 8s 看门狗），再异步等 `<img>` 解码；解码失败或 4s 未完成只提示，不再拖垮/误关覆盖层。
 
+## 选区自定义尺寸 / 标注二次编辑 / 文字输入修复（v0.3.77）
+
+- **左下角自定义尺寸**：`select` 阶段底部尺寸显示与选区角标可点击，弹出「宽 × 高」输入框，回车应用（自动夹在屏幕内），`Esc` 只关闭编辑；
+- **标注可移动与缩放**：`annotation.ts` 新增 `annHandles / hitTestAnnHandle / resizeAnnotation` 纯函数并加单测；覆盖层用 DOM 选框与手柄实现拖动移动、端点/包围框缩放（箭头双端点、矩形/马赛克/画笔 8 点、序号四角改半径、文字右下改字号）、`Del` 删除；选中框不进入导出 PNG；
+- **文字输入框修复**：文字工具不再对画布 `setPointerCapture`（原实现把 WebView2 焦点留在画布导致输入框打不了字），改为 `nextTick` + 40ms 二次聚焦，输入框显式 `user-select: text`；`onKey` 对中文 IME 合成放行；`shell_text_editing` 让 Windows 低级 `Esc` 钩子与 macOS 全局快捷键在编辑期间放行，使 `Esc` 只取消文字输入。
+
 ## IPC 命令
 
 | 命令 | 参数 | 返回 |
@@ -119,7 +128,7 @@
 | `screenshot__delete` | `id` | `{ id }` |
 | `screenshot__dir` | — | `{ dir }` |
 
-壳级命令：`shell_capture_start / shell_overlay_ready / shell_overlay_get / shell_overlay_finish`、`shell_pin_show / shell_pin_get / shell_pin_release / shell_save_png`；窗口显隐走 `@ck/kernel` 的 `windowHide / windowShow / windowClose`。
+壳级命令：`shell_capture_start / shell_overlay_ready / shell_overlay_get / shell_overlay_finish / shell_text_editing`、`shell_pin_show / shell_pin_get / shell_pin_release / shell_save_png`；窗口显隐走 `@ck/kernel` 的 `windowHide / windowShow / windowClose`。
 
 ## 权限与限制
 

@@ -868,6 +868,9 @@ fn force_foreground_window(win: &tauri::WebviewWindow) {
     }
 }
 
+/// 覆盖层内文本框 / 尺寸输入是否处于编辑态：此时 Esc 只取消输入，不退出整个截图
+static TEXT_EDITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(windows)]
 static ESCAPE_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
@@ -884,6 +887,10 @@ unsafe extern "system" fn escape_hook_proc(code: i32, wparam: usize, lparam: isi
         if w == WM_KEYDOWN || w == WM_SYSKEYDOWN {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
             if kb.vkCode == VK_ESCAPE as u32 {
+                // 正在输入文字/尺寸：放行 Esc 给前端取消输入，不直接退出截图
+                if TEXT_EDITING.load(std::sync::atomic::Ordering::Relaxed) {
+                    return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+                }
                 if let Some(app) = ESCAPE_APP.get() {
                     let has_overlay = app
                         .webview_windows()
@@ -963,6 +970,12 @@ fn shell_overlay_get(
     images.0.lock().get(window.label()).cloned()
 }
 
+/// 覆盖层内文本框编辑状态：编辑期间 Esc 只取消输入，不关闭截图
+#[tauri::command]
+fn shell_text_editing(editing: bool) {
+    TEXT_EDITING.store(editing, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// 覆盖层选完/取消后通知主窗恢复；事件广播给所有窗口，主窗据此刷新历史。
 /// 主窗兜底调用本命令时只关闭覆盖层，绝不关闭主窗自身（曾把主窗关掉导致应用退出）。
 #[tauri::command]
@@ -972,6 +985,7 @@ fn shell_overlay_finish(
     finished: tauri::State<OverlayFinished>,
     payload: serde_json::Value,
 ) -> Result<(), String> {
+    TEXT_EDITING.store(false, std::sync::atomic::Ordering::Relaxed);
     let caller = window.label().to_string();
     let is_overlay = caller.starts_with("shot_overlay_");
     if is_overlay {
@@ -999,6 +1013,7 @@ fn shell_overlay_finish(
 /// Rust 级 Esc 兜底：不依赖 WebView2 焦点，直接取消当前截图覆盖层并恢复主窗。
 /// 覆盖层页面黑屏 / 脚本未挂载 / 焦点丢失时，这条路径仍能退出截图模式。
 fn cancel_active_overlay(app: &tauri::AppHandle) {
+    TEXT_EDITING.store(false, std::sync::atomic::Ordering::Relaxed);
     let Some(label) = app
         .webview_windows()
         .keys()
@@ -1123,6 +1138,7 @@ fn main() {
                         .and_then(|st| st.0.lock().remove(&label))
                         .unwrap_or(false);
                     // 清理壳层状态 + 删除临时冻结帧（含 OverlayFinished 条目）
+                    TEXT_EDITING.store(false, std::sync::atomic::Ordering::Relaxed);
                     purge_overlay_state(window.app_handle(), &label);
                     // 覆盖层被系统关掉 / 崩溃时补发取消，避免主窗一直隐藏
                     if !was_finished {
@@ -1150,6 +1166,9 @@ fn main() {
                         let key = shortcut.to_string().to_lowercase();
                         // Esc 只在截图覆盖层存在期间注册，直接由壳层取消，不依赖 WebView2 焦点
                         if key == "escape" {
+                            if TEXT_EDITING.load(std::sync::atomic::Ordering::Relaxed) {
+                                return;
+                            }
                             cancel_active_overlay(app);
                             return;
                         }
@@ -1389,7 +1408,8 @@ fn main() {
             shell_capture_start,
             shell_overlay_ready,
             shell_overlay_get,
-            shell_overlay_finish
+            shell_overlay_finish,
+            shell_text_editing
         ])
         .run(tauri::generate_context!())
         .expect("error while running consolekit");

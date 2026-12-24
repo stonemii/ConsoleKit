@@ -3,8 +3,11 @@ import {
   annBounds,
   clampCrop,
   contrastText,
+  annHandles,
   hitTest,
+  hitTestAnnHandle,
   normalizeRect,
+  resizeAnnotation,
   shiftAnnotation,
   type Annotation,
 } from './annotation'
@@ -94,5 +97,50 @@ describe('annotation geometry', () => {
     expect(shifted[3]).toMatchObject({ x: 5, y: 10, w: 5, h: 6 })
     expect(shifted[4]).toMatchObject({ x: 5, y: 10 })
     expect(shifted[5]).toMatchObject({ points: [[5, 10], [25, 30]] })
+  })
+
+  it('exposes resize handles for every annotation type', () => {
+    const base = { id: 'a', color: '#e5484d', stroke: 4 }
+    const arrow: Annotation = { ...base, type: 'arrow', x1: 10, y1: 20, x2: 60, y2: 70 }
+    expect(annHandles(arrow).map((h) => [h.id, h.x, h.y])).toEqual([
+      ['start', 10, 20],
+      ['end', 60, 70],
+    ])
+    const rect: Annotation = { ...base, type: 'rect', x: 10, y: 20, w: 40, h: 30 }
+    expect(annHandles(rect)).toHaveLength(8)
+    expect(hitTestAnnHandle(rect, 50, 50, 4)).toBe('se')
+    expect(hitTestAnnHandle(rect, 200, 200, 4)).toBeNull()
+    expect(annHandles({ ...base, type: 'number', x: 50, y: 50, num: 1, radius: 10 })).toHaveLength(4)
+    expect(annHandles({ ...base, type: 'text', x: 10, y: 20, text: 'hi', fontSize: 16 })).toHaveLength(1)
+  })
+
+  it('resizes arrow endpoints and rect corners without mutating source', () => {
+    const arrow: Annotation = { id: 'a1', type: 'arrow', x1: 10, y1: 20, x2: 60, y2: 70, color: '#fff', stroke: 3 }
+    expect(resizeAnnotation(arrow, 'end', 10, -5)).toMatchObject({ x1: 10, y1: 20, x2: 70, y2: 65 })
+    expect(resizeAnnotation(arrow, 'start', 5, 5)).toMatchObject({ x1: 15, y1: 25, x2: 60, y2: 70 })
+    expect(arrow).toMatchObject({ x1: 10, y1: 20, x2: 60, y2: 70 })
+
+    const rect: Annotation = { id: 'r1', type: 'rect', x: 10, y: 20, w: 40, h: 30, color: '#fff', stroke: 3 }
+    expect(resizeAnnotation(rect, 'se', 20, 10)).toMatchObject({ x: 10, y: 20, w: 60, h: 40 })
+    expect(resizeAnnotation(rect, 'nw', 5, 5)).toMatchObject({ x: 15, y: 25, w: 35, h: 25 })
+    // 不允许越过对边缩成负尺寸
+    expect(resizeAnnotation(rect, 'nw', 500, 500)).toMatchObject({ w: 4, h: 4, x: 46, y: 46 })
+    // 西/北边界夹在画布内，不产生负坐标
+    expect(resizeAnnotation(rect, 'w', -20, 0)).toMatchObject({ x: 0, y: 20, w: 50, h: 30 })
+  })
+
+  it('resizes brush by scaling points and number/text by handle', () => {
+    const brush: Annotation = {
+      id: 'b1', type: 'brush', points: [[10, 20], [30, 40], [50, 60]], color: '#fff', stroke: 3,
+    }
+    expect(resizeAnnotation(brush, 'se', 40, 20)).toMatchObject({
+      points: [[10, 20], [50, 50], [90, 80]],
+    })
+
+    const number: Annotation = { id: 'n1', type: 'number', x: 50, y: 50, num: 1, radius: 10, color: '#fff', stroke: 3 }
+    expect(resizeAnnotation(number, 'se', 10, 10)).toMatchObject({ radius: Math.hypot(20, 20) })
+
+    const text: Annotation = { id: 't1', type: 'text', x: 10, y: 20, text: 'abc', fontSize: 16, color: '#fff', stroke: 3 }
+    expect(resizeAnnotation(text, 'se', 20, 20)).toMatchObject({ fontSize: 26 })
   })
 })
