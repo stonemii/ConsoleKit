@@ -208,6 +208,25 @@ function floatBarStyle(halfWidth: number, height: number) {
 const miniBarStyle = computed(() => floatBarStyle(110, 40))
 const annBarStyle = computed(() => floatBarStyle(300, 118))
 
+/** 四块遮罩替代 9999px box-shadow：选区镂空等价于四块压暗矩形，避免每次移动鼠标全屏重绘 */
+const maskPieces = computed(() => {
+  const q = rect.value
+  if (!q) return null
+  const b = rectBox(q)
+  const vw = viewport.value.w
+  const vh = viewport.value.h
+  const left = Math.max(0, Math.min(vw, b.left))
+  const top = Math.max(0, Math.min(vh, b.top))
+  const right = Math.max(left, Math.min(vw, b.left + b.width))
+  const bottom = Math.max(top, Math.min(vh, b.top + b.height))
+  return {
+    top: { left: '0px', top: '0px', width: `${vw}px`, height: `${top}px` },
+    bottom: { left: '0px', top: `${bottom}px`, width: `${vw}px`, height: `${Math.max(0, vh - bottom)}px` },
+    left: { left: '0px', top: `${top}px`, width: `${left}px`, height: `${bottom - top}px` },
+    right: { left: `${right}px`, top: `${top}px`, width: `${vw - right}px`, height: `${bottom - top}px` },
+  }
+})
+
 function showToast(msg: string) {
   toast.value = msg
   window.clearTimeout(toastTimer)
@@ -548,6 +567,16 @@ function setColor(c: string) {
   }
 }
 
+let renderRaf = 0
+/** 指针高频移动时合并到每帧一次重绘，避免同帧多次清屏/绘制 */
+function scheduleRender() {
+  if (renderRaf) return
+  renderRaf = window.requestAnimationFrame(() => {
+    renderRaf = 0
+    render()
+  })
+}
+
 function render() {
   const canvas = canvasEl.value
   const img = imgEl.value
@@ -562,8 +591,8 @@ function render() {
   const crop = rect.value
     ? { x: rect.value.x, y: rect.value.y, w: rect.value.width, h: rect.value.height }
     : { x: 0, y: 0, w: 0, h: 0 }
-  // 选中框与控制点由 DOM 层绘制（命中精度高、且不进入导出）
-  drawAnnotations(ctx, img, all, crop, { showCropMask: false })
+  // 底层已有冻结帧 <img>，画布只画标注（drawBase: false），避免拖动时每帧重绘 4K 底图
+  drawAnnotations(ctx, img, all, crop, { showCropMask: false, drawBase: false })
 }
 
 function captureAnnPointer(e: PointerEvent) {
@@ -682,7 +711,7 @@ function onAnnMove(e: PointerEvent, p: { x: number; y: number }) {
       ? shiftAnnotation(annDrag.orig, dx, dy)
       : resizeAnnotation(annDrag.orig, annDrag.handle ?? 'se', dx, dy)
     anns.value = anns.value.map((a) => (a.id === annDrag?.id ? updated : a))
-    render()
+    scheduleRender()
     return
   }
   if (!draft.value || !rect.value) return
@@ -697,7 +726,7 @@ function onAnnMove(e: PointerEvent, p: { x: number; y: number }) {
   } else if (d.type === 'brush') {
     ;(d as BrushAnn).points.push([x, y])
   }
-  render()
+  scheduleRender()
 }
 
 function onAnnUp() {
@@ -923,6 +952,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey, true)
   window.removeEventListener('resize', syncViewport)
+  if (renderRaf) window.cancelAnimationFrame(renderRaf)
   window.clearTimeout(toastTimer)
   window.clearTimeout(focusTimer)
   void shellTextEditing(false).catch(() => {})
@@ -939,9 +969,14 @@ onBeforeUnmount(() => {
     <!-- 标注画布（全帧物理分辨率，CSS 拉伸到视口，1:1 对应冻结帧） -->
     <canvas v-if="phase === 'annotate'" ref="canvasEl" class="ann-canvas" />
 
-    <!-- 全屏暗化遮罩 / 选区镂空遮罩：选区内保持原亮度，选区外半透明压暗 -->
+    <!-- 全屏暗化遮罩 / 选区镂空遮罩：选区内保持原亮度，四块矩形压暗选区外 -->
     <div v-if="!hasSelection" class="mask full" />
-    <div v-else class="mask cutout" :class="{ annotating: phase === 'annotate' }" :style="rectCss(r || EMPTY_RECT)" />
+    <template v-else-if="maskPieces">
+      <div class="mask part" :class="{ annotating: phase === 'annotate' }" :style="maskPieces.top" />
+      <div class="mask part" :class="{ annotating: phase === 'annotate' }" :style="maskPieces.bottom" />
+      <div class="mask part" :class="{ annotating: phase === 'annotate' }" :style="maskPieces.left" />
+      <div class="mask part" :class="{ annotating: phase === 'annotate' }" :style="maskPieces.right" />
+    </template>
 
     <!-- 选区阶段：十字准星 + 窗口悬停高亮 + 选区框与控制点 -->
     <template v-if="phase === 'select'">
@@ -1093,12 +1128,12 @@ html, body, #app {
   inset: 0;
   background: rgba(0, 0, 0, 0.38);
 }
-/* 选区镂空：box-shadow 铺满选区之外，选区内透出冻结帧原亮度 */
-.mask.cutout {
-  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);
+/* 选区镂空：四块遮罩矩形压暗选区外，避免 9999px box-shadow 每帧重绘 */
+.mask.part {
+  background: rgba(0, 0, 0, 0.45);
 }
-.mask.cutout.annotating {
-  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.58);
+.mask.part.annotating {
+  background: rgba(0, 0, 0, 0.58);
 }
 .cross-x, .cross-y {
   position: absolute;

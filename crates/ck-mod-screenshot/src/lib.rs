@@ -268,13 +268,14 @@ impl ScreenshotModule {
     }
 
     /// 把 xcap 抓到的 RGBA 图像编码为 PNG 字节。
-    /// 用 Fast 压缩 + NoFilter + 直接写 raw 像素：4K 冻结帧从数百 ms 降到数十 ms，
-    /// 且不 clone 整张图；本地临时文件与历史图对体积不敏感，换取启动丝滑。
+    /// Fast 压缩 + Adaptive 过滤 + 直接写 raw 像素：既不 clone 整张图，又把冻结帧体积
+    /// 控制在合理范围（NoFilter 会让真实桌面截图体积暴涨数倍，WebView2 解码/上传 GPU
+    /// 纹理变慢，覆盖层交互明显卡顿）。
     fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, KernelError> {
         use xcap::image::codecs::png::{CompressionType, FilterType, PngEncoder};
         use xcap::image::{ImageEncoder, ExtendedColorType};
         let mut buf = std::io::Cursor::new(Vec::new());
-        let encoder = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::NoFilter);
+        let encoder = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Adaptive);
         encoder
             .write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
             .map_err(|e| KernelError::Module(format!("PNG 编码失败: {e}")))?;

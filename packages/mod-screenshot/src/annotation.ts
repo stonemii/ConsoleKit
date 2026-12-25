@@ -140,9 +140,14 @@ export function contrastText(color: string): string {
   return lum > 0.62 ? '#18181b' : '#ffffff'
 }
 
+/** 马赛克取样的未标注底图缓存（按 img 元素弱引用，避免拖动时反复复制 4K 图） */
+const SOURCE_BASE_CACHE = new WeakMap<HTMLImageElement, HTMLCanvasElement>()
+
 export interface DrawOptions {
   /** 预览时给裁剪区外盖一层暗色并显示虚线框；导出时传 false */
   showCropMask?: boolean
+  /** 覆盖层预览时底层已有冻结帧 <img>，设 false 只画标注，省去每帧重绘 4K 底图 */
+  drawBase?: boolean
   selectedId?: string | null
 }
 
@@ -156,18 +161,22 @@ export function drawAnnotations(
   const w = base.naturalWidth || base.width
   const h = base.naturalHeight || base.height
   ctx.clearRect(0, 0, w, h)
-  ctx.drawImage(base, 0, 0, w, h)
+  if (opts.drawBase !== false) {
+    ctx.drawImage(base, 0, 0, w, h)
+  }
 
-  // 马赛克始终取「未标注底图」的像素，后加马赛克不会把之前画的文字/箭头一起糊掉
-  let sourceCanvas: HTMLCanvasElement | null = null
+  // 马赛克始终取「未标注底图」的像素，后加马赛克不会把之前画的文字/箭头一起糊掉。
+  // 按底图元素缓存离屏 canvas：拖动马赛克时不必每帧重建并复制整张 4K 底图。
   const sourceBase = (): HTMLCanvasElement => {
-    if (!sourceCanvas) {
-      sourceCanvas = document.createElement('canvas')
-      sourceCanvas.width = w
-      sourceCanvas.height = h
-      sourceCanvas.getContext('2d')?.drawImage(base, 0, 0, w, h)
+    let c = SOURCE_BASE_CACHE.get(base)
+    if (!c) {
+      c = document.createElement('canvas')
+      c.width = w
+      c.height = h
+      c.getContext('2d')?.drawImage(base, 0, 0, w, h)
+      SOURCE_BASE_CACHE.set(base, c)
     }
-    return sourceCanvas
+    return c
   }
 
   for (const a of anns) {

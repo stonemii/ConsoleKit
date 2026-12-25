@@ -1,4 +1,4 @@
-# 截图模块（v0.3.80）
+# 截图模块（v0.3.81）
 
 第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建**冻结画面全屏覆盖层** / 钉图浮窗。
 
@@ -114,11 +114,15 @@
 
 v0.3.77 中 `.ann-selection` 已用绝对 CSS 坐标定位，而内部 `.ann-handle` 又套用了同一套绝对坐标，导致手柄被二次偏移「选中框左上角」的距离，箭头端点与序号周围表现最明显。v0.3.78 改为 `framePointInBoxCss` 计算相对选中框的偏移量并补单测；序号手柄同步改为圆周上/右/下/左四点，贴合圆形边界。
 
-## 启动性能优化（v0.3.79 / v0.3.80 回归修复）
+## 启动与交互性能优化（v0.3.79 – v0.3.81）
 
-- **去掉冻结帧 base64 往返**：`ck-mod-screenshot` 新增壳层专用 `prepare_frame`，直接写 `%TEMP%/consolekit-shots/<sessionId>.png`，省掉 PNG→base64→JSON→base64 解码→写盘；`encode_png` 改用 `CompressionType::Fast + NoFilter` 并直接写 raw 像素，不 clone 整张图。
+- **去掉冻结帧 base64 往返**：`ck-mod-screenshot` 新增壳层专用 `prepare_frame`，直接写 `%TEMP%/consolekit-shots/<sessionId>.png`，省掉 PNG→base64→JSON→base64 解码→写盘；`encode_png` 用 `CompressionType::Fast + FilterType::Adaptive` 直接写 raw 像素，不 clone 整张图，同时避免 `NoFilter` 让真实桌面截图体积暴涨、WebView2 解码/上传 GPU 纹理变慢。
 - **缩短主窗隐藏等待**：260ms → 90ms。
-- **覆盖层窗口生命周期（v0.3.80 修正）**：v0.3.79 曾尝试 1×1 常驻窗口预热复用（截图时改几何再 show），在 Windows 上隐藏窗口改几何不会同步 WebView2 内容视口，导致覆盖层缩成极小框，同时 Esc 兜底由实际窗口检测改为状态标志、状态不同步时失效。v0.3.80 恢复「按会话创建全屏覆盖层 / 结束即销毁」的稳定路径，Esc 低级钩子直接以实际存在的 `shot_overlay_*` 窗口为准，保留上述零往返与快速编码优化。
+- **覆盖层窗口生命周期（v0.3.80 修正）**：v0.3.79 曾尝试 1×1 常驻窗口预热复用（截图时改几何再 show），在 Windows 上隐藏窗口改几何不会同步 WebView2 内容视口，导致覆盖层缩成极小框，同时 Esc 兜底由实际窗口检测改为状态标志、状态不同步时失效。v0.3.80 恢复「按会话创建全屏覆盖层 / 结束即销毁」的稳定路径，Esc 低级钩子直接以实际存在的 `shot_overlay_*` 窗口为准。
+- **覆盖层交互流畅度（v0.3.81）**：
+  - 选区镂空从 `box-shadow: 0 0 0 9999px` 改为上/下/左/右四块遮罩矩形，拖拽选区时不再触发全屏巨幅阴影重绘；
+  - 标注画布预览只画标注（`drawBase: false`），底层已有冻结帧 `<img>`，省去每次指针移动重绘整张 4K 底图；导出仍走完整 `exportAnnotated`；
+  - 指针高频移动的画布重绘用 `requestAnimationFrame` 合并到每帧一次；马赛克取样的未标注底图按 `<img>` 弱引用缓存，避免拖动马赛克时反复复制 4K 图。
 
 ## IPC 命令
 
