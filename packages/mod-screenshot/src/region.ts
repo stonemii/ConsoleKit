@@ -207,3 +207,14 @@ export function frameToCssRect(q: Rect, layout: OverlayLayout) {
     height: (q.height / Math.max(1, layout.frameH)) * layout.displayH,
   }
 }
+
+/** 冻结帧物理点 → 相对某个绝对定位 CSS 包围盒左上角的位置（用于盒内手柄，避免二次偏移） */
+export function framePointInBoxCss(
+  point: { x: number; y: number },
+  boxLeft: number,
+  boxTop: number,
+  layout: OverlayLayout
+): { left: number; top: number } {
+  const p = frameToCssRect({ x: point.x, y: point.y, width: 0, height: 0 }, layout)
+  return { left: p.left - boxLeft, top: p.top - boxTop }
+}

@@ -408,7 +408,7 @@ const BOX_HANDLES: Array<{ id: AnnHandleId; fx: number; fy: number }> = [
   { id: 'w', fx: 0, fy: 0.5 },
 ]
 
-/** 选中标注后可调的控制点：箭头为双端点，矩形/马赛克/画笔为包围框 8 点，序号为四角，文字为右下字号点 */
+/** 选中标注后可调的控制点：箭头为双端点，矩形/马赛克/画笔为包围框 8 点，序号为圆周四正点，文字为右下字号点 */
 export function annHandles(a: Annotation): AnnHandlePoint[] {
   if (a.type === 'arrow') {
     return [
@@ -418,7 +418,7 @@ export function annHandles(a: Annotation): AnnHandlePoint[] {
   }
   const b = annBounds(a)
   if (a.type === 'number') {
-    return BOX_HANDLES.filter((h) => h.id === 'nw' || h.id === 'ne' || h.id === 'se' || h.id === 'sw')
+    return BOX_HANDLES.filter((h) => h.id === 'n' || h.id === 'e' || h.id === 's' || h.id === 'w')
       .map((h) => ({ id: h.id, x: b.x + b.w * h.fx, y: b.y + b.h * h.fy }))
   }
   if (a.type === 'text') {

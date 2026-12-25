@@ -46,6 +46,7 @@ import {
   cssToFrame,
   detectContentRegion,
   findWindowAt,
+  framePointInBoxCss,
   frameToCssRect,
   normalizeRect,
   pointInRect,
@@ -112,8 +113,14 @@ const selectedBox = computed(() => {
 })
 const selectedHandles = computed(() => {
   const a = selectedAnn.value
-  if (!a) return []
-  return annHandles(a).map((h) => ({ ...h, css: frameCss(h.x, h.y) }))
+  const box = selectedBox.value
+  if (!a || !box) return []
+  // 手柄是 .ann-selection 的子元素，必须相对选中框左上角定位，
+  // 不能直接用相对覆盖层根元素的绝对坐标（否则会被二次偏移 box.left / box.top）
+  return annHandles(a).map((h) => {
+    const p = framePointInBoxCss(h, box.left, box.top, layout.value)
+    return { ...h, css: { left: `${p.left}px`, top: `${p.top}px` } }
+  })
 })
 
 interface AnnDragState {

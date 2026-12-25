@@ -110,7 +110,10 @@ describe('annotation geometry', () => {
     expect(annHandles(rect)).toHaveLength(8)
     expect(hitTestAnnHandle(rect, 50, 50, 4)).toBe('se')
     expect(hitTestAnnHandle(rect, 200, 200, 4)).toBeNull()
-    expect(annHandles({ ...base, type: 'number', x: 50, y: 50, num: 1, radius: 10 })).toHaveLength(4)
+    const number = { ...base, type: 'number' as const, x: 50, y: 50, num: 1, radius: 10 }
+    expect(annHandles(number).map((h) => [h.id, h.x, h.y])).toEqual([
+      ['n', 50, 40], ['e', 60, 50], ['s', 50, 60], ['w', 40, 50],
+    ])
     expect(annHandles({ ...base, type: 'text', x: 10, y: 20, text: 'hi', fontSize: 16 })).toHaveLength(1)
   })
 
@@ -138,7 +141,8 @@ describe('annotation geometry', () => {
     })
 
     const number: Annotation = { id: 'n1', type: 'number', x: 50, y: 50, num: 1, radius: 10, color: '#fff', stroke: 3 }
-    expect(resizeAnnotation(number, 'se', 10, 10)).toMatchObject({ radius: Math.hypot(20, 20) })
+    expect(resizeAnnotation(number, 'e', 10, 0)).toMatchObject({ radius: 20 })
+    expect(resizeAnnotation(number, 'n', 0, -5)).toMatchObject({ radius: 15 })
 
     const text: Annotation = { id: 't1', type: 'text', x: 10, y: 20, text: 'abc', fontSize: 16, color: '#fff', stroke: 3 }
     expect(resizeAnnotation(text, 'se', 20, 20)).toMatchObject({ fontSize: 26 })

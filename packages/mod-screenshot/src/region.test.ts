@@ -4,6 +4,7 @@ import {
   cssToFrame,
   detectContentRegion,
   findWindowAt,
+  framePointInBoxCss,
   frameToCssRect,
   normalizeRect,
   windowRect,
@@ -114,5 +115,15 @@ describe('智能识别内容区域', () => {
     expect(rect).not.toBeNull()
     expect(rect!.x + rect!.width).toBeLessThanOrEqual(Math.round(40 * 2.5))
     expect(rect!.y + rect!.height).toBeLessThanOrEqual(Math.round(40 * 2.5))
+  })
+
+  it('盒内手柄使用相对坐标，不叠加选中框左上角造成二次偏移', () => {
+    const layout = { frameW: 2000, frameH: 1000, displayW: 1000, displayH: 500, offsetX: 0, offsetY: 0 }
+    const box = frameToCssRect({ x: 600, y: 300, width: 200, height: 100 }, layout)
+    expect(box).toEqual({ left: 300, top: 150, width: 100, height: 50 })
+    const start = framePointInBoxCss({ x: 600, y: 300 }, box.left, box.top, layout)
+    const end = framePointInBoxCss({ x: 800, y: 400 }, box.left, box.top, layout)
+    expect(start).toEqual({ left: 0, top: 0 })
+    expect(end).toEqual({ left: 100, top: 50 })
   })
 })
