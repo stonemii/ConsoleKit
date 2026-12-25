@@ -54,13 +54,6 @@ struct OverlayFinished(parking_lot::Mutex<HashMap<String, bool>>);
 #[derive(Default)]
 struct OverlayReady(parking_lot::Mutex<HashMap<String, bool>>);
 
-/// 覆盖层窗口常驻复用：启动后预热建好，截图只换冻结帧 + show，省掉每次冷启动 WebView2 的数百 ms
-const OVERLAY_LABEL: &str = "shot_overlay_pool";
-#[derive(Default)]
-struct OverlayPool(parking_lot::Mutex<bool>);
-static OVERLAY_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static OVERLAY_MOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// 冻结帧临时目录（每个会话一张 `<sessionId>.png`，覆盖层关闭即删）
 fn shots_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join("consolekit-shots");
@@ -99,24 +92,7 @@ fn purge_overlay_state(app: &tauri::AppHandle, label: &str) {
     }
 }
 
-/// 结束一次覆盖层会话：隐藏常驻覆盖层（保留 WebView2 供下次秒开）、清理临时帧与状态、恢复主窗。
-/// 绝不销毁 OVERLAY_LABEL 窗口，也不触碰主窗。
-fn finish_overlay_session(app: &tauri::AppHandle, label: &str) {
-    OVERLAY_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
-    TEXT_EDITING.store(false, std::sync::atomic::Ordering::Relaxed);
-    if let Some(finished) = app.try_state::<OverlayFinished>() {
-        finished.0.lock().insert(label.to_string(), true);
-    }
-    purge_overlay_state(app, label);
-    if let Some(win) = app.get_webview_window(label) {
-        let _ = win.hide();
-    }
-    #[cfg(not(windows))]
-    let _ = app.global_shortcut().unregister("Escape");
-    restore_main_window(app);
-}
-
-/// 隐藏现存覆盖层窗口（`except` 用于跳过调用方自己）；绝不触碰主窗
+/// 关闭现存覆盖层窗口（`except` 用于跳过调用方自己）；绝不触碰主窗
 fn close_overlay_windows(app: &tauri::AppHandle, except: Option<&str>) {
     let labels: Vec<String> = app
         .webview_windows()
@@ -126,7 +102,12 @@ fn close_overlay_windows(app: &tauri::AppHandle, except: Option<&str>) {
         .cloned()
         .collect();
     for label in labels {
-        finish_overlay_session(app, &label);
+        if let Some(finished) = app.try_state::<OverlayFinished>() {
+            finished.0.lock().insert(label.clone(), true);
+        }
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.close();
+        }
     }
 }
 
@@ -627,13 +608,14 @@ unsafe fn macos_activate_overlay(window: &tauri::WebviewWindow) {
     }
 }
 
-/// 一次性启动截图：Rust 直接抓帧写临时 PNG（不走 base64/JSON 大 payload）→
-/// 复用预热好的常驻覆盖层 → 换几何/冻结帧并 show。
+/// 一次性启动截图：后台线程抓冻结帧 → 写临时 PNG（asset 协议给覆盖层）→ 建全屏覆盖层。
 ///
-/// 关键点：
-/// 1. 本命令必须是 async（跑在 tokio 工作线程），建窗绝不能落在 WebView2 IPC 回调栈里；
-/// 2. 覆盖层窗口在应用启动后预热，截图只做 show + emit，省去每次冷启动 WebView2；
-/// 3. 冻结帧经 Tauri asset 协议流式读取，同时给 canvas 留 CORS 头。
+/// 两个 Windows 关键点：
+/// 1. 本命令必须是 async（跑在 tokio 工作线程），绝不能把 `WebviewWindowBuilder::build()`
+///    执行在 WebView2 的 IPC 回调栈里——在 WebMessageReceived 回调中同步创建新的 WebView2
+///    控制器会重入，窗口能建出来但 WebView2 不初始化，表现为整屏黑屏且 Esc 无响应；
+/// 2. 冻结帧不经 IPC 回传（几 MB base64 的 invoke 响应靠 eval 注入，Windows 上不可靠），
+///    落临时文件后由覆盖层通过 Tauri asset 协议流式读取，同时给 canvas 留 CORS 头。
 #[tauri::command]
 async fn shell_capture_start(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let t0 = std::time::Instant::now();
@@ -646,6 +628,7 @@ async fn shell_capture_start(app: tauri::AppHandle) -> Result<serde_json::Value,
             .as_nanos() as u64,
         std::process::id()
     );
+    // 壳层直接抓帧写临时 PNG，避免几 MB base64 经 IPC/eval 回传拖慢启动
     let prepared = {
         let state = app.state::<AppState>();
         let reg = state.registry.read();
@@ -673,13 +656,12 @@ async fn shell_capture_start(app: tauri::AppHandle) -> Result<serde_json::Value,
     let geometry = prepared.get("geometry").cloned().unwrap_or(serde_json::json!({}));
     let windows = prepared.get("windows").cloned().unwrap_or(serde_json::json!([]));
 
-    let win = ensure_overlay_window(&app)?;
-    if let Err(e) = apply_overlay_geometry(&win, &geometry) {
-        let _ = win.hide();
-        return Err(e);
-    }
+    let label = format!("shot_overlay_{:x}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64);
     app.state::<OverlayImages>().0.lock().insert(
-        OVERLAY_LABEL.to_string(),
+        label.clone(),
         serde_json::json!({
             "sessionId": session_id,
             "imagePath": image_path_str,
@@ -687,116 +669,32 @@ async fn shell_capture_start(app: tauri::AppHandle) -> Result<serde_json::Value,
             "geometry": geometry,
         }),
     );
-    app.state::<OverlayFinished>().0.lock().insert(OVERLAY_LABEL.to_string(), false);
-    app.state::<OverlayReady>().0.lock().insert(OVERLAY_LABEL.to_string(), false);
-    OVERLAY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(windows))]
-    let _ = app.global_shortcut().register("Escape");
-    show_overlay(&app, &win);
-    let payload = serde_json::json!({
-        "sessionId": session_id,
-        "imagePath": image_path_str,
-        "windows": windows,
-        "geometry": geometry,
-    });
-    if let Err(e) = win.emit("ck:overlay:start", payload) {
-        OVERLAY_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
-        purge_overlay_state(&app, OVERLAY_LABEL);
-        let _ = win.hide();
+    app.state::<OverlayFinished>().0.lock().insert(label.clone(), false);
+    app.state::<OverlayReady>().0.lock().insert(label.clone(), false);
+
+    if let Err(e) = create_overlay_window(&app, &label, &session_id, &geometry) {
+        purge_overlay_state(&app, &label);
         restore_main_window(&app);
-        return Err(format!("通知截图覆盖层失败: {e}"));
+        shot_log(&format!("capture_start: create overlay failed: {e}"));
+        return Err(e);
     }
-    spawn_overlay_watchdog(app.clone(), session_id.clone());
     shot_log(&format!(
-        "capture_start: shown in {}ms (grab {}ms)",
+        "capture_start: overlay created label={label} in {}ms (grab {}ms)",
         t0.elapsed().as_millis(),
         t_grab
     ));
-    Ok(serde_json::json!({ "sessionId": session_id, "label": OVERLAY_LABEL }))
+    Ok(serde_json::json!({ "sessionId": session_id, "label": label }))
 }
 
-/// 应用空闲时预热常驻覆盖层窗口：只建一次 WebView2，之后截图仅 show/hide
-fn prewarm_overlay(app: &tauri::AppHandle) {
-    {
-        let pool = app.state::<OverlayPool>();
-        let mut flag = pool.0.lock();
-        if *flag { return }
-        *flag = true;
-    }
-    let h = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1200));
-        match build_overlay_window(&h, OVERLAY_LABEL) {
-            Ok(_) => shot_log("overlay prewarm: built"),
-            Err(e) => {
-                shot_log(&format!("overlay prewarm: failed {e}"));
-                *h.state::<OverlayPool>().0.lock() = false;
-            }
-        }
-    });
-}
-
-fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
-            if OVERLAY_MOUNTED.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(w);
-            }
-        } else {
-            let pool = app.state::<OverlayPool>();
-            let mut flag = pool.0.lock();
-            if !*flag {
-                *flag = true;
-                drop(flag);
-                let _win = build_overlay_window(app, OVERLAY_LABEL)?;
-                shot_log("overlay pool: built on demand");
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            return app
-                .get_webview_window(OVERLAY_LABEL)
-                .ok_or_else(|| "截图覆盖层窗口创建失败".to_string());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(30));
-    }
-}
-
-fn build_overlay_window(app: &tauri::AppHandle, label: &str) -> Result<tauri::WebviewWindow, String> {
-    #[allow(unused_mut)]
-    let mut builder = tauri::WebviewWindowBuilder::new(
-        app,
-        label,
-        WebviewUrl::App("index.html#/screenshot/overlay".into()),
-    )
-    .title("截图")
-    .inner_size(1.0, 1.0)
-    .position(-10000.0, -10000.0)
-    .min_inner_size(1.0, 1.0)
-    .decorations(false)
-    .shadow(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .resizable(false)
-    // 放屏幕外可见创建：隐藏创建的 WebView2 初始脚本会被节流（v0.3.67 的坑），
-    // 预热时必须让页面完成挂载并注册 ck:overlay:start 监听。
-    .visible(true);
-    #[cfg(windows)]
-    {
-        builder = builder.background_color(tauri::window::Color(24, 24, 28, 255));
-    }
-    let win = builder
-        .build()
-        .map_err(|e| format!("创建截图覆盖层窗口失败: {e}"))?;
-    #[cfg(target_os = "macos")]
-    unsafe {
-        macos_raise_overlay_level(&win);
-    }
-    Ok(win)
-}
-
-fn apply_overlay_geometry(
-    win: &tauri::WebviewWindow,
+/// Snipaste 式冻结画面覆盖层：在目标显示器上创建铺满整屏的不透明置顶无边框窗。
+///
+/// 覆盖层内直接铺「冻结帧截图」，暗化遮罩画在冻结帧之上，因此不依赖 OS 窗口透明合成。
+/// Windows：可见创建 + 物理几何精确对齐 + 强制前台激活；
+/// macOS：隐藏创建，等页面铺好冻结帧后由 `shell_overlay_ready` 显示。
+fn create_overlay_window(
+    app: &tauri::AppHandle,
+    label: &str,
+    session_id: &str,
     geometry: &serde_json::Value,
 ) -> Result<(), String> {
     let g = |key: &str| geometry.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
@@ -808,10 +706,52 @@ fn apply_overlay_geometry(
     let mon_h = if g("monitorHeight") > 0.0 { g("monitorHeight") } else { frame_h };
     let display_w = if g("displayWidth") > 0.0 { g("displayWidth") } else { mon_w };
     let display_h = if g("displayHeight") > 0.0 { g("displayHeight") } else { mon_h };
+    shot_log(&format!(
+        "create_overlay_window: {label} frame={frame_w:.0}x{frame_h:.0} at ({mon_x:.0},{mon_y:.0}) display={display_w:.0}x{display_h:.0}"
+    ));
+
+    // Windows 直接可见创建；macOS 隐藏创建等 ready，避免黑屏闪帧。
+    #[cfg(windows)]
+    let visible = true;
+    #[cfg(not(windows))]
+    let visible = false;
+
+    #[allow(unused_mut)] // 仅 Windows 分支需要再设 background_color 与物理几何
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        label,
+        WebviewUrl::App(format!("index.html#/screenshot/overlay?session={session_id}").into()),
+    )
+    .title("截图")
+    .inner_size(display_w, display_h)
+    .position(0.0, 0.0)
+    .min_inner_size(1.0, 1.0)
+    .decorations(false)
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .focused(true)
+    .visible(visible);
+    #[cfg(windows)]
+    {
+        // builder 的 position/inner_size 只接受逻辑 f64；先按 xcap 的 DPI 缩放给近似落位，
+        // build 后再用 PhysicalPosition/PhysicalSize 精确对齐物理像素。
+        let scale = g("scaleX").max(0.1);
+        builder = builder
+            .background_color(tauri::window::Color(24, 24, 28, 255))
+            .inner_size(display_w, display_h)
+            .position(mon_x / scale, mon_y / scale);
+    }
+    let win = builder
+        .build()
+        .map_err(|e| format!("创建截图覆盖层窗口失败: {e}"))?;
+
+    // 按显示器几何精确铺满目标显示器：Windows 用物理像素，macOS 用逻辑点（CGDisplayBounds）
     #[cfg(windows)]
     {
         use tauri::{PhysicalPosition, PhysicalSize};
-        let _ = (display_w, display_h, mon_w, mon_h);
+        let _ = (mon_w, mon_h);
         win.set_size(PhysicalSize::new(frame_w.round() as u32, frame_h.round() as u32))
             .map_err(|e| format!("设置覆盖层尺寸失败: {e}"))?;
         win.set_position(PhysicalPosition::new(mon_x.round() as i32, mon_y.round() as i32))
@@ -826,66 +766,55 @@ fn apply_overlay_geometry(
         win.set_position(LogicalPosition::new(mon_x, mon_y))
             .map_err(|e| format!("设置覆盖层位置失败: {e}"))?;
     }
-    Ok(())
-}
 
-fn show_overlay(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
-    let _ = win.show();
-    // 隐藏创建时 WebView2 controller 可能停在 IsVisible=false，显式显示
-    let _ = win.as_ref().show();
-    #[cfg(windows)]
-    force_foreground_window(win);
     #[cfg(target_os = "macos")]
     unsafe {
-        macos_activate_overlay(win);
+        macos_raise_overlay_level(&win);
     }
-    let _ = win.set_focus();
-    focus_overlay_webview(app, win.label());
-}
 
-/// 覆盖层就绪看门狗：只针对当前 session，3s 未 ready 强制聚焦、8s 未 ready 取消并恢复主窗
-fn spawn_overlay_watchdog(app: tauri::AppHandle, session_id: String) {
+    // Windows：显式显示 + 绕过前台锁强制激活，确保 WebView2 渲染首帧并接收键盘。
+    #[cfg(windows)]
+    {
+        let _ = win.show();
+        let _ = win.as_ref().show();
+        force_foreground_window(&win);
+        let _ = win.set_focus();
+        focus_overlay_webview(app, label);
+    }
+
+    // macOS 覆盖层存在期间注册全局 Esc 兜底；Windows 走低级键盘钩子（见 install_escape_hook），
+    // 不依赖 WebView2 焦点，也不怕 RegisterHotKey 被占用。
+    #[cfg(not(windows))]
+    let _ = app.global_shortcut().register("Escape");
+
+    // 兜底分两级：3 秒未 ready 时强制显示并聚焦（IPC 丢失也能看到界面）；
+    // 再 5 秒仍无 ready（页面脚本彻底崩溃）才关闭覆盖层并恢复主窗。
+    let timeout_handle = app.clone();
+    let timeout_label = label.to_string();
     std::thread::spawn(move || {
-        let active = |app: &tauri::AppHandle| {
-            OVERLAY_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
-                && app
-                    .try_state::<OverlayImages>()
-                    .and_then(|st| {
-                        st.0.lock().get(OVERLAY_LABEL).and_then(|v| {
-                            v.get("sessionId")
-                                .and_then(serde_json::Value::as_str)
-                                .map(|s| s == session_id)
-                        })
-                    })
-                    .unwrap_or(false)
-        };
-        let is_ready = |app: &tauri::AppHandle| {
-            app.try_state::<OverlayReady>()
-                .and_then(|st| st.0.lock().get(OVERLAY_LABEL).copied())
-                .unwrap_or(false)
-        };
+        let flag = |st: &tauri::State<OverlayReady>| st.0.lock().get(&timeout_label).copied().unwrap_or(false);
         std::thread::sleep(std::time::Duration::from_secs(3));
-        let Some(win) = app.get_webview_window(OVERLAY_LABEL) else { return };
-        if !active(&app) { return }
-        if !is_ready(&app) {
-            shot_log("overlay watchdog: not ready after 3s, force show/focus and resend start");
-            show_overlay(&app, &win);
-            // 隐藏窗口刚恢复时首条 IPC 事件可能丢失，重发一次（页面按 sessionId 幂等）
-            if let Some(info) = app
-                .try_state::<OverlayImages>()
-                .and_then(|st| st.0.lock().get(OVERLAY_LABEL).cloned())
-            {
-                let _ = win.emit("ck:overlay:start", info);
-            }
+        let Some(w) = timeout_handle.get_webview_window(&timeout_label) else { return };
+        let ready_now = timeout_handle.try_state::<OverlayReady>().map(|st| flag(&st)).unwrap_or(false);
+        if !ready_now {
+            shot_log("overlay watchdog: not ready after 3s, force show/focus");
+            let _ = w.show();
+            let _ = w.as_ref().show();
+            #[cfg(windows)]
+            force_foreground_window(&w);
+            let _ = w.set_focus();
+            focus_overlay_webview(&timeout_handle, &timeout_label);
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
-        if !active(&app) { return }
-        if !is_ready(&app) {
-            shot_log("overlay watchdog: not ready after 8s, cancel");
-            let _ = app.emit("ck:screenshot:done", serde_json::json!({ "cancelled": true }));
-            finish_overlay_session(&app, OVERLAY_LABEL);
+        let Some(w) = timeout_handle.get_webview_window(&timeout_label) else { return };
+        let still_not_ready = timeout_handle.try_state::<OverlayReady>().map(|st| flag(&st)).unwrap_or(false);
+        if !still_not_ready {
+            shot_log("overlay watchdog: not ready after 8s, close overlay and restore main");
+            let _ = w.close();
+            restore_main_window(&timeout_handle);
         }
     });
+    Ok(())
 }
 
 /// 截图结束/异常时由壳层直接恢复主窗，不依赖隐藏主窗里的 JS Promise
@@ -971,7 +900,10 @@ unsafe extern "system" fn escape_hook_proc(code: i32, wparam: usize, lparam: isi
                     return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
                 }
                 if let Some(app) = ESCAPE_APP.get() {
-                    let has_overlay = OVERLAY_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+                    let has_overlay = app
+                        .webview_windows()
+                        .keys()
+                        .any(|l| l.starts_with("shot_overlay_"));
                     if has_overlay {
                         // 钩子回调必须尽快返回：真正的关窗/事件通知放后台线程
                         let app2 = app.clone();
@@ -1037,12 +969,6 @@ fn shell_overlay_ready(
     Ok(())
 }
 
-/// 覆盖层页面已完成挂载并注册 ck:overlay:start 监听，可以安全复用
-#[tauri::command]
-fn shell_overlay_mounted() {
-    OVERLAY_MOUNTED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// 覆盖层页按自身窗口 label 取冻结帧和窗口边界
 #[tauri::command]
 fn shell_overlay_get(
@@ -1078,23 +1004,43 @@ fn shell_overlay_finish(
         .emit("ck:screenshot:done", payload)
         .map_err(|e| format!("通知截图结果失败: {e}"));
     if is_overlay {
-        // 隐藏常驻覆盖层（保留 WebView2 供下次秒开），Esc 取消 / 完成截图都能稳定退出
-        finish_overlay_session(&app, &caller);
+        // 兜底关闭覆盖层：即使页面侧 windowClose 失败，Esc 取消 / 完成截图也一定能退出
+        let _ = window.close();
+        close_overlay_windows(&app, Some(&caller));
     } else {
         close_overlay_windows(&app, None);
     }
+    // 截图结束，立刻释放全局 Esc 快捷键，避免影响其他应用（Windows 走低级钩子，无需释放）
+    #[cfg(not(windows))]
+    let _ = app.global_shortcut().unregister("Escape");
+    // 壳层直接恢复主窗，不依赖隐藏主窗里可能被引擎节流的 JS Promise
+    restore_main_window(&app);
     res
 }
 
 /// Rust 级 Esc 兜底：不依赖 WebView2 焦点，直接取消当前截图覆盖层并恢复主窗。
 /// 覆盖层页面黑屏 / 脚本未挂载 / 焦点丢失时，这条路径仍能退出截图模式。
 fn cancel_active_overlay(app: &tauri::AppHandle) {
-    if !OVERLAY_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+    TEXT_EDITING.store(false, std::sync::atomic::Ordering::Relaxed);
+    let Some(label) = app
+        .webview_windows()
+        .keys()
+        .find(|l| l.starts_with("shot_overlay_"))
+        .cloned()
+    else {
         return;
+    };
+    let Some(win) = app.get_webview_window(&label) else { return };
+    if let Some(finished) = app.try_state::<OverlayFinished>() {
+        finished.0.lock().insert(label.clone(), true);
     }
-    shot_log("cancel_active_overlay");
+    shot_log(&format!("cancel_active_overlay: {label}"));
     let _ = app.emit("ck:screenshot:done", serde_json::json!({ "cancelled": true }));
-    finish_overlay_session(app, OVERLAY_LABEL);
+    let _ = win.close();
+    #[cfg(not(windows))]
+    let _ = app.global_shortcut().unregister("Escape");
+    close_overlay_windows(app, Some(&label));
+    restore_main_window(app);
 }
 
 /// 保存文本到用户选定路径（书签导出用；模块拿不到 AppHandle，所以放壳层）
@@ -1185,7 +1131,7 @@ fn main() {
             let label = window.label().to_string();
             // 覆盖层窗口每次获得系统焦点时都把键盘焦点同步到 webview（切换应用回来、延迟激活等场景）
             if let tauri::WindowEvent::Focused(true) = event {
-                if label == OVERLAY_LABEL {
+                if label.starts_with("shot_overlay_") {
                     focus_overlay_webview(window.app_handle(), &label);
                 }
             }
@@ -1199,15 +1145,11 @@ fn main() {
                         .try_state::<OverlayFinished>()
                         .and_then(|st| st.0.lock().remove(&label))
                         .unwrap_or(false);
-                    let was_active = OVERLAY_ACTIVE.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    // 清理壳层状态 + 删除临时冻结帧（含 OverlayFinished 条目）
                     TEXT_EDITING.store(false, std::sync::atomic::Ordering::Relaxed);
                     purge_overlay_state(window.app_handle(), &label);
-                    if label == OVERLAY_LABEL {
-                        OVERLAY_MOUNTED.store(false, std::sync::atomic::Ordering::Relaxed);
-                        *window.app_handle().state::<OverlayPool>().0.lock() = false;
-                    }
                     // 覆盖层被系统关掉 / 崩溃时补发取消，避免主窗一直隐藏
-                    if was_active && !was_finished {
+                    if !was_finished {
                         shot_log(&format!("overlay destroyed unexpectedly: {label}"));
                         let _ = window.app_handle().emit(
                             "ck:screenshot:done",
@@ -1240,7 +1182,7 @@ fn main() {
                         }
                         let is_shot = key == "alt+s" || key == "ctrl+alt+s";
                         // 截图覆盖层仍在时忽略重复触发，避免主窗收到新 capture 请求把当前会话冲掉
-                        if is_shot && OVERLAY_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+                        if is_shot && app.webview_windows().keys().any(|l| l.starts_with("shot_overlay_")) {
                             return;
                         }
                         let topic = if is_shot { "ck.screenshot" } else { "ck.palette" };
@@ -1356,12 +1298,9 @@ fn main() {
             app.manage(OverlayImages::default());
             app.manage(OverlayFinished::default());
             app.manage(OverlayReady::default());
-            app.manage(OverlayPool::default());
             // Windows：低级键盘钩子兜底 Esc（不依赖 WebView2 焦点 / RegisterHotKey）
             #[cfg(windows)]
             install_escape_hook(app.handle().clone());
-            // 空闲时预热常驻截图覆盖层，首次截图也无需现建 WebView2
-            prewarm_overlay(app.handle());
             // 托盘（M5 补课）：左键显示主窗口，右键菜单 显示 / 退出
             {
                 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -1475,7 +1414,6 @@ fn main() {
             shell_pin_get,
             shell_pin_release,
             shell_capture_start,
-            shell_overlay_mounted,
             shell_overlay_ready,
             shell_overlay_get,
             shell_overlay_finish,

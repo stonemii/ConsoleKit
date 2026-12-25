@@ -1,4 +1,4 @@
-# 截图模块（v0.3.79）
+# 截图模块（v0.3.80）
 
 第七个域 `screenshot`，遵循插件式架构（R1–R9）：`crates/ck-mod-screenshot` + `packages/mod-screenshot`，壳只负责装配路由、注册命令与创建**冻结画面全屏覆盖层** / 钉图浮窗。
 
@@ -15,7 +15,7 @@
 
 `触发截图 → 框选区域 → 确定区域 → 原地标注 → 完成截图`
 
-1. **触发**：全局快捷键 `⌥S`（macOS）/ `Ctrl+Alt+S`（Windows）或页内「新建截图」→ 隐藏主窗（避免截进自身，仅等 90ms DWM 合成）→ `shell_capture_start` 在 **async 工作线程**里调用 `screenshot__prepare_frame` 抓目标显示器冻结帧并枚举可见窗口（**不入库**），直接写临时 PNG 并加入 asset scope（不走 base64/JSON 大 payload）；复用启动后预热的常驻覆盖层窗口 `shot_overlay_pool`，只更新几何并 `emit("ck:overlay:start")` 换冻结帧，页面用 Tauri asset 协议流式读图；
+1. **触发**：全局快捷键 `⌥S`（macOS）/ `Ctrl+Alt+S`（Windows）或页内「新建截图」→ 隐藏主窗（避免截进自身，仅等 90ms DWM 合成）→ `shell_capture_start` 在 **async 工作线程**里调用 `screenshot__prepare_frame` 抓目标显示器冻结帧并枚举可见窗口（**不入库**），直接写临时 PNG 并加入 asset scope（不走 base64/JSON 大 payload）；随后按目标显示器物理几何创建一次性全屏覆盖层 `shot_overlay_<hex>`，页面用 Tauri asset 协议流式读图；
 2. **框选区域**（`select` 阶段）：
    - 在冻结画面上直接拖拽框选；选区可拖动、8 个控制点缩放；十字准星辅助；
    - **自定义尺寸**：点击左下角尺寸显示（或选区角标）输入「宽 × 高」像素，回车应用；以原选区左上角为原点，超出屏幕时自动左移/上移容纳；
@@ -114,12 +114,11 @@
 
 v0.3.77 中 `.ann-selection` 已用绝对 CSS 坐标定位，而内部 `.ann-handle` 又套用了同一套绝对坐标，导致手柄被二次偏移「选中框左上角」的距离，箭头端点与序号周围表现最明显。v0.3.78 改为 `framePointInBoxCss` 计算相对选中框的偏移量并补单测；序号手柄同步改为圆周上/右/下/左四点，贴合圆形边界。
 
-## 启动性能优化（v0.3.79）
+## 启动性能优化（v0.3.79 / v0.3.80 回归修复）
 
-- **常驻覆盖层预热复用**：应用启动 1.2s 后在屏幕外创建 1×1 可见覆盖层窗口（隐藏创建的 WebView2 初始脚本会被节流），页面挂载后调用 `shell_overlay_mounted`；截图只换几何、冻结帧并 show，不再每次冷启动 WebView2；结束时 `hide()` 而非 `close()`，下次秒开。
 - **去掉冻结帧 base64 往返**：`ck-mod-screenshot` 新增壳层专用 `prepare_frame`，直接写 `%TEMP%/consolekit-shots/<sessionId>.png`，省掉 PNG→base64→JSON→base64 解码→写盘；`encode_png` 改用 `CompressionType::Fast + NoFilter` 并直接写 raw 像素，不 clone 整张图。
 - **缩短主窗隐藏等待**：260ms → 90ms。
-- **会话幂等与兜底**：`ck:overlay:start` 按 `sessionId` 去重；看门狗 3s 未 ready 时重发一次 start 事件，防止隐藏窗口刚恢复时首条 IPC 丢失。
+- **覆盖层窗口生命周期（v0.3.80 修正）**：v0.3.79 曾尝试 1×1 常驻窗口预热复用（截图时改几何再 show），在 Windows 上隐藏窗口改几何不会同步 WebView2 内容视口，导致覆盖层缩成极小框，同时 Esc 兜底由实际窗口检测改为状态标志、状态不同步时失效。v0.3.80 恢复「按会话创建全屏覆盖层 / 结束即销毁」的稳定路径，Esc 低级钩子直接以实际存在的 `shot_overlay_*` 窗口为准，保留上述零往返与快速编码优化。
 
 ## IPC 命令
 
