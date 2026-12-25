@@ -158,6 +158,11 @@ export function shellCaptureStart(): Promise<{ sessionId: string; label: string 
   return shellCall<{ sessionId: string; label: string }>('shell_capture_start', {})
 }
 
+/** 覆盖层页面完成挂载与事件监听注册，允许壳层复用该窗口 */
+export function shellOverlayMounted(): Promise<void> {
+  return shellCall('shell_overlay_mounted', {})
+}
+
 /** 覆盖层页面冻结帧铺好并完成首帧渲染后调用：显示窗口、激活应用并聚焦（Esc 等键盘从此生效） */
 export function shellOverlayReady(): Promise<void> {
   return shellCall('shell_overlay_ready', {})
@@ -177,11 +182,13 @@ export function fileAssetUrl(path: string): string {
 
 /** 覆盖层窗口按自身 label 一次性取冻结帧文件路径、窗口列表与几何 */
 export function shellOverlayGet(): Promise<{
+  sessionId?: string
   imagePath: string
   windows: unknown
   geometry: OverlayGeometry
 } | null> {
   return shellCall<{
+    sessionId?: string
     imagePath: string
     windows: unknown
     geometry: OverlayGeometry

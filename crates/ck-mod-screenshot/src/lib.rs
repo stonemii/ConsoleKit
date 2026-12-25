@@ -128,6 +128,26 @@ struct GrabbedMonitor {
     dpi_y: f32,
 }
 
+/// 一次完整抓帧：图像 + 覆盖层几何 + 自动识别窗口列表
+struct PreparedFrame {
+    img: RgbaImage,
+    w: u32,
+    h: u32,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    dpi_x: f32,
+    dpi_y: f32,
+    display_w: f64,
+    display_h: f64,
+    dx: i32,
+    dy: i32,
+    dw: u32,
+    dh: u32,
+    windows: Vec<DetectedWindow>,
+}
+
 /// 冻结帧 → 显示器局部物理坐标的换算参数
 #[derive(Debug, Clone, Copy)]
 struct FrameTransform {
@@ -247,11 +267,16 @@ impl ScreenshotModule {
         self.dir.join(rel).to_string_lossy().to_string()
     }
 
-    /// 把 xcap 抓到的 RGBA 图像编码为 PNG 字节
+    /// 把 xcap 抓到的 RGBA 图像编码为 PNG 字节。
+    /// 用 Fast 压缩 + NoFilter + 直接写 raw 像素：4K 冻结帧从数百 ms 降到数十 ms，
+    /// 且不 clone 整张图；本地临时文件与历史图对体积不敏感，换取启动丝滑。
     fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, KernelError> {
+        use xcap::image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use xcap::image::{ImageEncoder, ExtendedColorType};
         let mut buf = std::io::Cursor::new(Vec::new());
-        xcap::image::DynamicImage::ImageRgba8(img.clone())
-            .write_to(&mut buf, ImageFormat::Png)
+        let encoder = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::NoFilter);
+        encoder
+            .write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
             .map_err(|e| KernelError::Module(format!("PNG 编码失败: {e}")))?;
         Ok(buf.into_inner())
     }
@@ -462,9 +487,8 @@ impl ScreenshotModule {
         self.create_from_png(NewShot { png, w, h, name: None, source: "capture", anns_json: None, crop_json: None })
     }
 
-    /// 第一步：抓冻结帧并枚举可见窗口，暂存会话（不入库），交给全屏覆盖层选区
-    fn cmd_prepare(&self, args: Value) -> Result<Value, KernelError> {
-        let want_display = args.get("display").and_then(Value::as_u64).unwrap_or(0) as usize;
+    /// 抓一帧冻结画面并枚举可见窗口（壳层启动覆盖层与旧 prepare 共用）
+    fn capture_frame(&self, want_display: usize) -> Result<PreparedFrame, KernelError> {
         let grabbed = Self::grab_monitor(want_display)?;
         let GrabbedMonitor { img, x: mon_x, y: mon_y, width: mon_w, height: mon_h, dpi_x, dpi_y } = grabbed;
         let (w, h) = (img.width(), img.height());
@@ -510,38 +534,85 @@ impl ScreenshotModule {
         }
         // 归一化为「z 值小的在上层」，前端命中时按面积小的优先
         windows.sort_by_key(|v| v.z);
-
-        let session_id = Self::new_id();
-        let data_url = format!("data:image/png;base64,{}", B64.encode(&Self::encode_png(&img)?));
-        let now = Self::now_ms();
-        {
-            let mut map = self.sessions.lock();
-            // 只淘汰超过 10 分钟的残留会话，不清空可能并发存在的其他会话
-            map.retain(|_, s| now.saturating_sub(s.created_at) < 10 * 60 * 1000);
-            map.insert(session_id.clone(), OverlaySession { img, created_at: now });
-        }
         let (dx, dy, dw, dh) = Self::desktop_bounds();
-        Ok(json!({
+        Ok(PreparedFrame {
+            img, w, h, mon_x, mon_y, mon_w, mon_h, dpi_x, dpi_y,
+            display_w, display_h, dx, dy, dw, dh, windows,
+        })
+    }
+
+    fn store_session(&self, session_id: &str, img: RgbaImage) {
+        let now = Self::now_ms();
+        let mut map = self.sessions.lock();
+        // 只淘汰超过 10 分钟的残留会话，不清空可能并发存在的其他会话
+        map.retain(|_, s| now.saturating_sub(s.created_at) < 10 * 60 * 1000);
+        map.insert(session_id.to_string(), OverlaySession { img, created_at: now });
+    }
+
+    fn frame_json(pf: &PreparedFrame, session_id: &str, extra: Option<(&str, Value)>) -> Value {
+        let mut obj = json!({
             "sessionId": session_id,
-            "dataUrl": data_url,
-            "width": w,
-            "height": h,
-            "monitor": { "x": mon_x, "y": mon_y, "width": mon_w, "height": mon_h, "scaleX": dpi_x, "scaleY": dpi_y },
-            "desktop": { "x": dx, "y": dy, "width": dw, "height": dh },
+            "width": pf.w,
+            "height": pf.h,
+            "monitor": { "x": pf.mon_x, "y": pf.mon_y, "width": pf.mon_w, "height": pf.mon_h, "scaleX": pf.dpi_x, "scaleY": pf.dpi_y },
+            "desktop": { "x": pf.dx, "y": pf.dy, "width": pf.dw, "height": pf.dh },
             "geometry": {
-                "frameWidth": w,
-                "frameHeight": h,
-                "monitorX": mon_x,
-                "monitorY": mon_y,
-                "monitorWidth": mon_w,
-                "monitorHeight": mon_h,
-                "displayWidth": display_w,
-                "displayHeight": display_h,
-                "scaleX": dpi_x,
-                "scaleY": dpi_y,
+                "frameWidth": pf.w,
+                "frameHeight": pf.h,
+                "monitorX": pf.mon_x,
+                "monitorY": pf.mon_y,
+                "monitorWidth": pf.mon_w,
+                "monitorHeight": pf.mon_h,
+                "displayWidth": pf.display_w,
+                "displayHeight": pf.display_h,
+                "scaleX": pf.dpi_x,
+                "scaleY": pf.dpi_y,
             },
-            "windows": windows,
-        }))
+            "windows": pf.windows,
+        });
+        if let Some((k, v)) = extra {
+            obj[k] = v;
+        }
+        obj
+    }
+
+    /// 第一步：抓冻结帧并枚举可见窗口，暂存会话（不入库），交给全屏覆盖层选区
+    fn cmd_prepare(&self, args: Value) -> Result<Value, KernelError> {
+        let want_display = args.get("display").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let pf = self.capture_frame(want_display)?;
+        let session_id = Self::new_id();
+        let data_url = format!("data:image/png;base64,{}", B64.encode(&Self::encode_png(&pf.img)?));
+        let res = Self::frame_json(&pf, &session_id, Some(("dataUrl", Value::String(data_url))));
+        self.store_session(&session_id, pf.img);
+        Ok(res)
+    }
+
+    /// 壳层专用：抓冻结帧直接写临时 PNG 文件，不走 base64/JSON 大 payload 往返。
+    /// 参数 { display?, outDir, sessionId }；返回与 prepare 相同的几何/窗口列表 + imagePath。
+    fn cmd_prepare_frame(&self, args: Value) -> Result<Value, KernelError> {
+        let want_display = args.get("display").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let out_dir = args
+            .get("outDir")
+            .and_then(Value::as_str)
+            .ok_or_else(|| KernelError::Module("缺少 outDir".into()))?;
+        let session_id = args
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| KernelError::Module("缺少 sessionId".into()))?;
+        if !session_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return Err(KernelError::Module("非法的 sessionId".into()));
+        }
+        let pf = self.capture_frame(want_display)?;
+        let png = Self::encode_png(&pf.img)?;
+        let image_path = std::path::Path::new(out_dir).join(format!("{session_id}.png"));
+        std::fs::write(&image_path, &png)
+            .map_err(|e| KernelError::Module(format!("写入冻结帧失败: {e}")))?;
+        let res = Self::frame_json(&pf, session_id, Some((
+            "imagePath",
+            Value::String(image_path.to_string_lossy().to_string()),
+        )));
+        self.store_session(session_id, pf.img);
+        Ok(res)
     }
 
     /// 第二步：按用户在覆盖层选定的矩形裁剪冻结帧并入库；
@@ -898,6 +969,7 @@ impl DomainModule for ScreenshotModule {
         vec![
             self.wrap("capture", Self::cmd_capture),
             self.wrap("prepare", Self::cmd_prepare),
+            self.wrap("prepare_frame", Self::cmd_prepare_frame),
             self.wrap("commit", Self::cmd_commit),
             self.wrap("cancel", Self::cmd_cancel),
             self.wrap("import", Self::cmd_import),

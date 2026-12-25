@@ -142,7 +142,8 @@ async function startCapture() {
     // 覆盖层未就绪时由 Rust 看门狗负责关闭并由 Destroyed 补发 done；
     // 用户完成/取消时覆盖层 emit done 唤醒这里。
     await windowHide()
-    await new Promise((r) => setTimeout(r, 260))
+    // 只等 DWM 合成 1~2 帧让主窗从桌面消失，避免截进自身；无需固定 260ms 空等
+    await new Promise((r) => setTimeout(r, 90))
     const started = await Promise.race([
       shellCaptureStart(),
       new Promise<never>((_, reject) => {

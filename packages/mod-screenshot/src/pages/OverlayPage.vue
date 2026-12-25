@@ -16,12 +16,13 @@ import { useRoute } from 'vue-router'
 import {
   fileAssetUrl,
   ipc,
+  listenTopic,
   shellOverlayFinish,
   shellOverlayGet,
+  shellOverlayMounted,
   shellOverlayReady,
   shellPinShow,
   shellTextEditing,
-  windowClose,
   type OverlayGeometry,
 } from '@ck/kernel'
 import {
@@ -62,7 +63,8 @@ type DragMode = 'new' | 'move' | 'resize'
 const HANDLES: Handle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
 
 const route = useRoute()
-const sessionId = String(route.query.session ?? '')
+let sessionId = String(route.query.session ?? '')
+let unlistenStart: (() => void) | null = null
 const root = ref<HTMLElement | null>(null)
 const imgEl = ref<HTMLImageElement | null>(null)
 const canvasEl = ref<HTMLCanvasElement | null>(null)
@@ -803,15 +805,15 @@ async function finish(mode: 'save' | 'copy' | 'pin') {
       pinError,
       copy: mode === 'copy',
     })
+    // 壳层会隐藏常驻覆盖层（不销毁 WebView2），下次截图秒开
     closing = true
-    await windowClose()
   } catch (e) {
     error.value = String((e as { message?: string })?.message ?? e)
     busy.value = false
   }
 }
 
-/** 退出截图模式：释放会话 → 通知主窗恢复 → 关闭覆盖层（Esc / 取消按钮共用） */
+/** 退出截图模式：释放会话 → 通知主窗恢复 → 隐藏覆盖层（Esc / 取消按钮共用） */
 async function cancel() {
   if (busy.value || closing) return
   closing = true
@@ -819,7 +821,7 @@ async function cancel() {
     await ipc('screenshot', 'cancel', { sessionId }).catch(() => {})
     await shellOverlayFinish({ sessionId, cancelled: true }).catch(() => {})
   } finally {
-    try { await windowClose() } catch { /* 窗口已销毁 */ }
+    closing = true
   }
 }
 
@@ -869,58 +871,92 @@ function onKey(e: KeyboardEvent) {
   if (hit) { e.preventDefault(); chooseTool(hit.id) }
 }
 
-onMounted(async () => {
-  window.addEventListener('keydown', onKey, true)
-  window.addEventListener('resize', syncViewport)
+interface OverlayStartInfo {
+  sessionId: string
+  imagePath: string
+  windows: DetectedWindow[]
+  geometry: OverlayGeometry
+}
+let appliedSession = ''
+
+/** 常驻覆盖层每次被唤起时重置为新会话并铺上新的冻结帧 */
+async function applySession(info: OverlayStartInfo) {
+  if (!info.sessionId || info.sessionId === appliedSession) return
+  appliedSession = info.sessionId
+  sessionId = info.sessionId
+  phase.value = 'select'
+  rect.value = null
+  hoverWin.value = null
+  cursor.value = { x: 0, y: 0 }
+  anns.value = []
+  draft.value = null
+  textInput.value = null
+  sizeEdit.value = null
+  selectedId.value = null
+  undoStack.value = []
+  redoStack.value = []
+  error.value = ''
+  busy.value = false
+  closing = false
+  geom.value = info.geometry
+  windows.value = Array.isArray(info.windows) ? info.windows : []
   syncViewport()
-  let gotInfo = false
-  try {
-    const info = await shellOverlayGet()
-    if (!info?.imagePath) {
-      error.value = '截图会话已失效，按 Esc 退出'
-      return
-    }
-    // 冻结帧走 Tauri asset 协议流式读取（Rust 已把临时 PNG 加入 asset scope）；
-    // 同源 CORS 头 + crossorigin="anonymous" 保证 Canvas 不被污染
-    dataUrl.value = fileAssetUrl(info.imagePath)
-    geom.value = info.geometry
-    windows.value = Array.isArray(info.windows) ? (info.windows as DetectedWindow[]) : []
-    gotInfo = true
-    await nextTick()
-  } catch (e) {
-    error.value = String((e as { message?: string })?.message ?? e)
-  } finally {
-    syncViewport()
-    // 拿到会话/几何就立刻 ready 解除壳层看门狗（8s 未 ready 会兜底关窗）：
-    // 图像解码哪怕卡住也不能连带把整个覆盖层拖到超时关闭。
-    try {
-      await shellOverlayReady()
-    } catch (e) {
-      error.value = `显示截图覆盖层失败：${String((e as { message?: string })?.message ?? e)}`
-    }
-    // 让页面文档也抢一次焦点（webview 已是第一响应者时无副作用）
-    try { window.focus() } catch { /* 浏览器预览 / 已关闭 */ }
-  }
-  if (!gotInfo) return
+  // 先清 src 再换新路径，强制浏览器重新解码
+  dataUrl.value = ''
+  await nextTick()
+  // 冻结帧走 Tauri asset 协议流式读取（Rust 已把临时 PNG 加入 asset scope）；
+  // 同源 CORS 头 + crossorigin="anonymous" 保证 Canvas 不被污染
+  dataUrl.value = fileAssetUrl(info.imagePath)
+  // 拿到几何就立刻 ready 解除壳层看门狗（8s 未 ready 会兜底取消）
+  void shellOverlayReady().catch((e) => {
+    error.value = `显示截图覆盖层失败：${String((e as { message?: string })?.message ?? e)}`
+  })
+  try { window.focus() } catch { /* 浏览器预览 / 已关闭 */ }
   // 等 <img> 解码完成把冻结帧画出来；失败只提示（按 Esc / 退出按钮仍可离开）。
   // 注意：macOS 隐藏窗口时浏览器会挂起 requestAnimationFrame，绝不能等 rAF。
   await nextTick()
   const domImg = imgEl.value
   if (domImg && !(domImg.complete && domImg.naturalWidth > 0)) {
     await new Promise<void>((resolve) => {
-      const finish = () => resolve()
-      domImg.addEventListener('load', finish, { once: true })
+      const done = () => resolve()
+      domImg.addEventListener('load', done, { once: true })
       domImg.addEventListener('error', () => {
         error.value = '冻结帧加载失败，按 Esc 退出后重试'
-        finish()
+        done()
       }, { once: true })
       // 极端情况协议请求既不 load 也不 error：最多等 4s 不再挂着
-      window.setTimeout(finish, 4000)
+      window.setTimeout(done, 4000)
     })
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('keydown', onKey, true)
+  window.addEventListener('resize', syncViewport)
+  syncViewport()
+  unlistenStart = await listenTopic<OverlayStartInfo>('ck.overlay.start', (info) => {
+    void applySession(info)
+  })
+  void shellOverlayMounted().catch(() => {})
+  // 兼容现场新建窗口路径：壳层已把会话写进 OverlayImages，事件可能早于监听注册
+  try {
+    const info = await shellOverlayGet()
+    if (info?.imagePath) {
+      await applySession({
+        sessionId: String(info.sessionId ?? route.query.session ?? ''),
+        imagePath: info.imagePath,
+        windows: info.windows as DetectedWindow[],
+        geometry: info.geometry,
+      })
+    }
+  } catch (e) {
+    error.value = String((e as { message?: string })?.message ?? e)
   }
 })
 
 onBeforeUnmount(() => {
+  unlistenStart?.()
+  unlistenStart = null
   window.removeEventListener('keydown', onKey, true)
   window.removeEventListener('resize', syncViewport)
   window.clearTimeout(toastTimer)
