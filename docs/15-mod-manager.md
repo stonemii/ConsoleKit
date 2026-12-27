@@ -436,9 +436,22 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
 - 不重新分发 MOD 文件、不缓存全量数据库
 - 请求带可识别 `User-Agent`；429 直接告诉用户"过几分钟再试"，不做重试风暴
 
+### 网络栈：系统代理与系统证书（v0.3.85）
+
+MO2 / Vortex 走系统网络栈，CK 的 `ureq 2` 默认既不读代理环境变量、也不认 Windows 证书库，
+会出现「同一条 nxm 链接 MO2 能下、CK 超时或证书错误」。`crates/ck-mod-mods/src/nexus.rs` 统一用
+`agent_for()` 构造客户端：
+
+- 启用 `proxy-from-env` + Windows 读取 `HKCU\...\Internet Settings` 的 `ProxyEnable/ProxyServer`
+  （Clash / v2rayN 开「系统代理」只写注册表，不写环境变量）
+- 启用 `native-certs` 信任系统根证书（含代理工具自签 CA）
+- 回环地址直连，不受系统代理影响；nxm 的 `key`/`expires` 做查询参数转义
+- 401 / 403 细化为「API key 失效」「链接过期或 key 与网页账号不一致」「CDN 拒绝」，不再笼统提示 Premium
+
 ### 已知限制
 
-- **API key 目前明文存在本机设置表里**（换系统钥匙串是后续项）。它只能读你账号的元数据与换下载链接
+- **API key 目前明文存在本机设置表里**（换系统钥匙串是后续项）。它只能读你账号的元数据与换下载链接；
+  免费账号换直链时，这个 key 必须与浏览器登录的 N 网账号一致
 - nxm 链接有效期短（`expires`），过期只能回网页重新点一次
 - MD5 拿不到时（API 异常）不阻断安装，但会明确告知"未校验"
 

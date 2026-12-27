@@ -108,6 +108,112 @@ fn ua() -> String {
     format!("ConsoleKit/{} (mod manager)", env!("CARGO_PKG_VERSION"))
 }
 
+/// 查询参数转义：nxm 链接的 key 可能含 `+` / `=` / `/`，直拼进 URL 会被服务端当成空格或分隔符
+fn query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// 回环地址直连，不走系统代理（同时也保证本地测试不受代理影响）。
+/// 按 authority 精确匹配，避免 `127.0.0.1.evil.example` 之类前缀误判。
+fn is_local_target(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(inner) = authority
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']').map(|(h, _)| h))
+    {
+        inner
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// 解析 Windows ProxyServer：`http=h:7890;https=h:7890` 或 `h:7890`，优先取 https
+#[cfg(any(windows, test))]
+fn pick_win_proxy_server(server: &str) -> Option<&str> {
+    let s = server.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains('=') {
+        let entries: Vec<(&str, &str)> = s
+            .split(';')
+            .filter_map(|kv| {
+                let (k, v) = kv.split_once('=')?;
+                Some((k.trim(), v.trim()))
+            })
+            .collect();
+        entries
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case("https") && !v.is_empty())
+            .or_else(|| entries.iter().find(|(k, v)| k.eq_ignore_ascii_case("http") && !v.is_empty()))
+            .map(|(_, v)| *v)
+    } else {
+        let first = s.split(';').next().unwrap_or("").trim();
+        (!first.is_empty()).then_some(first)
+    }
+}
+
+/// 读取 Windows「系统代理」：Clash / v2rayN 等只写 HKCU 注册表，不会设置环境变量
+#[cfg(windows)]
+fn system_proxy_windows() -> Option<ureq::Proxy> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+    let server: String = key.get_value("ProxyServer").unwrap_or_default();
+    let picked = pick_win_proxy_server(&server)?;
+    ureq::Proxy::new(picked).ok()
+}
+
+/// 构造 Nexus HTTP 客户端：跟随系统代理（环境变量 + Windows 注册表）并信任系统根证书。
+///
+/// 免费账号的 nxm 换直链必须走浏览器所在的网络出口；MO2/Vortex 用系统网络栈，
+/// ureq 2 默认既不读 Windows 系统代理也不认系统证书库，这里显式补齐。
+fn agent_for(url: &str) -> ureq::Agent {
+    let mut b = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(60));
+    if !is_local_target(url) {
+        // 显式环境变量代理优先；没设时再回落 Windows 系统代理（.proxy() 会禁用 try_proxy_from_env）
+        #[cfg(windows)]
+        let env_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+            .iter()
+            .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
+        #[cfg(windows)]
+        if !env_proxy {
+            if let Some(proxy) = system_proxy_windows() {
+                b = b.proxy(proxy);
+            }
+        } else {
+            b = b.try_proxy_from_env(true);
+        }
+        #[cfg(not(windows))]
+        {
+            b = b.try_proxy_from_env(true);
+        }
+    }
+    b.build()
+}
+
 pub(crate) fn get_json(api: &ureq::Agent, url: &str, api_key: &str) -> Result<serde_json::Value, KernelError> {
     let resp = api
         .get(url)
@@ -116,10 +222,12 @@ pub(crate) fn get_json(api: &ureq::Agent, url: &str, api_key: &str) -> Result<se
         .set("Accept", "application/json")
         .call()
         .map_err(|e| match e {
-            ureq::Error::Status(401, _) => bad("N 网拒绝了请求（401）：检查 API key 是否正确"),
-            ureq::Error::Status(403, _) => {
-                bad("N 网拒绝（403）：该文件可能需要 Premium，或链接已过期")
+            ureq::Error::Status(401, _) => {
+                bad("N 网拒绝了请求（401）：API key 不正确或已失效，请在「设置 → N 网」重新填写")
             }
+            ureq::Error::Status(403, _) => bad(
+                "N 网拒绝（403）：nxm 链接已过期、API key 与网页登录的账号不是同一个，或该文件需要 Premium；请回网页重新点「Mod Manager Download」并核对 API key",
+            ),
             ureq::Error::Status(429, _) => bad("请求太频繁被限速（429），过几分钟再试"),
             other => bad(format!("请求 N 网失败：{other}")),
         })?;
@@ -139,20 +247,16 @@ pub fn download(
     if api_key.trim().is_empty() {
         return Err(bad("还没填 N 网 API key（设置 → N 网）"));
     }
-    let api = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(60))
-        .build();
-
     // ① 用 nxm 自带的 key/expires 换下载直链
     let link_url = format!(
         "{api_base}/v1/games/{game}/mods/{mod_id}/files/{file_id}/download_link.json?key={key}&expires={expires}",
-        game = link.game,
+        game = query_escape(&link.game),
         mod_id = link.mod_id,
         file_id = link.file_id,
-        key = link.key,
-        expires = link.expires
+        key = query_escape(&link.key),
+        expires = query_escape(&link.expires)
     );
+    let api = agent_for(&link_url);
     let arr = get_json(&api, &link_url, api_key)?;
     let first = arr
         .as_array()
@@ -190,7 +294,10 @@ pub fn download(
         .get(uri)
         .set("User-Agent", &ua())
         .call()
-        .map_err(|e| bad(format!("下载失败：{e}")))?;
+        .map_err(|e| match e {
+            ureq::Error::Status(403, _) => bad("下载 CDN 拒绝（403）：链接可能已过期，回网页重新点一次「Mod Manager Download」"),
+            other => bad(format!("下载失败：{other}")),
+        })?;
     let mut reader = resp.into_reader();
     let mut file = std::fs::File::create(&path)
         .map_err(|e| bad(format!("写文件失败（{}）：{e}", path.display())))?;
@@ -233,11 +340,8 @@ pub fn latest_main(
     game: &str,
     mod_id: i64,
 ) -> Result<(i64, String, String), KernelError> {
-    let api = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(30))
-        .build();
     let url = format!("{api_base}/v1/games/{game}/mods/{mod_id}/files.json");
+    let api = agent_for(&url);
     let v = get_json(&api, &url, api_key)?;
     let files = v
         .get("files")
@@ -380,6 +484,65 @@ mod tests {
         let e = download(&link, "  ", "http://127.0.0.1:9", std::env::temp_dir().as_path())
             .unwrap_err();
         assert!(e.to_string().contains("API key"), "{e}");
+    }
+
+    #[test]
+    fn proxy_server_parsing() {
+        assert_eq!(pick_win_proxy_server("127.0.0.1:7890"), Some("127.0.0.1:7890"));
+        assert_eq!(pick_win_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891"), Some("127.0.0.1:7891"));
+        assert_eq!(pick_win_proxy_server("https=127.0.0.1:7891;http=127.0.0.1:7890"), Some("127.0.0.1:7891"));
+        assert_eq!(pick_win_proxy_server("  "), None);
+        assert_eq!(pick_win_proxy_server("http=;https="), None);
+    }
+
+    #[test]
+    fn local_target_bypasses_proxy() {
+        assert!(is_local_target("http://127.0.0.1:12345/v1/foo"));
+        assert!(is_local_target("https://localhost/foo"));
+        assert!(!is_local_target("https://api.nexusmods.com/v1/foo"));
+        assert!(!is_local_target("https://127.0.0.1.evil.example/foo"));
+    }
+
+    #[test]
+    fn query_escape_keeps_nxm_key_intact() {
+        assert_eq!(query_escape("abc-123_XYZ.~"), "abc-123_XYZ.~");
+        assert_eq!(query_escape("a+b/c=d"), "a%2Bb%2Fc%3Dd");
+    }
+
+    /// 401/403 给出可操作提示，不再笼统归咎于 Premium
+    #[test]
+    fn http_error_messages_are_actionable() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        for (status, expect) in [(401, "API key"), (403, "链接已过期")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let srv = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let body = "{\"code\":403,\"message\":\"nope\"}";
+                let head = format!(
+                    "HTTP/1.1 {status} Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(body.as_bytes()).unwrap();
+                sock.flush().unwrap();
+            });
+            let link = parse_nxm("nxm://cyberpunk2077/mods/1/files/2?key=k&expires=1").unwrap();
+            let e = download(&link, "dummy", &base, std::env::temp_dir().as_path()).unwrap_err();
+            assert!(e.to_string().contains(expect), "status {status}: {e}");
+            srv.join().unwrap();
+        }
     }
 
 }
