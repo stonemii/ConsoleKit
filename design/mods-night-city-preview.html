@@ -2710,6 +2710,23 @@ body {
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55), 0 0 12px hsl(var(--cv-h) 95% 70% / 0.45);
   user-select: none;
 }
+/* 真实 N 网缩略图：铺满裁切；保留极淡扫描线质感 */
+.cover img {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.cover.has-img {
+  border-color: rgba(255, 255, 255, 0.2);
+}
+.cover.has-img::after {
+  opacity: 0.16;
+}
 .mods-page .col-name {
   display: flex;
   flex-direction: column;
@@ -2979,6 +2996,26 @@ body {
 }
 .d-hero.off {
   filter: saturate(0.45) brightness(0.82);
+}
+/* 真实缩略图作为 hero 满幅背景（上面压渐变保证徽标/分类可读） */
+.d-hero-img {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  user-select: none;
+}
+.d-hero.has-img {
+  background: #070a14;
+}
+.d-hero.has-img::before {
+  background:
+    linear-gradient(180deg, rgba(7, 9, 16, 0.38) 0%, rgba(7, 9, 16, 0.12) 38%, rgba(7, 9, 16, 0.86) 100%);
+  opacity: 1;
 }
 .d-hero-art {
   position: relative;
@@ -3495,7 +3532,7 @@ body {
           
         <div class="row  " role="option">
           <span class="grip">⋮⋮</span>
-          <span class="col-cover"><span class="cover" style="--cv-h:190;--cv-h2:232" aria-hidden="true"><span class="cover-mono">CY</span></span></span>
+          <span class="col-cover"><span class="cover has-img" style="--cv-h:190;--cv-h2:232" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPSc2NDAnIGhlaWdodD0nMzYwJz4KPGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSdnJyB4MT0nMCcgeTE9JzAnIHgyPScxJyB5Mj0nMSc+CjxzdG9wIG9mZnNldD0nMCcgc3RvcC1jb2xvcj0nIzE3ZDdmZicvPjxzdG9wIG9mZnNldD0nLjU1JyBzdG9wLWNvbG9yPScjMWIyMjM4Jy8+PHN0b3Agb2Zmc2V0PScxJyBzdG9wLWNvbG9yPScjZmYyZDc4Jy8+CjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPgo8cmVjdCB3aWR0aD0nNjQwJyBoZWlnaHQ9JzM2MCcgZmlsbD0ndXJsKCNnKScvPgo8Y2lyY2xlIGN4PSc1MjAnIGN5PSc4MCcgcj0nMTIwJyBmaWxsPScjZmZmZmZmJyBvcGFjaXR5PScuMTInLz4KPHRleHQgeD0nNDQnIHk9JzIxNScgZm9udC1zaXplPSc5NicgZm9udC1mYW1pbHk9J0FyaWFsJyBmb250LXdlaWdodD0nODAwJyBmaWxsPScjZmZmZmZmJz5DRVQ8L3RleHQ+Cjx0ZXh0IHg9JzQ4JyB5PScyNjInIGZvbnQtc2l6ZT0nMjYnIGZvbnQtZmFtaWx5PSdBcmlhbCcgZmlsbD0nI2Q4ZjZmZic+Q3liZXIgRW5naW5lIFR3ZWFrczwvdGV4dD4KPC9zdmc+" alt="" draggable="false" /></span></span>
           <span class="col-name">
             <span class="nm-row"><span class="nm">Cyber Engine Tweaks</span></span>
             <span class="meta-row">
@@ -3616,8 +3653,8 @@ body {
       </section>
 
       <aside class="detail-pane">
-        <div class="d-hero" style="--cv-h:322;--cv-h2:4">
-          <div class="d-hero-art"><span class="cover-mono">AP</span></div>
+        <div class="d-hero has-img" style="--cv-h:322;--cv-h2:4">
+          <img class="d-hero-img" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPSc2NDAnIGhlaWdodD0nMzYwJz4KPGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSdnJyB4MT0nMCcgeTE9JzAnIHgyPScxJyB5Mj0nMSc+CjxzdG9wIG9mZnNldD0nMCcgc3RvcC1jb2xvcj0nIzE3ZDdmZicvPjxzdG9wIG9mZnNldD0nLjU1JyBzdG9wLWNvbG9yPScjMWIyMjM4Jy8+PHN0b3Agb2Zmc2V0PScxJyBzdG9wLWNvbG9yPScjZmYyZDc4Jy8+CjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPgo8cmVjdCB3aWR0aD0nNjQwJyBoZWlnaHQ9JzM2MCcgZmlsbD0ndXJsKCNnKScvPgo8Y2lyY2xlIGN4PSc1MjAnIGN5PSc4MCcgcj0nMTIwJyBmaWxsPScjZmZmZmZmJyBvcGFjaXR5PScuMTInLz4KPHRleHQgeD0nNDQnIHk9JzIxNScgZm9udC1zaXplPSc5NicgZm9udC1mYW1pbHk9J0FyaWFsJyBmb250LXdlaWdodD0nODAwJyBmaWxsPScjZmZmZmZmJz5DRVQ8L3RleHQ+Cjx0ZXh0IHg9JzQ4JyB5PScyNjInIGZvbnQtc2l6ZT0nMjYnIGZvbnQtZmFtaWx5PSdBcmlhbCcgZmlsbD0nI2Q4ZjZmZic+Q3liZXIgRW5naW5lIFR3ZWFrczwvdGV4dD4KPC9zdmc+" alt="" draggable="false" />
           <span class="d-hero-badge on">已启用</span>
           <span class="d-hero-cat">外观</span>
         </div>

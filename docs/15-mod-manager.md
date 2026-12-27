@@ -456,6 +456,28 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
   仍是 196 / flex / 308 三栏，窄窗媒体查询依次收敛（≤1400 / ≤1200 / ≤1040 隐藏冲突列）
 - 静态样张：`design/mods-night-city-preview.html`（与 SFC 同一份 CSS，可直接浏览器打开）
 
+
+### 真实 N 网缩略图（v0.3.88）
+
+列表行与详情 hero 现在优先显示 N 网上的真实 MOD 缩略图，拿不到时才退回程序化字母封面。
+
+- **来源解析**：`nexus_source_of()` 优先用 `mods_item.nexus_game/nexus_mod_id`，
+  缺的（老库 / 手动填来源）从 `source_url` 解析 `/<game>/mods/<id>`（也兼容 `/games/<game>/mods/<id>`）
+- **后端命令 `mod_thumbnails`**（`crates/ck-mod-mods`）：
+  - 入参 `{ ids: [modRowId…], refresh?: bool }`，单次最多 60 条；返回 `{ items: { id: { dataUrl, error?, cached? } } }`
+  - 磁盘缓存 `data/mod-thumbs/<game>-<modId>.img`：命中直接读盘回 data URL，**不再消耗 N 网 API 配额**；
+    `refresh=true` 时忽略旧缓存重拉
+  - 未命中时调 `nexus::mod_picture()`（`GET /v1/games/<game>/mods/<id>.json`，优先 `thumbnail_url`，退回 `picture_url`），
+    再 `nexus::fetch_image()` 下载（≤8 MB，按魔数识别 PNG/JPEG/GIF/WebP），写缓存后返回
+  - 没有 N 网来源的本地 MOD 返回 `dataUrl: null`；401 / key 失效 / 429 时本批剩余条目直接短路，
+    避免把配额打光；单条失败只影响该条
+  - 仍走 `agent_for()`：跟随系统代理与环境变量、信任系统证书
+- **前端懒加载**：只请求当前可见行（虚拟列表用 vStart/vEnd，小库用 scrollTop + viewH 估算），
+  8 条一批串行；已尝试的条目记在 `thumbTried`，不会重复触发；保存 N 网 key 后清空重试；
+  状态在 `store.thumbs`（按 MOD 行 id 缓存，仅内存）
+- **样式**：列表封面 `<img>` 绝对定位铺满裁切（`object-fit: cover`），保留淡扫描线；
+  详情 hero 直接用真实图满幅做背景，并压深色渐变保证状态徽标/分类可读
+
 ### 安装流程防卡死
 
 - `status()` 的 `deployFiles` 改用 `SELECT COUNT(DISTINCT f.rel_path)` 直接统计启用 MOD 的目标路径数，

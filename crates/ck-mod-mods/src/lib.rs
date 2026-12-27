@@ -13,7 +13,7 @@ pub mod engine;
 pub mod game;
 pub mod nexus;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -331,6 +331,71 @@ fn safe_dir_label(name: &str) -> String {
 fn staging_dir_name(name: &str, id: &str) -> String {
     format!("{}__{}", safe_dir_label(name), id)
 }
+
+/// 从 N 网网页链接提取 `(游戏 slug, MOD 数字 id)`。
+/// 支持 `/<game>/mods/<id>` 与 `/games/<game>/mods/<id>`，查询串/fragment 忽略。
+fn parse_nexus_source_url(url: &str) -> Option<(String, i64)> {
+    let rest = url.split("nexusmods.com/").nth(1)?;
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let (game, mods_at) = if segs.first() == Some(&"games") {
+        (*segs.get(1)?, 2usize)
+    } else {
+        (*segs.first()?, 1usize)
+    };
+    if segs.get(mods_at).copied() != Some("mods") {
+        return None;
+    }
+    let mod_id = segs.get(mods_at + 1)?.parse::<i64>().ok()?;
+    if game.is_empty() || mod_id <= 0 {
+        return None;
+    }
+    Some((game.to_string(), mod_id))
+}
+
+/// 解析 MOD 的 N 网来源：优先 `nexus_game` / `nexus_mod_id`，缺的用 `source_url` 补齐。
+fn nexus_source_of(
+    game_col: &str,
+    mod_col: Option<i64>,
+    source_url: &str,
+    fallback_game: &str,
+) -> Option<(String, i64)> {
+    let mut game = game_col.trim().to_string();
+    let mut mod_id = mod_col.filter(|v| *v > 0);
+    if game.is_empty() || mod_id.is_none() {
+        if let Some((g, id)) = parse_nexus_source_url(source_url) {
+            if game.is_empty() {
+                game = g;
+            }
+            if mod_id.is_none() {
+                mod_id = Some(id);
+            }
+        }
+    }
+    let mod_id = mod_id?;
+    if game.is_empty() {
+        game = fallback_game.trim().to_string();
+    }
+    if game.is_empty() {
+        return None;
+    }
+    Some((game, mod_id))
+}
+
+/// 缓存文件名片段：只保留 ASCII 字母数字与 `-` `_`，避免游戏 slug 带路径分隔符
+fn cache_slug(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+const THUMB_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 pub struct ModsHandle {
     db: Arc<KernelDb>,
@@ -1864,6 +1929,140 @@ impl ModsHandle {
             "items": items,
             "failed": failed,
         }))
+    }
+
+    /// MOD 缩略图：命中本地缓存直接回 data URL；没有缓存且填了 N 网 API key 时按
+    /// `nexus_game`/`nexus_mod_id`（缺失则用 `source_url` 补）调官方 API 取图、落盘缓存再返回。
+    ///
+    /// 返回 `{ items: { <modRowId>: { dataUrl|null, error? } } }`；没有 N 网来源的本地 MOD
+    /// 返回 `dataUrl: null`（前端继续用程序化封面）。单条失败不拖垮整批。
+    fn mod_thumbnails(&self, args: &Value) -> Result<Value, KernelError> {
+        self.mod_thumbnails_with(args, "https://api.nexusmods.com")
+    }
+
+    fn mod_thumbnails_with(&self, args: &Value, api_base: &str) -> Result<Value, KernelError> {
+        const MAX_BATCH: usize = 60;
+        let ids: Vec<String> = args
+            .get("ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .take(MAX_BATCH)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(json!({ "items": {} }));
+        }
+        let refresh = args.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
+        let gid = self.active_game().id;
+        let key = self.setting("nexusApiKey").unwrap_or_default();
+
+        let mut meta: HashMap<String, (String, Option<i64>, String)> = HashMap::new();
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, nexus_game, nexus_mod_id, source_url FROM mods_item WHERE game_id=?1",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([gid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            for row in rows {
+                let (id, game, mod_id, source) = row.map_err(|e| KernelError::Db(e.to_string()))?;
+                meta.insert(id, (game, mod_id, source));
+            }
+            Ok(())
+        })?;
+
+        let mut items = serde_json::Map::new();
+        // 遇到 API key 失效 / 限速这类整批都会失败的错误就不再继续打接口
+        let mut fatal: Option<String> = None;
+        for id in &ids {
+            let Some((game_col, mod_col, source)) = meta.get(id) else {
+                items.insert(id.clone(), json!({ "dataUrl": Value::Null }));
+                continue;
+            };
+            let Some((game, mod_id)) = nexus_source_of(game_col, *mod_col, source, gid) else {
+                items.insert(id.clone(), json!({ "dataUrl": Value::Null }));
+                continue;
+            };
+            let path = self
+                .data_dir
+                .join("mod-thumbs")
+                .join(format!("{}-{}.img", cache_slug(&game), mod_id));
+
+            if !refresh {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if bytes.len() as u64 <= THUMB_MAX_BYTES {
+                        if let Some(mime) = nexus::sniff_image_mime(&bytes) {
+                            items.insert(
+                                id.clone(),
+                                json!({
+                                    "dataUrl": format!("data:{mime};base64,{}", base64_encode(&bytes)),
+                                    "cached": true,
+                                }),
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if key.trim().is_empty() {
+                items.insert(
+                    id.clone(),
+                    json!({ "dataUrl": Value::Null, "error": "还没填 N 网 API key（设置 → N 网）" }),
+                );
+                continue;
+            }
+            if let Some(msg) = &fatal {
+                items.insert(
+                    id.clone(),
+                    json!({ "dataUrl": Value::Null, "error": msg }),
+                );
+                continue;
+            }
+
+            let fetched =
+                nexus::mod_picture(api_base, &key, &game, mod_id).and_then(|url| nexus::fetch_image(&url));
+            match fetched {
+                Ok((bytes, mime)) => {
+                    // 落盘失败不影响本次显示，下次再看；成功则之后不再占 API 配额
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                        let tmp = path.with_extension("img.tmp");
+                        if std::fs::write(&tmp, &bytes).is_ok() {
+                            let _ = std::fs::rename(&tmp, &path);
+                        }
+                    }
+                    items.insert(
+                        id.clone(),
+                        json!({ "dataUrl": format!("data:{mime};base64,{}", base64_encode(&bytes)) }),
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let lower = msg.to_ascii_lowercase();
+                    if lower.contains("401") || lower.contains("api key") || lower.contains("429") {
+                        fatal = Some(msg.clone());
+                    }
+                    items.insert(
+                        id.clone(),
+                        json!({ "dataUrl": Value::Null, "error": msg }),
+                    );
+                }
+            }
+        }
+        Ok(json!({ "items": Value::Object(items) }))
     }
 
     /// 处理一条 nxm 链接：换直链 → 下载 → MD5 校验 → 返回本地路径（交给安装流程）
@@ -3664,6 +3863,10 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |_| h.nexus_check_updates()
             }),
+            wrap("mod_thumbnails", {
+                let h = self.handle.clone();
+                move |args| h.mod_thumbnails(&args)
+            }),
             wrap("nxm_download", {
                 let h = self.handle.clone();
                 move |args| h.nxm_download(&args)
@@ -5459,6 +5662,165 @@ mod tests {
         let (f2, _, _) = nexus::latest_main(&base_url, "k", "cyberpunk2077", 108).unwrap();
         assert_eq!(f2, 5);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn nexus_source_parsing_and_fallbacks() {
+        assert_eq!(
+            parse_nexus_source_url(
+                "https://www.nexusmods.com/cyberpunk2077/mods/41666?tab=files&file_id=1"
+            ),
+            Some(("cyberpunk2077".to_string(), 41666))
+        );
+        assert_eq!(
+            parse_nexus_source_url("https://next.nexusmods.com/games/cyberpunk2077/mods/107"),
+            Some(("cyberpunk2077".to_string(), 107))
+        );
+        assert!(parse_nexus_source_url("https://example.com/cyberpunk2077/mods/1").is_none());
+        assert!(parse_nexus_source_url("https://www.nexusmods.com/cyberpunk2077/mods/abc").is_none());
+        assert!(parse_nexus_source_url("").is_none());
+
+        // 优先用列，缺的用 source_url 补
+        assert_eq!(
+            nexus_source_of(
+                "",
+                None,
+                "https://www.nexusmods.com/cyberpunk2077/mods/41666",
+                "cyberpunk2077"
+            ),
+            Some(("cyberpunk2077".to_string(), 41666))
+        );
+        assert_eq!(
+            nexus_source_of("", Some(12), "", "skyrimspecialedition"),
+            Some(("skyrimspecialedition".to_string(), 12))
+        );
+        assert_eq!(nexus_source_of("", None, "", "cyberpunk2077"), None);
+        assert_eq!(cache_slug("../cyberpunk 2077"), "___cyberpunk_2077");
+    }
+
+    /// 缩略图：有 N 网来源走 API 取图并落盘缓存，第二次直接走缓存；本地 MOD 返回 null
+    #[test]
+    fn mod_thumbnails_fetch_cache_and_fallback() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let (db, reg, _game, base) = setup_with_game("thumb");
+        let data_dir = base.join("data");
+        let handle = ModsHandle {
+            db: db.clone(),
+            bus: Arc::new(EventBus::new()),
+            data_dir: data_dir.clone(),
+            deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
+        };
+        call(&db, &reg, "nexus_set_key", json!({ "key": "dummy-key" })).unwrap();
+
+        // MOD A：带 nexus_game/nexus_mod_id
+        let a = call(&db, &reg, "mod_create_empty", json!({ "name": "来自 N 网的 MOD" })).unwrap();
+        let ida = a["id"].as_str().unwrap().to_string();
+        // MOD B：只有 source_url（老数据库/手动填来源的记录）
+        let b = call(&db, &reg, "mod_create_empty", json!({ "name": "只有来源链接" })).unwrap();
+        let idb = b["id"].as_str().unwrap().to_string();
+        // MOD C：本地 MOD，没有任何 N 网来源
+        let c = call(&db, &reg, "mod_create_empty", json!({ "name": "本地 MOD" })).unwrap();
+        let idc = c["id"].as_str().unwrap().to_string();
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE mods_item SET nexus_game='cyberpunk2077', nexus_mod_id=321 WHERE id=?1",
+                params![ida],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE mods_item SET source_url='https://www.nexusmods.com/cyberpunk2077/mods/654?tab=files' WHERE id=?1",
+                params![idb],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let png = b"\x89PNG\r\n\x1a\nthumb-body-321".to_vec();
+
+        // 假 N 网：第一次请求元数据，第二次请求图片本体
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let body_url = base_url.clone();
+        let png_srv = png.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let (ctype, payload): (&str, Vec<u8>) = if line.contains("mods/321.json") {
+                    (
+                        "application/json",
+                        format!(
+                            r#"{{"thumbnail_url":"{body_url}/thumb.png","picture_url":"{body_url}/big.png"}}"#
+                        )
+                        .into_bytes(),
+                    )
+                } else {
+                    ("image/png", png_srv.clone())
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(&payload).unwrap();
+                sock.flush().unwrap();
+            }
+        });
+
+        // 预置 B 的缓存（验证只有 source_url 也能定位到同一缓存键）
+        let cache_dir = data_dir.join("mod-thumbs");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("cyberpunk2077-654.img"), &png).unwrap();
+
+        let out = handle
+            .mod_thumbnails_with(&json!({ "ids": [ida, idb, idc] }), &base_url)
+            .unwrap();
+        server.join().unwrap();
+
+        let items = out["items"].as_object().unwrap();
+        let url_a = items[&ida]["dataUrl"].as_str().expect("A 应拿到缩略图");
+        assert!(url_a.starts_with("data:image/png;base64,"), "{url_a}");
+        assert!(cache_dir.join("cyberpunk2077-321.img").is_file(), "应写入本地缓存");
+        let url_b = items[&idb]["dataUrl"].as_str().expect("B 应从缓存/URL 得到缩略图");
+        assert!(url_b.starts_with("data:image/png;base64,"), "{url_b}");
+        assert!(items[&idc]["dataUrl"].is_null(), "本地 MOD 应为 null（前端继续用程序化封面）");
+
+        // 第二次：服务已关，A 仍能从磁盘缓存返回
+        let out2 = handle
+            .mod_thumbnails_with(&json!({ "ids": [ida] }), "http://127.0.0.1:9")
+            .unwrap();
+        assert_eq!(out2["items"][&ida]["cached"], true);
+        assert!(out2["items"][&ida]["dataUrl"].as_str().unwrap().starts_with("data:image/png;base64,"));
+
+        // refresh=true 时忽略缓存（这里目标端口不可达 → 报错而不是静默用旧图）
+        let out3 = handle
+            .mod_thumbnails_with(&json!({ "ids": [ida], "refresh": true }), "http://127.0.0.1:9")
+            .unwrap();
+        assert!(out3["items"][&ida]["dataUrl"].is_null());
+        assert!(out3["items"][&ida]["error"].as_str().is_some());
+
+        // 清空 API key：只有缓存能回，没缓存的直接说缺 key
+        call(&db, &reg, "nexus_set_key", json!({ "key": "" })).unwrap();
+        let out4 = handle
+            .mod_thumbnails_with(&json!({ "ids": [idb] }), &base_url)
+            .unwrap();
+        assert!(out4["items"][&idb]["dataUrl"].as_str().unwrap().starts_with("data:image/png;base64,"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

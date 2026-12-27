@@ -11,6 +11,16 @@ let undoTimer: ReturnType<typeof setTimeout> | null = null
 
 export type InstallKind = 'hardlink' | 'copy'
 
+export interface ModThumbItem {
+  dataUrl: string | null
+  error?: string
+  cached?: boolean
+}
+
+export interface ModThumbsPayload {
+  items: Record<string, ModThumbItem>
+}
+
 export interface ModRow {
   id: string
   name: string
@@ -211,6 +221,8 @@ export const useModsStore = defineStore('mods', {
     tags: [] as TagRow[],
     /** N 网 key 状态（只有有没有 + 尾号，绝不回明文） */
     nexus: { hasKey: false, keyHint: '' } as { hasKey: boolean; keyHint: string },
+    /** MOD 缩略图 data URL（key = mods_item.id）。命中后端磁盘缓存则不耗 N 网 API 配额 */
+    thumbs: {} as Record<string, string>,
     /** 是否已选过游戏（画廊是否自动跳过） */
     chosen: false,
     activeGameId: '', 
@@ -564,6 +576,24 @@ export const useModsStore = defineStore('mods', {
     /** 保存 N 网 API key（空串 = 清除） */
     async setNexusKey(key: string) {
       this.nexus = await ipc<{ hasKey: boolean; keyHint: string }>('mods', 'nexus_set_key', { key })
+    },
+
+    /**
+     * 取 MOD 缩略图（按 MOD 行 id）。
+     * 后端：命中本地缓存直接回；否则用 N 网 API key 取 `thumbnail_url`/`picture_url` 落盘再回。
+     * 没有 N 网来源的 MOD 回 `dataUrl: null`（前端继续用程序化封面），单条失败不抛整批。
+     */
+    async thumbsFor(
+      ids: string[],
+      refresh = false
+    ): Promise<Record<string, { dataUrl: string | null; error?: string }>> {
+      if (!ids.length) return {}
+      const r = await ipc<ModThumbsPayload>('mods', 'mod_thumbnails', { ids, refresh })
+      const items = r?.items ?? {}
+      for (const [id, v] of Object.entries(items)) {
+        if (v?.dataUrl) this.thumbs[id] = v.dataUrl
+      }
+      return items
     },
 
     /**

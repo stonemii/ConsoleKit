@@ -378,6 +378,75 @@ pub fn latest_main(
     Ok((file_id, version, name))
 }
 
+/// MOD 元数据里的图片地址：优先 `thumbnail_url`，没有再用 `picture_url`。
+///
+/// 走官方 API（`/v1/games/<game>/mods/<mod_id>.json`），不拼站内图片地址、不爬网页。
+pub fn mod_picture(
+    api_base: &str,
+    api_key: &str,
+    game: &str,
+    mod_id: i64,
+) -> Result<String, KernelError> {
+    if api_key.trim().is_empty() {
+        return Err(bad("还没填 N 网 API key（设置 → N 网）"));
+    }
+    let url = format!(
+        "{api_base}/v1/games/{}/mods/{mod_id}.json",
+        query_escape(game)
+    );
+    let api = agent_for(&url);
+    let v = get_json(&api, &url, api_key)?;
+    let pick = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    pick("thumbnail_url")
+        .or_else(|| pick("picture_url"))
+        .ok_or_else(|| bad(format!("N 网上的 MOD {mod_id} 没有封面图")))
+}
+
+/// 按魔数识别图片格式（不信任响应头；也用于校验磁盘缓存）
+pub(crate) fn sniff_image_mime(b: &[u8]) -> Option<&'static str> {
+    if b.len() >= 8 && &b[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else if b.len() >= 3 && b[..3] == [0xFF, 0xD8, 0xFF] {
+        Some("image/jpeg")
+    } else if b.len() >= 6 && (&b[..6] == b"GIF87a" || &b[..6] == b"GIF89a") {
+        Some("image/gif")
+    } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// 下载封面图（上限 8 MB，按魔数识别格式）。返回 (bytes, mime)。
+pub fn fetch_image(url: &str) -> Result<(Vec<u8>, &'static str), KernelError> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(bad("封面地址不是 http(s) 链接"));
+    }
+    const MAX: u64 = 8 * 1024 * 1024;
+    let api = agent_for(url);
+    let resp = api
+        .get(url)
+        .set("User-Agent", &ua())
+        .set("Accept", "image/*")
+        .call()
+        .map_err(|e| bad(format!("下载封面失败：{e}")))?;
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(MAX + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| bad(format!("读取封面失败：{e}")))?;
+    if buf.len() as u64 > MAX {
+        return Err(bad("封面图超过 8 MB，已放弃"));
+    }
+    let mime = sniff_image_mime(&buf).ok_or_else(|| bad("下载到的不是图片"))?;
+    Ok((buf, mime))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,6 +612,112 @@ mod tests {
             assert!(e.to_string().contains(expect), "status {status}: {e}");
             srv.join().unwrap();
         }
+    }
+
+    #[test]
+    fn sniff_image_mime_by_magic() {
+        assert_eq!(sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0]), Some("image/jpeg"));
+        assert_eq!(sniff_image_mime(b"GIF89a...."), Some("image/gif"));
+        assert_eq!(sniff_image_mime(b"RIFF\0\0\0\0WEBPxx"), Some("image/webp"));
+        assert_eq!(sniff_image_mime(b"<html>not an image</html>"), None);
+        assert_eq!(sniff_image_mime(b""), None);
+    }
+
+    /// mod_picture：优先 thumbnail_url，退回 picture_url；没有图就报错
+    #[test]
+    fn mod_picture_picks_thumbnail_then_picture() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let cases: [(&str, &str, Result<&str, &str>); 3] = [
+            (
+                r#"{"thumbnail_url":"https://img.example/t.jpg","picture_url":"https://img.example/p.jpg"}"#,
+                "t.jpg",
+                Ok("https://img.example/t.jpg"),
+            ),
+            (
+                r#"{"thumbnail_url":"","picture_url":"https://img.example/p.jpg"}"#,
+                "p.jpg",
+                Ok("https://img.example/p.jpg"),
+            ),
+            (r#"{"thumbnail_url":"","picture_url":""}"#, "none", Err("没有封面图")),
+        ];
+        for (json, label, want) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let body = json.to_string();
+            let srv = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(body.as_bytes()).unwrap();
+                sock.flush().unwrap();
+            });
+            let got = mod_picture(&base, "dummy-key", "cyberpunk2077", 123);
+            match want {
+                Ok(url) => assert_eq!(got.unwrap(), url, "{label}"),
+                Err(needle) => assert!(got.unwrap_err().to_string().contains(needle), "{label}"),
+            }
+            srv.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn fetch_image_reads_bytes_and_rejects_non_images() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let png = b"\x89PNG\r\n\x1a\nfake-png-body".to_vec();
+        let bodies: [(&str, Vec<u8>, bool); 2] = [
+            ("image/png", png.clone(), true),
+            ("text/html", b"<html>nope</html>".to_vec(), false),
+        ];
+        for (ctype, body, ok) in bodies {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://127.0.0.1:{}/img", listener.local_addr().unwrap().port());
+            let srv = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(&body).unwrap();
+                sock.flush().unwrap();
+            });
+            let got = fetch_image(&url);
+            if ok {
+                let (bytes, mime) = got.unwrap();
+                assert_eq!(bytes, png);
+                assert_eq!(mime, "image/png");
+            } else {
+                assert!(got.unwrap_err().to_string().contains("不是图片"));
+            }
+            srv.join().unwrap();
+        }
+        assert!(fetch_image("file:///etc/passwd").unwrap_err().to_string().contains("http"));
     }
 
 }

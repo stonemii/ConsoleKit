@@ -225,6 +225,57 @@ const vEnd = computed(() =>
 )
 const shownRows = computed(() => filtered.value.slice(vStart.value, vEnd.value))
 
+/** —— N 网真实缩略图：只懒加载当前可见行；命中磁盘缓存不耗 API 配额 —— */
+const thumbTried = ref<Record<string, boolean>>({})
+const thumbPending = new Set<string>()
+let thumbRun = false
+
+const thumbTargets = computed(() => {
+  const list = filtered.value
+  if (!list.length) return [] as string[]
+  if (virtualOn.value) return list.slice(vStart.value, vEnd.value).map((x) => x.id)
+  const start = Math.max(0, Math.floor(scrollTop.value / ROW_H) - 1)
+  const end = Math.min(
+    list.length,
+    Math.ceil((scrollTop.value + Math.max(viewH.value, 320)) / ROW_H) + 2
+  )
+  return list.slice(start, end).map((x) => x.id)
+})
+
+/** 已拿到的真实缩略图（data URL）；空串表示继续用程序化封面 */
+function thumbOf(id: string): string {
+  return store.thumbs[id] ?? ''
+}
+
+async function ensureThumbs(ids: string[], refresh = false) {
+  const want = ids.filter((id) => (refresh || !store.thumbs[id]) && (refresh || !thumbTried.value[id]))
+  if (!want.length) return
+  for (const id of want) {
+    if (!refresh) thumbTried.value[id] = true
+    thumbPending.add(id)
+  }
+  if (thumbRun) return
+  thumbRun = true
+  try {
+    while (thumbPending.size) {
+      const batch = Array.from(thumbPending).slice(0, 8)
+      for (const id of batch) thumbPending.delete(id)
+      try {
+        await store.thumbsFor(batch, refresh)
+      } catch {
+        /* 无 key / 网络失败：保留程序化封面，不打断页面 */
+      }
+    }
+  } finally {
+    thumbRun = false
+  }
+}
+
+watch(thumbTargets, (ids) => void ensureThumbs(ids), { immediate: true })
+watch(selectedId, (id) => {
+  if (id) void ensureThumbs([id])
+})
+
 /** 部署进度（后端按 25 个一批推） */
 const deployProgress = ref<{ done: number; total: number } | null>(null)
 const deployPct = computed(() => {
@@ -1279,7 +1330,9 @@ async function importManifest() {
 }
 
 function onRowsScroll(e: Event) {
-  scrollTop.value = (e.target as HTMLElement).scrollTop
+  const el = e.target as HTMLElement
+  scrollTop.value = el.scrollTop
+  if (el.clientHeight) viewH.value = el.clientHeight
 }
 
 /** 键盘：↑↓ 选中、空格切开关、Delete 卸载、Ctrl+A 全选、Esc 退出多选/清搜索 */
@@ -1466,6 +1519,11 @@ async function saveNexusKey() {
   try {
     await store.setNexusKey(keyDraft.value)
     keyDraft.value = ''
+    if (store.nexus.hasKey) {
+      // 之前没 key 时「已尝试」的缩略图要允许重来
+      thumbTried.value = {}
+      void ensureThumbs(thumbTargets.value)
+    }
     store.flash('info', store.nexus.hasKey ? 'N 网 key 已保存' : 'N 网 key 已清除')
   } catch (e) {
     store.flash('error', String(e))
@@ -2126,8 +2184,14 @@ function kb(n: number): string {
           >
           <span v-else class="grip" title="按住拖动调整优先级（整行都可以拖）">⋮⋮</span>
           <span class="col-cover">
-            <span class="cover" :style="coverStyle(it)" aria-hidden="true">
-              <span class="cover-mono">{{ coverMono(it.name) }}</span>
+            <span
+              class="cover"
+              :class="{ 'has-img': !!thumbOf(it.id) }"
+              :style="coverStyle(it)"
+              aria-hidden="true"
+            >
+              <img v-if="thumbOf(it.id)" :src="thumbOf(it.id)" alt="" draggable="false" />
+              <span v-else class="cover-mono">{{ coverMono(it.name) }}</span>
             </span>
           </span>
           <span class="col-name">
@@ -2230,8 +2294,19 @@ function kb(n: number): string {
           <button class="mini" type="button" @click="exitSelMode">退出多选</button>
         </div>
         <template v-else-if="selected">
-          <div class="d-hero" :style="coverStyle(selected)" :class="{ off: !selected.enabled }">
-            <div class="d-hero-art" aria-hidden="true">
+          <div
+            class="d-hero"
+            :style="coverStyle(selected)"
+            :class="{ off: !selected.enabled, 'has-img': !!thumbOf(selected.id) }"
+          >
+            <img
+              v-if="thumbOf(selected.id)"
+              class="d-hero-img"
+              :src="thumbOf(selected.id)"
+              alt=""
+              draggable="false"
+            />
+            <div v-else class="d-hero-art" aria-hidden="true">
               <span class="cover-mono">{{ coverMono(selected.name) }}</span>
             </div>
             <span class="d-hero-badge" :class="{ on: selected.enabled }">
@@ -3259,7 +3334,7 @@ function kb(n: number): string {
         </span>
       </div>
       <p class="d-hint">
-        免费账号也有 key：N 网 → 设置 → API Access。它只用于换下载直链，不会上传到别处。
+        免费账号也有 key：N 网 → 设置 → API Access。只用于换下载直链与读取 MOD 缩略图（只在本地缓存），不会上传到别处。
       </p>
       <div class="d-row vtop">
         <span class="k">下载协议</span>
@@ -5973,6 +6048,23 @@ function kb(n: number): string {
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55), 0 0 12px hsl(var(--cv-h) 95% 70% / 0.45);
   user-select: none;
 }
+/* 真实 N 网缩略图：铺满裁切；保留极淡扫描线质感 */
+.cover img {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.cover.has-img {
+  border-color: rgba(255, 255, 255, 0.2);
+}
+.cover.has-img::after {
+  opacity: 0.16;
+}
 .mods-page .col-name {
   display: flex;
   flex-direction: column;
@@ -6242,6 +6334,26 @@ function kb(n: number): string {
 }
 .d-hero.off {
   filter: saturate(0.45) brightness(0.82);
+}
+/* 真实缩略图作为 hero 满幅背景（上面压渐变保证徽标/分类可读） */
+.d-hero-img {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  user-select: none;
+}
+.d-hero.has-img {
+  background: #070a14;
+}
+.d-hero.has-img::before {
+  background:
+    linear-gradient(180deg, rgba(7, 9, 16, 0.38) 0%, rgba(7, 9, 16, 0.12) 38%, rgba(7, 9, 16, 0.86) 100%);
+  opacity: 1;
 }
 .d-hero-art {
   position: relative;
