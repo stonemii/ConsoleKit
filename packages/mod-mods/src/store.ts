@@ -21,6 +21,21 @@ export interface ModThumbsPayload {
   items: Record<string, ModThumbItem>
 }
 
+export interface DownloadRow {
+  id: number
+  game: string
+  modId: number | null
+  fileId: number | null
+  name: string
+  path: string
+  bytes: number
+  md5Ok: boolean | null
+  status: 'done' | 'error'
+  error: string
+  createdAt: number
+  fileExists: boolean
+}
+
 export interface ModRow {
   id: string
   name: string
@@ -223,6 +238,8 @@ export const useModsStore = defineStore('mods', {
     nexus: { hasKey: false, keyHint: '' } as { hasKey: boolean; keyHint: string },
     /** MOD 缩略图 data URL（key = mods_item.id）。命中后端磁盘缓存则不耗 N 网 API 配额 */
     thumbs: {} as Record<string, string>,
+    /** N 网 nxm 下载记录（成功 + 失败；后端 mods_download 表，最多 200 条） */
+    downloads: [] as DownloadRow[],
     /** 是否已选过游戏（画廊是否自动跳过） */
     chosen: false,
     activeGameId: '', 
@@ -574,6 +591,25 @@ export const useModsStore = defineStore('mods', {
     },
 
     /** 保存 N 网 API key（空串 = 清除） */
+    /** 刷新下载列表（按时间倒序） */
+    async loadDownloads(): Promise<DownloadRow[]> {
+      const r = await ipc<{ items: DownloadRow[] }>('mods', 'download_list', {})
+      this.downloads = r?.items ?? []
+      return this.downloads
+    },
+
+    /** 删除一条下载记录（不删磁盘文件） */
+    async removeDownload(id: number) {
+      await ipc('mods', 'download_remove', { id })
+      await this.loadDownloads()
+    },
+
+    /** 清空全部下载记录（不删磁盘文件） */
+    async clearDownloads() {
+      await ipc('mods', 'download_clear', {})
+      await this.loadDownloads()
+    },
+
     async setNexusKey(key: string) {
       this.nexus = await ipc<{ hasKey: boolean; keyHint: string }>('mods', 'nexus_set_key', { key })
     },

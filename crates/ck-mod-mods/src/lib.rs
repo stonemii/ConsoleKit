@@ -190,6 +190,24 @@ const MIGRATIONS: &[(i64, &str)] = &[(
             PRIMARY KEY (game_id, winner_id, loser_id)
         );",
     ),
+    (
+        14,
+        // N 网 nxm 下载记录（下载列表）：成功与失败都留档；不存带 key/expires 的原始链接
+        "CREATE TABLE IF NOT EXISTS mods_download (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            game       TEXT NOT NULL DEFAULT '',
+            mod_id     INTEGER,
+            file_id    INTEGER,
+            name       TEXT NOT NULL DEFAULT '',
+            path       TEXT NOT NULL DEFAULT '',
+            bytes      INTEGER NOT NULL DEFAULT 0,
+            md5_ok     INTEGER,
+            status     TEXT NOT NULL DEFAULT 'done',
+            error      TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_mods_download_time ON mods_download(created_at DESC);",
+    ),
 ];
 
 /// 标准 base64 编码（封面只有一张，够用，不为此引依赖）
@@ -2065,25 +2083,169 @@ impl ModsHandle {
         Ok(json!({ "items": Value::Object(items) }))
     }
 
-    /// 处理一条 nxm 链接：换直链 → 下载 → MD5 校验 → 返回本地路径（交给安装流程）
+    /// 写一条 N 网下载记录（成功/失败都记；失败时 name/path 可能为空）
+    #[allow(clippy::too_many_arguments)]
+    fn record_download(
+        &self,
+        game: &str,
+        mod_id: i64,
+        file_id: i64,
+        name: &str,
+        path: &str,
+        bytes: u64,
+        md5_ok: Option<bool>,
+        status: &str,
+        error: &str,
+    ) {
+        let _ = self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mods_download
+                    (game, mod_id, file_id, name, path, bytes, md5_ok, status, error, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    game,
+                    mod_id,
+                    file_id,
+                    name,
+                    path,
+                    bytes as i64,
+                    md5_ok.map(|b| if b { 1i64 } else { 0i64 }),
+                    status,
+                    error,
+                    now_millis(),
+                ],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        });
+    }
+
+    /// 处理一条 nxm 链接：换直链 → 下载 → MD5 校验 → 记入下载列表 → 返回本地路径
     fn nxm_download(&self, args: &Value) -> Result<Value, KernelError> {
         let url = str_arg(args, "url")?;
         let link = nexus::parse_nxm(&url)?;
         let key = self.setting("nexusApiKey").unwrap_or_default();
         let (_game, mods_dir) = self.dirs()?;
         let downloads = mods_dir.join("downloads");
-        let got = nexus::download(&link, &key, "https://api.nexusmods.com", &downloads)?;
-        Ok(json!({
-            "path": got.path.to_string_lossy(),
-            "name": got.file_name,
-            "bytes": got.bytes,
-            "md5": got.md5_actual,
-            "md5Expected": got.md5_expected,
-            "md5Ok": got.md5_ok(),
-            "game": link.game,
-            "modId": link.mod_id,
-            "fileId": link.file_id,
-        }))
+        match nexus::download(&link, &key, "https://api.nexusmods.com", &downloads) {
+            Ok(got) => {
+                let md5_ok = got.md5_ok();
+                self.record_download(
+                    &link.game,
+                    link.mod_id,
+                    link.file_id,
+                    &got.file_name,
+                    &got.path.to_string_lossy(),
+                    got.bytes,
+                    md5_ok,
+                    "done",
+                    "",
+                );
+                Ok(json!({
+                    "path": got.path.to_string_lossy(),
+                    "name": got.file_name,
+                    "bytes": got.bytes,
+                    "md5": got.md5_actual,
+                    "md5Expected": got.md5_expected,
+                    "md5Ok": md5_ok,
+                    "game": link.game,
+                    "modId": link.mod_id,
+                    "fileId": link.file_id,
+                }))
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.record_download(
+                    &link.game,
+                    link.mod_id,
+                    link.file_id,
+                    "",
+                    "",
+                    0,
+                    None,
+                    "error",
+                    &msg,
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// 下载列表：按时间倒序，最多 200 条；附 `fileExists` 标出磁盘上文件是否还在
+    fn download_list(&self) -> Result<Value, KernelError> {
+        let rows = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, game, mod_id, file_id, name, path, bytes, md5_ok, status, error, created_at
+                       FROM mods_download ORDER BY created_at DESC, id DESC LIMIT 200",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, i64>(10)?,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(
+                |(id, game, mod_id, file_id, name, path, bytes, md5_ok, status, error, created_at)| {
+                    let file_exists = !path.is_empty() && Path::new(&path).is_file();
+                    json!({
+                        "id": id,
+                        "game": game,
+                        "modId": mod_id,
+                        "fileId": file_id,
+                        "name": name,
+                        "path": path,
+                        "bytes": bytes,
+                        "md5Ok": md5_ok.map(|v| v == 1),
+                        "status": status,
+                        "error": error,
+                        "createdAt": created_at,
+                        "fileExists": file_exists,
+                    })
+                },
+            )
+            .collect();
+        Ok(json!({ "items": items }))
+    }
+
+    /// 删除一条下载记录（不删磁盘上的文件）
+    fn download_remove(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = args
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| KernelError::Module("missing id".into()))?;
+        let removed = self.db.with_conn(|conn| {
+            conn.execute("DELETE FROM mods_download WHERE id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))
+        })?;
+        Ok(json!({ "removed": removed }))
+    }
+
+    /// 清空全部下载记录（不删磁盘上的文件）
+    fn download_clear(&self) -> Result<Value, KernelError> {
+        let removed = self.db.with_conn(|conn| {
+            conn.execute("DELETE FROM mods_download", [])
+                .map_err(|e| KernelError::Db(e.to_string()))
+        })?;
+        Ok(json!({ "removed": removed }))
     }
 
     /// 直接设优先级数值：**任意整数**，不是"第几位"。
@@ -3870,6 +4032,18 @@ impl DomainModule for ModsModule {
             wrap("nxm_download", {
                 let h = self.handle.clone();
                 move |args| h.nxm_download(&args)
+            }),
+            wrap("download_list", {
+                let h = self.handle.clone();
+                move |_| h.download_list()
+            }),
+            wrap("download_remove", {
+                let h = self.handle.clone();
+                move |args| h.download_remove(&args)
+            }),
+            wrap("download_clear", {
+                let h = self.handle.clone();
+                move |_| h.download_clear()
             }),
             wrap("group_set_enabled", {
                 let h = self.handle.clone();
@@ -5662,6 +5836,92 @@ mod tests {
         let (f2, _, _) = nexus::latest_main(&base_url, "k", "cyberpunk2077", 108).unwrap();
         assert_eq!(f2, 5);
         server.join().unwrap();
+    }
+
+    /// 下载记录：成功/失败都入表，按时间倒序；移除与清空只删记录；文件不在时 fileExists=false
+    #[test]
+    fn download_history_lists_removes_and_clears() {
+        let (db, reg, _game, base) = setup_with_game("dlh");
+        let handle = ModsHandle {
+            db: db.clone(),
+            bus: Arc::new(EventBus::new()),
+            data_dir: base.join("data"),
+            deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
+        };
+        assert_eq!(
+            call(&db, &reg, "download_list", json!({})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let ok_path = base.join("data").join("downloads").join("Cool Mod-1.0.zip");
+        std::fs::create_dir_all(ok_path.parent().unwrap()).unwrap();
+        std::fs::write(&ok_path, b"PK\x03\x04x").unwrap();
+        handle.record_download(
+            "cyberpunk2077",
+            107,
+            22,
+            "Cool Mod-1.0.zip",
+            &ok_path.to_string_lossy(),
+            42,
+            Some(true),
+            "done",
+            "",
+        );
+        handle.record_download("cyberpunk2077", 108, 5, "", "", 0, None, "error", "请求超时");
+
+        let list = call(&db, &reg, "download_list", json!({})).unwrap();
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["status"], "error", "最新一条在前");
+        assert_eq!(items[0]["error"], "请求超时");
+        assert_eq!(items[1]["status"], "done");
+        assert_eq!(items[1]["name"], "Cool Mod-1.0.zip");
+        assert_eq!(items[1]["md5Ok"], true);
+        assert_eq!(items[1]["fileExists"], true);
+        assert_eq!(items[1]["bytes"], 42);
+
+        let err_id = items[0]["id"].as_i64().unwrap();
+        let removed = call(&db, &reg, "download_remove", json!({ "id": err_id })).unwrap();
+        assert_eq!(removed["removed"], 1);
+        assert_eq!(
+            call(&db, &reg, "download_list", json!({})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        call(&db, &reg, "download_clear", json!({})).unwrap();
+        assert_eq!(
+            call(&db, &reg, "download_list", json!({})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(ok_path.is_file(), "清空记录不能删磁盘上的文件");
+
+        // 文件被删后 fileExists 应变为 false
+        handle.record_download(
+            "cyberpunk2077",
+            107,
+            22,
+            "Cool Mod-1.0.zip",
+            &ok_path.to_string_lossy(),
+            42,
+            Some(true),
+            "done",
+            "",
+        );
+        let _ = std::fs::remove_file(&ok_path);
+        let list = call(&db, &reg, "download_list", json!({})).unwrap();
+        assert_eq!(list["items"][0]["fileExists"], false);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -235,6 +235,17 @@ pub(crate) fn get_json(api: &ureq::Agent, url: &str, api_key: &str) -> Result<se
         .map_err(|e| bad(format!("N 网返回的不是 JSON：{e}")))
 }
 
+/// 按文件头判断压缩包扩展名（与 `engine::detect_kind` 用同一组魔数）
+fn archive_ext_from_magic(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") {
+        Some("zip")
+    } else if head.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        Some("7z")
+    } else {
+        None
+    }
+}
+
 /// 走完「nxm → 换直链 → 下载 → MD5 校验」。
 ///
 /// `api_base` 只为测试可替换（默认 `https://api.nexusmods.com`）。
@@ -286,9 +297,9 @@ pub fn download(
     // ③ 下载到临时文件（边下边算 MD5，不重复读盘）
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| bad(format!("建下载目录失败：{e}")))?;
-    let safe_name = file_name
+    let mut safe_name = file_name
         .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-    let path = dest_dir.join(&safe_name);
+    let mut path = dest_dir.join(&safe_name);
 
     let resp = api
         .get(uri)
@@ -303,6 +314,7 @@ pub fn download(
         .map_err(|e| bad(format!("写文件失败（{}）：{e}", path.display())))?;
     let mut ctx = md5::Context::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut head: Vec<u8> = Vec::with_capacity(8);
     let mut total: u64 = 0;
     loop {
         let n = reader
@@ -311,6 +323,10 @@ pub fn download(
         if n == 0 {
             break;
         }
+        if head.len() < 8 {
+            let take = n.min(8 - head.len());
+            head.extend_from_slice(&buf[..take]);
+        }
         ctx.consume(&buf[..n]);
         file.write_all(&buf[..n])
             .map_err(|e| bad(format!("写文件失败：{e}")))?;
@@ -318,6 +334,25 @@ pub fn download(
     }
     file.flush().map_err(|e| bad(format!("落盘失败：{e}")))?;
     drop(file);
+
+    // N 网 API 返回的 name 有时不带扩展名（或与真实内容不符）。
+    // 安装流程按魔数识别格式，但文件名补上真实后缀后：前端预检、资源管理器、baseName 都才认。
+    if let Some(ext) = archive_ext_from_magic(&head) {
+        let lower = safe_name.to_lowercase();
+        if !(lower.ends_with(".zip") || lower.ends_with(".7z")) {
+            let base = if lower.ends_with(".rar") {
+                &safe_name[..safe_name.len() - 4]
+            } else {
+                safe_name.as_str()
+            };
+            let fixed = format!("{base}.{ext}");
+            let fixed_path = dest_dir.join(&fixed);
+            if std::fs::rename(&path, &fixed_path).is_ok() {
+                path = fixed_path;
+                safe_name = fixed;
+            }
+        }
+    }
 
     let md5_actual = format!("{:x}", ctx.compute());
     Ok(Downloaded {
@@ -718,6 +753,60 @@ mod tests {
             srv.join().unwrap();
         }
         assert!(fetch_image("file:///etc/passwd").unwrap_err().to_string().contains("http"));
+    }
+
+    /// N 网返回的 name 不带扩展名时，应按下载内容的魔数补成 .zip（前端/安装都按后缀认）
+    #[test]
+    fn download_adds_extension_from_magic() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let body: Vec<u8> = b"PK\x03\x04fake-zip-content".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let base_srv = base.clone();
+        let body_srv = body.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let (ctype, payload): (&str, Vec<u8>) = if line.contains("download_link.json") {
+                    (
+                        "application/json",
+                        format!(r#"[{{"name":"Cool Mod-1.0","URI":"{base_srv}/file"}}]"#).into_bytes(),
+                    )
+                } else if line.contains("files/2.json") {
+                    ("application/json", br#"{"md5":"x"}"#.to_vec())
+                } else {
+                    ("application/zip", body_srv.clone())
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(&payload).unwrap();
+                sock.flush().unwrap();
+            }
+        });
+
+        let dest = std::env::temp_dir().join(format!("ck-nxm-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        let link = parse_nxm("nxm://cyberpunk2077/mods/1/files/2?key=k&expires=1").unwrap();
+        let got = download(&link, "dummy", &base, &dest).unwrap();
+        assert_eq!(got.file_name, "Cool Mod-1.0.zip");
+        assert!(got.path.ends_with("Cool Mod-1.0.zip"), "{:?}", got.path);
+        assert_eq!(std::fs::read(&got.path).unwrap(), body);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dest);
     }
 
 }

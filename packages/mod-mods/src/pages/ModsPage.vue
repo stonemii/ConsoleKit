@@ -25,6 +25,7 @@ import {
 import {
   useModsStore,
   type Conflicts,
+  type DownloadRow,
   type OverrideRow,
   type DriftResult,
   type FrameworkItem,
@@ -33,7 +34,6 @@ import {
   type ModRow,
   type ProfileRow,
 } from '../store'
-import { looksLikeNexusUrl, toNmmDownloadEntry } from '../nexusUrl'
 
 const router = useRouter()
 const route = useRoute()
@@ -282,6 +282,7 @@ const nxmDownloading = computed(() => nxmDownloads.value.filter((d) => d.status 
 /** 设置里的 N 网 key 草稿 */
 const keyDraft = ref('')
 /** nxm:// 协议关联自检状态 */
+const downloadsOpen = ref(false)
 const nxmStatus = ref<NxmHandlerStatus | null>(null)
 const nxmRegBusy = ref(false)
 
@@ -460,6 +461,7 @@ watch(selectedId, (id) => {
 
 onMounted(async () => {
   await store.load()
+  void store.loadDownloads().catch(() => {})
   // 路由里带着游戏（/mods/games/<id>）：以它为准，直接进那款
   const gid = String(route.params.gameId ?? '')
   if (gid && gid !== store.settings?.gameId && store.games.some((g) => g.id === gid)) {
@@ -953,18 +955,13 @@ async function addPaths(paths: string[]) {
     store.flash('error', '先到「设置」里填游戏目录')
     return
   }
-  const added: PendItem[] = paths.map((path) => {
-    const name = baseName(path)
-    const rar = /\.rar$/i.test(path)
-    const ok = /\.(zip|7z)$/i.test(path)
-    return {
-      path,
-      name,
-      status: !ok ? 'error' : 'inspecting',
-      error: rar ? 'rar 暂不支持：解压后重新打包为 zip 或 7z 即可' : !ok ? '只支持 zip / 7z' : undefined,
-      checked: ok,
-    }
-  })
+  // 不按扩展名预判：统一交给后端按魔数识别（N 网下载的文件名可能不带后缀，或后缀与内容不符）
+  const added: PendItem[] = paths.map((path) => ({
+    path,
+    name: baseName(path),
+    status: 'inspecting',
+    checked: false,
+  }))
   pending.value = [...pending.value.filter((p) => p.status !== 'error'), ...added]
   if (installCat.value === null) {
     installCat.value = activeCat.value === 'all' ? null : activeCat.value
@@ -1386,13 +1383,14 @@ function openNxm(url = '') {
   nxmUrl.value = url
   nxmError.value = ''
   nxmOpen.value = true
+  void store.loadDownloads().catch(() => {})
   // 刚从网页复制了链接的话直接读剪贴板填上（读不到就算了，不打扰）
   if (!url) {
     void navigator.clipboard
       ?.readText?.()
       .then((t) => {
         const v = (t ?? '').trim().replace(/^「|」$/g, '')
-        if (!nxmUrl.value && (v.startsWith('nxm://') || looksLikeNexusUrl(v))) nxmUrl.value = v
+        if (!nxmUrl.value && v.startsWith('nxm://')) nxmUrl.value = v
       })
       .catch(() => {})
   }
@@ -1439,6 +1437,7 @@ async function startNxmDownload(rawUrl: string) {
     item.md5Ok = r.md5Ok
     nexusByPath.set(r.path, { game: r.game, modId: r.modId, fileId: r.fileId })
     nxmUrl.value = ''
+    void store.loadDownloads().catch(() => {})
     if (r.md5Ok === false) store.flash('error', 'MD5 对不上：文件可能损坏，建议重新下载')
     await addPaths([r.path])
     if (r.md5Ok === true) store.flash('info', `已下载并校验通过：${r.name}`)
@@ -1446,44 +1445,55 @@ async function startNxmDownload(rawUrl: string) {
     item.status = 'error'
     item.error = String(e).replace(/^module error:\s*/, '')
     nxmError.value = item.error
+    void store.loadDownloads().catch(() => {})
   }
 }
 
-/** 输入框里如果是 N 网网页链接，给出补好 nmm=1 的下载入口 */
-const nxmPageEntry = computed(() => {
-  const v = nxmUrl.value.trim()
-  return v && !v.startsWith('nxm://') ? toNmmDownloadEntry(v) : null
-})
-
-async function doNxmDownload() {
-  const raw = nxmUrl.value.trim()
-  if (!raw) return
-  if (raw.startsWith('nxm://')) {
-    void startNxmDownload(raw)
-    return
-  }
-  const entry = toNmmDownloadEntry(raw)
-  if (!entry) {
-    nxmError.value =
-      '只认 nxm:// 链接，或 nexusmods.com 的 MOD / 文件页链接（例如 https://www.nexusmods.com/cyberpunk2077/mods/41666?tab=files&file_id=…）'
-    return
-  }
-  nxmError.value = ''
-  try {
-    await openUrl(entry.url)
-    store.flash(
-      'info',
-      entry.fileId
-        ? '已在浏览器打开管理器下载入口（自动补了 nmm=1），浏览器会把链接交回这里'
-        : '已打开 Files 页：复制某个文件的手动下载链接（带 file_id）粘回来'
-    )
-  } catch (e) {
-    nxmError.value = `打开浏览器失败：${String(e).replace(/^module error:\s*/, '')}`
-  }
+function doNxmDownload() {
+  void startNxmDownload(nxmUrl.value)
 }
 
 function nxmQStatus(d: NxmDownloadItem): string {
   return d.status === 'downloading' ? '下载中…' : d.status === 'done' ? '已完成' : '失败'
+}
+
+/** 打开下载列表并刷新后端记录（成功与失败都留档） */
+function openDownloads() {
+  downloadsOpen.value = true
+  void store.loadDownloads().catch((e: unknown) => store.flash('error', String(e)))
+}
+
+/** 从下载记录直接进入安装队列 */
+async function installFromDownload(d: DownloadRow) {
+  if (!d.fileExists) {
+    store.flash('error', '文件已不在磁盘上，无法安装')
+    return
+  }
+  downloadsOpen.value = false
+  await addPaths([d.path])
+}
+
+async function removeDownloadRecord(id: number) {
+  try {
+    await store.removeDownload(id)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+async function clearDownloadRecords() {
+  try {
+    await store.clearDownloads()
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+function dlTime(ts: number): string {
+  if (!ts) return ''
+  const d = new Date(ts)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
 /**
@@ -1856,6 +1866,14 @@ function kb(n: number): string {
               @click="moreOpen = false; openNxm()"
             >
               N 网下载{{ nxmDownloads.length ? `队列（${nxmDownloads.length}）` : '…' }}
+            </button>
+            <button
+              class="ctx-item"
+              type="button"
+              role="menuitem"
+              @click="moreOpen = false; openDownloads()"
+            >
+              下载列表{{ store.downloads.length ? `（${store.downloads.length}）` : '' }}
             </button>
             <button
               class="ctx-item"
@@ -3050,17 +3068,14 @@ function kb(n: number): string {
           </button>
         </li>
         <li>点「Mod Manager Download」（免费账号即可）</li>
-        <li>
-          浏览器把 <code class="mono">nxm://…</code> 交给本应用，或把链接粘到下面；
-          页面没有按钮时，粘 <strong>文件页链接</strong>（带 <code class="mono">file_id</code>）也行
-        </li>
+        <li>浏览器把 <code class="mono">nxm://…</code> 交给本应用，或把链接粘到下面</li>
       </ol>
       <textarea
         v-model="nxmUrl"
         class="nxm-input"
         rows="3"
         spellcheck="false"
-        placeholder="nxm://cyberpunk2077/mods/107/files/3231?key=…&expires=…&#10;或 https://www.nexusmods.com/cyberpunk2077/mods/41666?tab=files&file_id=…"
+        placeholder="nxm://cyberpunk2077/mods/107/files/3231?key=…&expires=…"
       />
       <p v-if="!store.nexus.hasKey" class="warn-line">
         还没填 API key ——
@@ -3070,10 +3085,6 @@ function kb(n: number): string {
       <p v-if="nxmError" class="warn-line">{{ nxmError }}</p>
       <p class="dlg-hint">
         只有链接自带 key/expires 才能下（这是免费账号的合法路径）；应用内直接搜下载需要 Premium。
-      </p>
-      <p class="dlg-hint">
-        页面上没有「Mod Manager Download」按钮（作者关了）：在 Files 页右键复制该文件的手动下载链接粘到这里，
-        CK 会自动补上 <code class="mono">nmm=1</code> 并在浏览器打开，再由浏览器交回本应用。
       </p>
 
       <div v-if="nxmDownloads.length" class="nxm-queue">
@@ -3113,11 +3124,95 @@ function kb(n: number): string {
         </div>
       </div>
 
-      <template #foot><button class="btn ghost" type="button" @click="nxmOpen = false">关闭</button>
+      <template #foot><button class="btn ghost" type="button" @click="openDownloads()">下载列表</button>
+        <button class="btn ghost" type="button" @click="nxmOpen = false">关闭</button>
         <button class="btn primary" type="button" :disabled="!nxmUrl.trim()" @click="doNxmDownload">
-          {{ nxmPageEntry ? (nxmPageEntry.fileId ? '在浏览器打开下载入口' : '打开 Files 页') : '下载并加入队列' }}
+          下载并加入队列
         </button>
         </template>
+    </Modal>
+
+    <!-- 下载列表：所有经 N 网 nxm 下载的文件与记录（持久化在后端 mods_download） -->
+    <Modal
+      :open="downloadsOpen"
+      wide
+      :layer="50"
+      title="下载列表"
+      :subtitle="`${store.downloads.length} 条记录`"
+      @close="downloadsOpen = false"
+    >
+      <div class="dl-list">
+        <div v-if="!store.downloads.length" class="dl-empty">
+          <div class="dl-empty-title">还没有 N 网下载记录</div>
+          <p class="dl-empty-sub">
+            在 N 网页面点「Mod Manager Download」后，文件与结果会记录在这里，可随时重新安装或打开所在目录。
+          </p>
+        </div>
+        <div
+          v-for="d in store.downloads"
+          :key="d.id"
+          class="dl-row"
+          :class="d.status"
+        >
+          <div class="dl-main">
+            <div class="dl-title">
+              <span class="dl-dot" :class="d.status" />
+              <span class="dl-name">{{ d.name || `MOD ${d.modId ?? '?'}` }}</span>
+              <span v-if="d.status === 'done'" class="dl-badge" :class="{ ok: d.md5Ok === true, bad: d.md5Ok === false }">
+                {{ d.md5Ok === true ? 'MD5 通过' : d.md5Ok === false ? 'MD5 不匹配' : '未校验' }}
+              </span>
+              <span v-else class="dl-badge bad">下载失败</span>
+            </div>
+            <div class="dl-meta">
+              <span>{{ dlTime(d.createdAt) }}</span>
+              <span v-if="d.bytes" class="mono">{{ kb(d.bytes) }}</span>
+              <span v-if="d.modId" class="mono">{{ d.game }} · #{{ d.modId }}{{ d.fileId ? '/' + d.fileId : '' }}</span>
+              <span v-if="d.status === 'done' && !d.fileExists" class="dl-gone">文件已不在磁盘</span>
+            </div>
+            <div v-if="d.error" class="dl-err">{{ d.error }}</div>
+            <div v-if="d.path" class="dl-path mono" :title="d.path">{{ d.path }}</div>
+          </div>
+          <div class="dl-acts">
+            <button
+              v-if="d.status === 'done' && d.fileExists"
+              class="dl-mini primary"
+              type="button"
+              @click="installFromDownload(d)"
+            >
+              安装
+            </button>
+            <button
+              v-if="d.path && d.status === 'done'"
+              class="dl-mini"
+              type="button"
+              :disabled="!d.fileExists"
+              title="在系统文件管理器中显示这个文件"
+              @click="revealPath(d.path)"
+            >
+              打开目录
+            </button>
+            <button
+              class="dl-mini danger"
+              type="button"
+              title="只移除记录，不删除磁盘上的文件"
+              @click="removeDownloadRecord(d.id)"
+            >
+              移除
+            </button>
+          </div>
+        </div>
+      </div>
+      <template #foot>
+        <button
+          class="btn ghost"
+          type="button"
+          :disabled="!store.downloads.length"
+          @click="clearDownloadRecords"
+        >
+          清空记录
+        </button>
+        <button class="btn ghost" type="button" @click="downloadsOpen = false">关闭</button>
+      </template>
     </Modal>
 
     <!-- 安装：批量队列（可多选 / 可拖入），坏包只标记自己 -->
@@ -6754,6 +6849,172 @@ function kb(n: number): string {
 }
 .ctx-menu .ctx-hint {
   color: #6f7c9e;
+}
+
+/* ---- 下载列表弹窗（暗色控制台风格，与 MOD 工作区一致） ---- */
+.dl-list {
+  --dl-line: rgba(120, 170, 255, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 56vh;
+  overflow-y: auto;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(120, 170, 255, 0.16);
+  background: linear-gradient(180deg, #0c1120 0%, #070910 100%);
+  color: #eef3ff;
+}
+.dl-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: #6f7c9e;
+}
+.dl-empty-title {
+  color: #eef3ff;
+  font-size: 13px;
+  font-weight: 600;
+}
+.dl-empty-sub {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.7;
+}
+.dl-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--dl-line);
+  background: rgba(255, 255, 255, 0.03);
+}
+.dl-row.error {
+  border-color: rgba(255, 107, 149, 0.28);
+  background: rgba(255, 107, 149, 0.05);
+}
+.dl-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dl-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.dl-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #3df0a5;
+  box-shadow: 0 0 8px #3df0a5;
+}
+.dl-dot.error {
+  background: #ff6b95;
+  box-shadow: 0 0 8px #ff6b95;
+}
+.dl-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #eef3ff;
+}
+.dl-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.06);
+  color: #a9b5d6;
+  font: 600 8.5px/1.5 var(--ck-mono);
+}
+.dl-badge.ok {
+  color: #3df0a5;
+  background: rgba(61, 240, 165, 0.1);
+  border-color: rgba(61, 240, 165, 0.3);
+}
+.dl-badge.bad {
+  color: #ff8aac;
+  background: rgba(255, 107, 149, 0.12);
+  border-color: rgba(255, 107, 149, 0.3);
+}
+.dl-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 10px;
+  color: #6f7c9e;
+}
+.dl-meta .mono {
+  font-family: var(--ck-mono);
+}
+.dl-gone {
+  color: #ffd166;
+}
+.dl-err {
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: #ff8aac;
+  word-break: break-word;
+}
+.dl-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--ck-mono);
+  font-size: 9.5px;
+  color: #6f7c9e;
+  user-select: text;
+}
+.dl-acts {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.dl-mini {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(120, 170, 255, 0.18);
+  background: rgba(255, 255, 255, 0.04);
+  color: #a9b5d6;
+  font-size: 10px;
+  font-family: var(--ck-font);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dl-mini:hover:not(:disabled) {
+  border-color: rgba(120, 190, 255, 0.4);
+  color: #fff;
+  background: rgba(53, 224, 255, 0.1);
+}
+.dl-mini:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.dl-mini.primary {
+  border-color: transparent;
+  background: linear-gradient(92deg, #35e0ff, #6fb8ff);
+  color: #041019;
+  font-weight: 800;
+}
+.dl-mini.danger {
+  color: #ff8aac;
+  border-color: rgba(255, 107, 149, 0.3);
+  background: rgba(255, 107, 149, 0.08);
+}
+.dl-mini.danger:hover:not(:disabled) {
+  background: rgba(255, 107, 149, 0.18);
+  color: #fff;
 }
 
 /* 窄窗口收敛列宽，保证列表主列仍有空间 */
