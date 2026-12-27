@@ -1,34 +1,91 @@
 <script setup lang="ts">
 /**
- * 壳根组件（M4）：窗口 chrome + 内容区 + 全局浮层（W-02 面板 / G-02 帮助）+ 全局热键。
- * brief §3：顶栏只承载窗口 chrome 与 ⌘K；accent 由设置切片应用到 CSS 变量。
+ * 壳根组件：窗口 chrome + 顶部模块 Dock + 模块身份栏 + 内容画布 + 右侧工具轨 + 全局浮层/热键。
+ *
+ * 2026-12-27 布局改版（参考游戏加速器式卡片工作台）：
+ * - 模块切换从左侧 SideRail 改为顶部 Dock（工作台 / 模块 文字标签 + 模块图标条）；
+ * - 首页为「左侧身份 + 右侧 Bento 卡片」；
+ * - 模块页统一「左侧身份栏 + 右侧内容画布」，每个模块拥有自己的环境底色（moduleThemes.ts）。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { currentPlatform, deepLinkTake, escStack, initPlatform, listenTopic } from '@ck/kernel'
+import {
+  currentPlatform,
+  deepLinkTake,
+  escStack,
+  initPlatform,
+  listenTopic,
+  shortcut,
+  type DomainStats,
+} from '@ck/kernel'
 import WindowChrome from './shell/WindowChrome.vue'
-import SideRail from './shell/SideRail.vue'
+import TopDock from './shell/TopDock.vue'
+import ModuleIdentity from './shell/ModuleIdentity.vue'
 import PalettePanel from './shell/PalettePanel.vue'
 import HelpOverlay from './shell/HelpOverlay.vue'
 import { paletteState } from './shell/paletteState'
 import { useSettingsStore } from './shell/settings'
+import { iconPaths, skinOf } from './shell/moduleThemes'
+import { registry } from './registry'
 
 const router = useRouter()
 const route = useRoute()
 const settings = useSettingsStore()
 const helpRef = ref<{ toggle: () => void } | null>(null)
-/** 截图选区覆盖层是独立透明窗口：不能套主窗的顶栏、内边距和不透明底妆 */
-const isOverlay = computed(
-  () => route.name === 'screenshot-overlay' || window.location.hash.startsWith('#/screenshot/overlay')
-)
+
+/** 截图覆盖层 / 钉图浮窗是独立辅助窗口：不能套主窗的 Dock、内边距和不透明底妆 */
+const isOverlay = computed(() => {
+  const name = String(route.name ?? '')
+  const hash = window.location.hash
+  return (
+    name === 'screenshot-overlay' ||
+    name === 'screenshot-pin' ||
+    hash.startsWith('#/screenshot/overlay') ||
+    hash.startsWith('#/screenshot/pin')
+  )
+})
+
+const moduleIds = registry.ids() as string[]
+
+/** 当前路由所属模块：/mods/... → mods；/settings → settings；其他 → home */
+const activeModule = computed(() => {
+  const seg = route.path.split('/')[1] ?? ''
+  return moduleIds.includes(seg) ? seg : ''
+})
+const isModuleRoute = computed(() => activeModule.value !== '')
+const shellModule = computed(() => {
+  if (activeModule.value) return activeModule.value
+  if (route.path.startsWith('/settings')) return 'settings'
+  return 'home'
+})
+const shellSkin = computed(() => skinOf(shellModule.value))
+const shellIcon = computed(() => iconPaths(shellModule.value === 'home' ? 'home' : shellModule.value))
+const paletteHint = computed(() => shortcut('palette'))
+
+/** 各模块体量：模块页左栏统计用；失败/浏览器预览时保持旧值 */
+const statsMap = ref<Record<string, DomainStats>>({})
+let statsBusy = false
+async function refreshStats() {
+  if (statsBusy) return
+  statsBusy = true
+  try {
+    const all = await registry.statsAll()
+    const out: Record<string, DomainStats> = {}
+    for (const it of all) out[it.id] = it.stats
+    statsMap.value = out
+  } catch {
+    /* 单域失败不影响壳 */
+  } finally {
+    statsBusy = false
+  }
+}
 
 function onKey(e: KeyboardEvent) {
   if (isOverlay.value) return
   const el = e.target as HTMLElement | null
   const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
 
-  // Esc 分发器（brief §7）：capture 阶段先走 Esc 栈；栈消费了本次按键，
-  // 就拦住 ConfirmDialog 等组件的自行处理（组件只作栈空时的兜底）。
+  // Esc 分发器（capture 阶段先走 Esc 栈；栈消费后拦住组件的自行处理）
   if (e.key === 'Escape') {
     if (escStack.pop()) {
       e.preventDefault()
@@ -44,7 +101,7 @@ function onKey(e: KeyboardEvent) {
     return
   }
   if (typing) return
-  // ⌘/Ctrl+[ 返回工作台（brief W-01 返回路径）
+  // ⌘/Ctrl+[ 返回工作台
   if ((e.ctrlKey || e.metaKey) && e.key === '[') {
     e.preventDefault()
     void router.push('/')
@@ -71,6 +128,10 @@ async function drainDeepLinks() {
   }
 }
 
+watch(activeModule, (id) => {
+  if (id) void refreshStats()
+})
+
 onMounted(() => {
   // 首帧即写入平台标记，再在 Tauri 内用 os.platform() 二次校正（CSS 令牌层据此分化）
   document.documentElement.dataset.platform = currentPlatform()
@@ -78,6 +139,7 @@ onMounted(() => {
   // capture：Esc 分发必须先于组件层 listener
   window.addEventListener('keydown', onKey, true)
   void settings.init()
+  void refreshStats()
   // 真·全局热键（Rust global-shortcut 插件）：窗口未聚焦也能唤起面板
   void listenTopic('ck.palette', () => {
     if (isOverlay.value) return
@@ -89,7 +151,6 @@ onMounted(() => {
     void drainDeepLinks()
   }).then(() => drainDeepLinks())
   // 全局截图热键（Windows Ctrl+Alt+S / macOS ⌥S）：切到截图页并立即开抓。
-  // 覆盖层窗口里不能响应，否则会把正在进行的截图页面路由冲掉。
   void listenTopic('ck.screenshot', () => {
     if (isOverlay.value) return
     void router.push({ path: '/screenshot', query: { capture: '1', t: String(Date.now()) } })
@@ -103,14 +164,73 @@ onBeforeUnmount(() => {
 
 <template>
   <router-view v-if="isOverlay" />
-  <div v-else class="app-root">
+  <div
+    v-else
+    class="app-root"
+    :data-module="shellModule"
+    :style="{ background: shellSkin.bg, '--m-accent': shellSkin.accent }"
+  >
+    <div class="app-ambient" aria-hidden="true" />
+
     <WindowChrome />
-    <div class="app-body">
-      <SideRail @help="helpRef?.toggle()" />
-      <main class="app-content">
+    <TopDock />
+
+    <div class="app-body" :class="{ 'module-mode': isModuleRoute }">
+      <ModuleIdentity
+        v-if="isModuleRoute"
+        :module-id="activeModule"
+        :count="statsMap[activeModule]?.count ?? null"
+      />
+
+      <main class="app-content" :class="{ 'is-home': !isModuleRoute }">
         <router-view />
       </main>
+
+      <aside class="util-rail" aria-label="快捷工具">
+        <button
+          class="ur-avatar"
+          type="button"
+          :style="{ background: shellSkin.tile, color: shellSkin.tileInk }"
+          :title="`${shellSkin.title} · 返回工作台`"
+          aria-label="返回工作台"
+          @click="router.push('/')"
+        >
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+            <path v-for="(d, i) in shellIcon" :key="i" :d="d" />
+          </svg>
+        </button>
+        <span class="ur-sep" />
+        <button
+          class="ur-btn"
+          type="button"
+          :title="`命令面板（${paletteHint}）`"
+          aria-label="命令面板"
+          @click="paletteState.open = true"
+        >
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <path v-for="(d, i) in iconPaths('search')" :key="i" :d="d" />
+          </svg>
+        </button>
+        <button class="ur-btn" type="button" title="快捷键帮助" aria-label="快捷键帮助" @click="helpRef?.toggle()">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <path v-for="(d, i) in iconPaths('help')" :key="i" :d="d" />
+          </svg>
+        </button>
+        <button
+          class="ur-btn"
+          :class="{ active: route.path.startsWith('/settings') }"
+          type="button"
+          title="设置"
+          aria-label="设置"
+          @click="router.push('/settings')"
+        >
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <path v-for="(d, i) in iconPaths('gear')" :key="i" :d="d" />
+          </svg>
+        </button>
+      </aside>
     </div>
+
     <PalettePanel />
     <HelpOverlay ref="helpRef" />
   </div>
@@ -128,20 +248,99 @@ body,
 }
 body {
   font-family: var(--ck-font);
-  background: var(--ck-surface);
-  color: var(--ck-on-surface);
+  background: #0f141d;
+  color: #f3f7ff;
   overflow: hidden;
   user-select: none;
 }
+
+/* ==========================================================================
+ * 壳级环境肤色：每个模块自带底色（背景 inline 自 moduleThemes），
+ * 这里把全局 --ck-* 令牌重绑成「深色 + 半透明卡片 + 模块强调色」，
+ * 各模块页面无需重写即可从浅色工具风过渡到启动器式暗色卡片风。
+ * ========================================================================== */
 .app-root {
+  position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   height: 100%;
-  /* AppMgr 的"底妆"：三层柔光叠在淡紫底上，玻璃层（顶栏/侧栏/卡片）透出这一层 */
-  background: var(--ck-glow-a), var(--ck-glow-b), var(--ck-glow-c), var(--ck-surface);
+  overflow: hidden;
+  color: #f4f7ff;
+  --ck-surface: #121821;
+  --ck-panel: rgba(255, 255, 255, 0.07);
+  --ck-panel-sunken: rgba(255, 255, 255, 0.045);
+  --ck-panel-hover: rgba(255, 255, 255, 0.11);
+  --ck-panel-glass: rgba(255, 255, 255, 0.07);
+  --ck-glass: rgba(9, 13, 20, 0.24);
+  --ck-glass-strong: rgba(9, 13, 20, 0.42);
+  --ck-glass-line: rgba(255, 255, 255, 0.07);
+  --ck-glass-shadow: 0 8px 28px rgba(0, 0, 0, 0.22);
+  --ck-glass-shadow-hover: 0 14px 36px rgba(0, 0, 0, 0.3);
+  --ck-on-surface: #f5f8ff;
+  --ck-on-surface-2: rgba(236, 242, 253, 0.8);
+  --ck-on-surface-3: rgba(220, 230, 247, 0.56);
+  --ck-line: rgba(255, 255, 255, 0.1);
+  --ck-line-strong: rgba(255, 255, 255, 0.22);
+  --ck-scrim: rgba(3, 6, 12, 0.58);
+  --ck-track: rgba(255, 255, 255, 0.12);
+  --ck-accent: var(--m-accent, #a5c8ff);
+  --ck-accent-hover: color-mix(in srgb, var(--ck-accent) 82%, #fff);
+  --ck-accent-soft: color-mix(in srgb, var(--ck-accent) 18%, transparent);
+  --ck-accent-contrast: #0c121c;
+  --ck-success: #56e0a2;
+  --ck-warning: #ffd166;
+  --ck-danger: #ff7d95;
+  --ck-danger-soft: color-mix(in srgb, #ff7d95 16%, transparent);
+  --ck-shadow-e1: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --ck-shadow-e2: 0 8px 22px rgba(0, 0, 0, 0.26);
+  --ck-shadow-e3: 0 18px 48px rgba(0, 0, 0, 0.4);
+  --ck-focus-ring: 0 0 0 2px color-mix(in srgb, var(--m-accent, #a5c8ff) 58%, transparent);
+  transition: background 280ms ease;
 }
-/* 顶栏全宽 + 侧栏/主区两栏（对齐 x-hub 壳骨架）；侧栏全透明，底妆仍由 app-root 提供 */
+.app-ambient {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.app-ambient::before {
+  content: '';
+  position: absolute;
+  width: 620px;
+  height: 620px;
+  right: 4%;
+  top: -340px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--m-accent) 22%, transparent);
+  filter: blur(130px);
+  opacity: 0.55;
+}
+.app-ambient::after {
+  content: '';
+  position: absolute;
+  left: 8%;
+  bottom: -320px;
+  width: 720px;
+  height: 480px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.3);
+  filter: blur(110px);
+}
+
+/* 窗口顶栏融入环境底色；品牌名由 TopDock 承担，不再重复 */
+.app-root .chrome {
+  position: relative;
+  z-index: 3;
+}
+.app-root .chrome .app-name {
+  display: none;
+}
+
 .app-body {
+  position: relative;
+  z-index: 1;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -150,39 +349,125 @@ body {
   flex: 1;
   min-width: 0;
   min-height: 0;
-  padding: 24px 28px 28px;
+  padding: 8px 20px 22px 8px;
   overflow: auto;
+}
+.app-content.is-home {
+  padding: 8px 24px 24px 24px;
+}
+
+/* 右侧工具轨（参考启动器右边缘的快捷图标列） */
+.util-rail {
+  flex: none;
+  width: 46px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0 14px;
+}
+.ur-avatar {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: 12px;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.ur-avatar:hover {
+  transform: translateY(-1px);
+}
+.ur-avatar svg {
+  width: 19px;
+  height: 19px;
+}
+.ur-sep {
+  width: 22px;
+  height: 1px;
+  margin: 4px 0;
+  background: rgba(255, 255, 255, 0.14);
+}
+.ur-btn {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(238, 244, 255, 0.72);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+.ur-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+.ur-btn.active {
+  background: color-mix(in srgb, var(--m-accent) 26%, transparent);
+  color: #fff;
+}
+.ur-btn svg {
+  width: 16px;
+  height: 16px;
+}
+@media (max-width: 1340px) {
+  .util-rail {
+    display: none;
+  }
+}
+
+/* 模块页：左栏已展示模块名，内容区只保留各页自己的操作条 */
+.app-root .app-body.module-mode .ck-page-header {
+  height: 32px;
+  justify-content: flex-end !important;
+}
+.app-root .app-body.module-mode .ck-page-header .left {
+  display: none;
+}
+.app-root .app-body.module-mode .mods-head {
+  min-height: 36px;
+  justify-content: flex-end !important;
+}
+.app-root .app-body.module-mode .mods-head .mh-left {
+  display: none;
+}
+.app-root .app-body.module-mode .gallery-page {
+  padding: 0 0 8px;
+}
+.app-root .app-body.module-mode .gallery-page .ck-page-header {
+  display: none;
+}
+.app-root[data-module='settings'] .ck-page-header {
+  display: none;
+}
+
+/* 弹窗 / 确认框（Teleport 到 body，拿不到 .app-root 的局部令牌）同样走暗色 */
+.ck-modal-scrim,
+.ck-confirm-scrim {
+  --ck-panel: #141b28;
+  --ck-panel-sunken: rgba(255, 255, 255, 0.055);
+  --ck-panel-hover: rgba(255, 255, 255, 0.1);
+  --ck-on-surface: #f2f6ff;
+  --ck-on-surface-2: rgba(232, 240, 252, 0.8);
+  --ck-on-surface-3: rgba(214, 224, 242, 0.56);
+  --ck-line: rgba(255, 255, 255, 0.12);
+  --ck-line-strong: rgba(255, 255, 255, 0.24);
+  --ck-accent: #9cc2ff;
+  --ck-accent-soft: rgba(156, 194, 255, 0.16);
+  --ck-accent-contrast: #0c121c;
+  --ck-success: #56e0a2;
+  --ck-warning: #ffd166;
+  --ck-danger: #ff7d95;
 }
 .stub-page {
   padding: 40px 0;
   color: var(--ck-on-surface-3);
   font-size: 13px;
-}
-.hub-card {
-  width: auto;
-  min-height: 112px;
-  border-radius: var(--ck-radius-l);
-  background: var(--ck-panel);
-  border: 1px solid var(--ck-line);
-  box-shadow: var(--ck-shadow-e1);
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  cursor: pointer;
-  transition: box-shadow var(--ck-dur) var(--ck-ease), border-color var(--ck-dur) var(--ck-ease), transform var(--ck-dur) var(--ck-ease);
-}
-.hub-card:hover {
-  box-shadow: var(--ck-shadow-e2);
-  border-color: color-mix(in srgb, var(--ck-accent) 32%, transparent);
-  transform: translateY(-1px);
-}
-.hub-card-title {
-  font-size: 14px;
-  font-weight: 600;
-}
-.hub-card-count {
-  font-size: 22px;
-  color: var(--ck-on-surface-2);
 }
 </style>

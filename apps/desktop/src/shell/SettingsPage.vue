@@ -8,15 +8,10 @@ import { useRouter } from 'vue-router'
 import { PageHeader } from '@ck/ui'
 import { revealPath, usePlatform } from '@ck/kernel'
 import { registry } from '../registry'
-import { useSettingsStore, ACCENTS, type ThemeMode } from './settings'
+import { useSettingsStore } from './settings'
+import { skinOf } from './moduleThemes'
 
 const { isMac, shortcut } = usePlatform()
-
-const THEMES: Array<{ id: ThemeMode; label: string; chip: string }> = [
-  { id: 'light', label: '亮色', chip: 'linear-gradient(135deg, #f4f5f8 50%, #ffffff 50%)' },
-  { id: 'dark', label: '暗色', chip: 'linear-gradient(135deg, #1f2027 50%, #16171c 50%)' },
-  { id: 'auto', label: '跟随系统', chip: 'linear-gradient(135deg, #f4f5f8 50%, #16171c 50%)' },
-]
 
 const router = useRouter()
 const settings = useSettingsStore()
@@ -61,6 +56,11 @@ const SHORTCUTS = [
   [shortcut('save'), '编辑器保存（技能编辑器内）'],
 ]
 
+/** 外观页展示每个模块的专属底色与强调色（由壳的 moduleThemes 统一调度） */
+const skinList = computed(() =>
+  ['home', ...registry.all().map((m) => m.id), 'settings'].map((id) => skinOf(id))
+)
+
 const domainNames = computed(() => registry.all().map((m) => m.id))
 
 async function openDataDir() {
@@ -97,37 +97,20 @@ async function openDataDir() {
           </div>
         </section>
 
-        <!-- 外观：主题 + 强调色 -->
+        <!-- 外观：模块底色说明 -->
         <section v-else-if="active === 'appearance'">
-          <h2>主题</h2>
-          <div class="theme-row">
-            <button
-              v-for="t in THEMES"
-              :key="t.id"
-              class="theme-opt"
-              :class="{ active: settings.theme === t.id }"
-              type="button"
-              @click="settings.setTheme(t.id)"
-            >
-              <span class="theme-chip" :style="{ background: t.chip }" />
-              {{ t.label }}
-            </button>
-          </div>
-          <h2 style="margin-top: 24px">强调色</h2>
-          <div class="swatches">
-            <button
-              v-for="c in ACCENTS"
-              :key="c"
-              class="swatch"
-              :class="{ active: settings.accent === c }"
-              type="button"
-              :style="{ background: c }"
-              @click="settings.setAccent(c)"
-            />
-          </div>
+          <h2>模块底色</h2>
           <p class="note">
-            强调色即时生效并持久化。主题明暗切换随 M4+ 版本提供（当前为亮色定稿）。
+            界面采用启动器式环境底色：每个模块自带底色与强调色，切换模块时整页氛围随之变化。
+            配色集中在壳的 <code>moduleThemes.ts</code> 统一维护。
           </p>
+          <div class="skin-grid">
+            <div v-for="s in skinList" :key="s.id" class="skin-item">
+              <span class="skin-dot" :style="{ background: s.tile }" aria-hidden="true" />
+              <span class="skin-name">{{ s.title }}</span>
+              <span class="skin-hex mono">{{ s.accent }}</span>
+            </div>
+          </div>
         </section>
 
         <!-- 数据与备份 -->
@@ -351,6 +334,39 @@ async function openDataDir() {
 .break {
   word-break: break-all;
 }
+.skin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+.skin-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel);
+}
+.skin-dot {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  flex: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+.skin-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ck-on-surface);
+}
+.skin-hex {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+
 .theme-row {
   display: flex;
   gap: 8px;

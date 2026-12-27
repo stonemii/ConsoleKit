@@ -177,3 +177,56 @@ export function shortcut(kind: 'palette' | 'capture' | 'save' | 'undo' | 'redo' 
 - [ ] UX-008 尊重 `prefers-reduced-motion`
 - [ ] Windows 32px 标题栏双击最大化与 Esc 截图链路无回归（Tauri 内置拖拽脚本不重复挂载）
 - [ ] 主题切换不产生布局位移（`chromeHeight` 仅按平台变化，不随主题变化）
+
+
+---
+
+## 7. 启动器式布局改版（v0.3.91，取代 5.2 常驻侧栏）
+
+用户提供游戏加速器式参考后，整体信息架构从「左侧栏 + 工具页」改为「顶部模块 Dock + 身份栏 + Bento 卡片」，并保持模块业务代码不动（只做壳层与主题令牌改造）：
+
+### 7.1 顶部 Dock（`shell/TopDock.vue`，替代 `SideRail.vue`）
+
+- 第一排语义：品牌标（白底 C 标）+「工作台 / 模块」文字标签（类似参考图 游戏/商店）
+- 模块图标条：工作台 + `registry.all()` 各模块（圆角图标瓦片，激活态用模块强调色填充 + 底部发光色条）
+  + `+` 入口打开命令面板；右侧显示 `MM/DD 周X HH:mm`
+- 右侧工具轨（`App.vue`，≤1340px 隐藏）：模块头像、命令面板、快捷键帮助、设置
+
+### 7.2 首页 Bento（`shell/HubPage.vue`）
+
+- 左侧身份栏：Logo、「我的工作台」、英文小标、描述、在线模块数、上次停留；底部「打开命令面板」主按钮 + 设置齿轮
+- 右侧 4 列 Bento 网格：
+  - **日历与时间大卡（2×2）**：实时时钟（时:分 + 秒）、问候、公历日期/星期、农历（`Intl zh-CN-u-ca-chinese`）、年内第几天；
+    月历 6×7（周一起始）、上/下月、`今天`、今天描边 + 选中白底；每秒刷新
+  - 7 个模块彩卡：图标瓦片、模块名、体量数字 + 单位、英文小标、描述；`MOD 管理` 占 2 列并带水印；
+    卡片底色按模块强调色做径向高光；骨架用 `Skeleton`
+  - 模块自报 `hubSections`（快速启动 / 运行中）排在网格下方，跨全宽
+- 网格区域独立滚动（`overflow-y:auto`），身份栏固定
+
+### 7.3 模块页统一骨架（`App.vue` + `shell/ModuleIdentity.vue`）
+
+- `App.vue` 按路由第一段计算 `data-module`，把 `moduleThemes.ts` 的模块级 `bg` / `accent` 以内联样式铺到 `.app-root`
+- 左栏身份：78px 图标瓦片（模块渐变 + 图标墨色）、模块名、英文小标、描述、体量统计；底部白色「返回工作台」+ 设置齿轮
+- 内容区只保留各模块自己的操作条：全局规则隐藏 `PageHeader` 左侧（标题/返回）与 ModsPage 自定义 `.mods-head .mh-left`，
+  页面标题由左栏承担；GalleryPage 头部整体隐藏；设置页头部隐藏
+- 右栏内容沿用原模块页面，只通过壳级令牌重绑（`--ck-*` → 深色半透明卡片 + 模块强调色）获得统一暗色玻璃质感
+
+### 7.4 模块专属底色（`shell/moduleThemes.ts`）
+
+每个模块一份 `ModuleSkin`：`accent / accent2 / bg（三层渐变）/ tile / tileInk / en / desc / unit`。
+
+| 模块 | 底色 | 强调色 |
+|---|---|---|
+| 工作台 | 蓝灰板岩 | `#a5c8ff` |
+| 应用 | 靛蓝 | `#94adff` |
+| 技能 | 紫罗兰 | `#d6a5ff` |
+| 命令 | 青碧 | `#62e3cf` |
+| 书签 | 琥珀棕 | `#ffc27a` |
+| 剪藏 | 苔绿 | `#82e3a8` |
+| MOD 管理 | 夜之城橄榄金 | `#ffd75e` |
+| 截图 | 玫红 | `#ff95bd` |
+| 设置 | 石墨灰 | `#b9c8de` |
+
+- 弹窗 / 确认框（Teleport 到 body）在 `App.vue` 里单独重绑暗色令牌，避免浅色主题下弹窗与页面割裂
+- 设置页「外观」改为展示模块底色清单（原亮/暗主题与强调色选择器不再影响新壳，已移除）
+- 设计样张：`design/launcher-home-preview.html`、`design/launcher-module-preview.html`

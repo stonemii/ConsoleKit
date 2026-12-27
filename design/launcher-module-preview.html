@@ -1,0 +1,832 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="dark" data-platform="win"><head><meta charset="utf-8"><title>ConsoleKit · 模块页样张</title>
+<link rel="stylesheet" href="../packages/ui/src/tokens.css"><link rel="stylesheet" href="../packages/ui/src/controls.css">
+<style>html,body,#app{margin:0;height:100%;}body{font-family:var(--ck-font);background:#0f141d;color:#f3f7ff;overflow:hidden;}
+
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+}
+body {
+  font-family: var(--ck-font);
+  background: #0f141d;
+  color: #f3f7ff;
+  overflow: hidden;
+  user-select: none;
+}
+
+/* ==========================================================================
+ * 壳级环境肤色：每个模块自带底色（背景 inline 自 moduleThemes），
+ * 这里把全局 --ck-* 令牌重绑成「深色 + 半透明卡片 + 模块强调色」，
+ * 各模块页面无需重写即可从浅色工具风过渡到启动器式暗色卡片风。
+ * ========================================================================== */
+.app-root {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  color: #f4f7ff;
+  --ck-surface: #121821;
+  --ck-panel: rgba(255, 255, 255, 0.07);
+  --ck-panel-sunken: rgba(255, 255, 255, 0.045);
+  --ck-panel-hover: rgba(255, 255, 255, 0.11);
+  --ck-panel-glass: rgba(255, 255, 255, 0.07);
+  --ck-glass: rgba(9, 13, 20, 0.24);
+  --ck-glass-strong: rgba(9, 13, 20, 0.42);
+  --ck-glass-line: rgba(255, 255, 255, 0.07);
+  --ck-glass-shadow: 0 8px 28px rgba(0, 0, 0, 0.22);
+  --ck-glass-shadow-hover: 0 14px 36px rgba(0, 0, 0, 0.3);
+  --ck-on-surface: #f5f8ff;
+  --ck-on-surface-2: rgba(236, 242, 253, 0.8);
+  --ck-on-surface-3: rgba(220, 230, 247, 0.56);
+  --ck-line: rgba(255, 255, 255, 0.1);
+  --ck-line-strong: rgba(255, 255, 255, 0.22);
+  --ck-scrim: rgba(3, 6, 12, 0.58);
+  --ck-track: rgba(255, 255, 255, 0.12);
+  --ck-accent: var(--m-accent, #a5c8ff);
+  --ck-accent-hover: color-mix(in srgb, var(--ck-accent) 82%, #fff);
+  --ck-accent-soft: color-mix(in srgb, var(--ck-accent) 18%, transparent);
+  --ck-accent-contrast: #0c121c;
+  --ck-success: #56e0a2;
+  --ck-warning: #ffd166;
+  --ck-danger: #ff7d95;
+  --ck-danger-soft: color-mix(in srgb, #ff7d95 16%, transparent);
+  --ck-shadow-e1: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --ck-shadow-e2: 0 8px 22px rgba(0, 0, 0, 0.26);
+  --ck-shadow-e3: 0 18px 48px rgba(0, 0, 0, 0.4);
+  --ck-focus-ring: 0 0 0 2px color-mix(in srgb, var(--m-accent, #a5c8ff) 58%, transparent);
+  transition: background 280ms ease;
+}
+.app-ambient {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.app-ambient::before {
+  content: '';
+  position: absolute;
+  width: 620px;
+  height: 620px;
+  right: 4%;
+  top: -340px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--m-accent) 22%, transparent);
+  filter: blur(130px);
+  opacity: 0.55;
+}
+.app-ambient::after {
+  content: '';
+  position: absolute;
+  left: 8%;
+  bottom: -320px;
+  width: 720px;
+  height: 480px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.3);
+  filter: blur(110px);
+}
+
+/* 窗口顶栏融入环境底色；品牌名由 TopDock 承担，不再重复 */
+.app-root .chrome {
+  position: relative;
+  z-index: 3;
+}
+.app-root .chrome .app-name {
+  display: none;
+}
+
+.app-body {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.app-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: 8px 20px 22px 8px;
+  overflow: auto;
+}
+.app-content.is-home {
+  padding: 8px 24px 24px 24px;
+}
+
+/* 右侧工具轨（参考启动器右边缘的快捷图标列） */
+.util-rail {
+  flex: none;
+  width: 46px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0 14px;
+}
+.ur-avatar {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: 12px;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.ur-avatar:hover {
+  transform: translateY(-1px);
+}
+.ur-avatar svg {
+  width: 19px;
+  height: 19px;
+}
+.ur-sep {
+  width: 22px;
+  height: 1px;
+  margin: 4px 0;
+  background: rgba(255, 255, 255, 0.14);
+}
+.ur-btn {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(238, 244, 255, 0.72);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+.ur-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+.ur-btn.active {
+  background: color-mix(in srgb, var(--m-accent) 26%, transparent);
+  color: #fff;
+}
+.ur-btn svg {
+  width: 16px;
+  height: 16px;
+}
+@media (max-width: 1340px) {
+  .util-rail {
+    display: none;
+  }
+}
+
+/* 模块页：左栏已展示模块名，内容区只保留各页自己的操作条 */
+.app-root .app-body.module-mode .ck-page-header {
+  height: 32px;
+  justify-content: flex-end !important;
+}
+.app-root .app-body.module-mode .ck-page-header .left {
+  display: none;
+}
+.app-root .app-body.module-mode .mods-head {
+  min-height: 36px;
+  justify-content: flex-end !important;
+}
+.app-root .app-body.module-mode .mods-head .mh-left {
+  display: none;
+}
+.app-root .app-body.module-mode .gallery-page {
+  padding: 0 0 8px;
+}
+.app-root .app-body.module-mode .gallery-page .ck-page-header {
+  display: none;
+}
+.app-root[data-module='settings'] .ck-page-header {
+  display: none;
+}
+
+/* 弹窗 / 确认框（Teleport 到 body，拿不到 .app-root 的局部令牌）同样走暗色 */
+.ck-modal-scrim,
+.ck-confirm-scrim {
+  --ck-panel: #141b28;
+  --ck-panel-sunken: rgba(255, 255, 255, 0.055);
+  --ck-panel-hover: rgba(255, 255, 255, 0.1);
+  --ck-on-surface: #f2f6ff;
+  --ck-on-surface-2: rgba(232, 240, 252, 0.8);
+  --ck-on-surface-3: rgba(214, 224, 242, 0.56);
+  --ck-line: rgba(255, 255, 255, 0.12);
+  --ck-line-strong: rgba(255, 255, 255, 0.24);
+  --ck-accent: #9cc2ff;
+  --ck-accent-soft: rgba(156, 194, 255, 0.16);
+  --ck-accent-contrast: #0c121c;
+  --ck-success: #56e0a2;
+  --ck-warning: #ffd166;
+  --ck-danger: #ff7d95;
+}
+.stub-page {
+  padding: 40px 0;
+  color: var(--ck-on-surface-3);
+  font-size: 13px;
+}
+
+
+.chrome {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  width: 100%;
+  padding-left: 20px;
+  padding-right: 0;
+  /* 顶栏 = 半透明玻璃 + 白色发丝线（对齐 AppMgr .top-app-bar） */
+  background: var(--ck-glass);
+  border-bottom: 1px solid var(--ck-glass-line);
+}
+.chrome.mac {
+  padding-right: 16px;
+}
+.lights {
+  display: flex;
+  gap: 8px;
+}
+.light {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  position: relative;
+}
+.light.red {
+  background: #ff5f57;
+}
+.light.yellow {
+  background: #febc2e;
+}
+.light.green {
+  background: #28c840;
+}
+.chrome .light:hover::after {
+  content: attr(data-glyph);
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 9px;
+  font-weight: 700;
+  color: rgba(0, 0, 0, 0.55);
+}
+.chrome .light:focus-visible {
+  box-shadow: var(--ck-focus-ring);
+  outline: none;
+}
+.spacer {
+  flex: 1;
+}
+.app-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ck-on-surface);
+}
+.menu-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 28px;
+  border: none;
+  background: transparent;
+  border-radius: 6px;
+  color: var(--ck-on-surface-2);
+  cursor: pointer;
+  transition: background var(--ck-dur) var(--ck-ease), color var(--ck-dur) var(--ck-ease);
+}
+.menu-btn:hover {
+  background: var(--ck-panel-sunken);
+}
+.search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: clamp(180px, 22vw, 248px);
+  height: 24px;
+  padding: 0 6px 0 10px;
+  border-radius: var(--ck-radius-m);
+  background: var(--ck-panel);
+  border: 1px solid var(--ck-line);
+  box-sizing: border-box;
+  cursor: pointer;
+  transition: border-color var(--ck-dur) var(--ck-ease), box-shadow var(--ck-dur) var(--ck-ease);
+}
+.search:hover {
+  border-color: var(--ck-line-strong);
+}
+.search:focus-visible {
+  box-shadow: var(--ck-focus-ring);
+  outline: none;
+}
+.win-search {
+  width: clamp(180px, 20vw, 240px);
+}
+.placeholder {
+  flex: 1;
+  font-size: 12px;
+  color: var(--ck-on-surface-3);
+}
+.hotkey {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--ck-radius-s);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface-2);
+  font-size: 11px;
+  line-height: 20px;
+}
+.win-controls {
+  display: flex;
+  height: 100%;
+}
+.win-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--ck-on-surface-2);
+  cursor: pointer;
+  transition: background var(--ck-dur) var(--ck-ease), color var(--ck-dur) var(--ck-ease);
+}
+.win-btn:hover {
+  background: var(--ck-panel-hover);
+}
+.win-btn:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ck-accent);
+  outline: none;
+}
+.win-btn.close:hover {
+  background: #c42b1c;
+  color: #fff;
+}
+
+
+.dock {
+  position: relative;
+  z-index: 5;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 64px;
+  padding: 0 16px 10px 18px;
+}
+.dock-left {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex: none;
+}
+.brand {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: none;
+  border-radius: 11px;
+  background: transparent;
+  cursor: pointer;
+}
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: linear-gradient(155deg, #ffffff 0%, #dbe5f6 100%);
+  color: #131c2b;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.brand:hover .brand-mark {
+  transform: translateY(-1px) rotate(-2deg);
+}
+.brand-mark svg {
+  width: 20px;
+  height: 20px;
+}
+.dock-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.dock-tab {
+  position: relative;
+  height: 32px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(235, 241, 255, 0.62);
+  font-family: var(--ck-font);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease;
+}
+.dock-tab:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.07);
+}
+.dock-tab.active {
+  color: #fff;
+}
+.dock-tab.active::after {
+  content: '';
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 2px;
+  height: 2px;
+  border-radius: 2px;
+  background: #fff;
+  opacity: 0.9;
+}
+.dock-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px 2px 0;
+}
+.dock-strip::-webkit-scrollbar {
+  display: none;
+}
+.dock-item {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(240, 245, 255, 0.82);
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease, transform 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 150ms ease;
+}
+.dock-item:hover {
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.2);
+  color: #fff;
+  transform: translateY(-1px);
+}
+.dock-item.active {
+  background: linear-gradient(155deg, color-mix(in srgb, var(--tab-accent) 88%, #fff 12%), var(--tab-accent));
+  border-color: color-mix(in srgb, var(--tab-accent) 65%, #fff);
+  color: var(--tab-ink);
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--tab-accent) 36%, transparent);
+}
+.dock-item.active::after {
+  content: '';
+  position: absolute;
+  left: 7px;
+  right: 7px;
+  bottom: -10px;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--tab-accent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--tab-accent) 70%, transparent);
+}
+.dock-ico {
+  display: grid;
+  place-items: center;
+}
+.dock-ico svg {
+  width: 18px;
+  height: 18px;
+}
+.dock-plus {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  margin-left: 2px;
+  padding: 0;
+  border: 1px dashed rgba(255, 255, 255, 0.22);
+  border-radius: 9px;
+  background: transparent;
+  color: rgba(240, 245, 255, 0.7);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.dock-plus:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.4);
+  color: #fff;
+}
+.dock-plus svg {
+  width: 15px;
+  height: 15px;
+}
+.dock-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.dock-clock {
+  margin-right: 2px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: rgba(240, 245, 255, 0.86);
+  font-family: var(--ck-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 1120px) {
+  .dock-clock {
+    display: none;
+  }
+}
+@media (max-width: 940px) {
+  .dock-tabs {
+    display: none;
+  }
+  .dock {
+    padding-left: 10px;
+    gap: 8px;
+  }
+}
+
+
+.mid {
+  flex: none;
+  width: 196px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 10px 16px 24px;
+}
+.mid-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.mid-tile {
+  display: grid;
+  place-items: center;
+  width: 78px;
+  height: 78px;
+  border-radius: 20px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+.mid-tile svg {
+  width: 36px;
+  height: 36px;
+}
+.mid h1 {
+  margin: 16px 0 0;
+  font-size: 25px;
+  line-height: 1.15;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  color: #fff;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.28);
+  word-break: break-word;
+}
+.mid-en {
+  margin-top: 6px;
+  font-family: var(--ck-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--mod-accent) 76%, #fff);
+  opacity: 0.92;
+}
+.mid-desc {
+  margin: 12px 0 0;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: rgba(236, 242, 255, 0.66);
+}
+.mid-stat {
+  margin-top: 18px;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.mid-stat b {
+  font-family: var(--ck-mono);
+  font-size: 26px;
+  line-height: 1;
+  font-weight: 700;
+  color: #fff;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+}
+.mid-stat span {
+  font-size: 10.5px;
+  color: rgba(236, 242, 255, 0.6);
+}
+.mid-foot {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding-right: 4px;
+}
+.mid-primary {
+  width: 100%;
+  height: 38px;
+  border: none;
+  border-radius: 9px;
+  background: #f3f6fc;
+  color: #101723;
+  font-family: var(--ck-font);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.24);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background 150ms ease, box-shadow 150ms ease;
+}
+.mid-primary:hover {
+  background: #ffffff;
+  transform: translateY(-1px);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.3);
+}
+.mid-primary:active {
+  transform: translateY(0);
+}
+.mid-gear {
+  align-self: center;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(240, 245, 255, 0.75);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+.mid-gear:hover {
+  background: rgba(255, 255, 255, 0.15);
+  color: #fff;
+}
+.mid-gear svg {
+  width: 15px;
+  height: 15px;
+}
+@media (max-width: 1200px) {
+  .mid {
+    width: 172px;
+    padding-left: 18px;
+  }
+  .mid-tile {
+    width: 66px;
+    height: 66px;
+    border-radius: 17px;
+  }
+  .mid-tile svg {
+    width: 30px;
+    height: 30px;
+  }
+  .mid h1 {
+    font-size: 21px;
+  }
+}
+
+
+.preview-shell{width:100vw;height:100vh;overflow:hidden;}
+.preview-shell > .app-root{height:100%;}
+.mock-page{height:100%;display:flex;flex-direction:column;gap:10px;}
+.mock-head{display:flex;justify-content:flex-end;gap:8px;}
+.mock-split{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:12px;}
+.mock-panel{background:rgba(16,20,30,.62);border:1px solid rgba(255,255,255,.1);border-radius:14px;overflow:hidden;}
+.list-panel{display:flex;flex-direction:column;padding:10px;}
+.mock-tool{display:flex;gap:8px;align-items:center;margin-bottom:8px;}
+.mock-search{flex:1;height:32px;border-radius:9px;border:1px solid rgba(255,255,255,.1);background:rgba(4,8,18,.4);display:flex;align-items:center;padding:0 10px;color:rgba(232,240,255,.45);font-size:11px;}
+.chip{height:30px;padding:0 10px;border-radius:8px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.04);color:rgba(240,246,255,.72);font-size:11px;}
+.chip.scan{background:linear-gradient(92deg,#ffd75e,#ffe89a);color:#201a02;border:none;font-weight:700;}
+.mrow{display:flex;align-items:center;gap:10px;height:52px;margin:2px 0;padding:0 10px;border-radius:10px;border:1px solid transparent;}
+.mrow.on{background:linear-gradient(90deg, rgba(255,61,139,.16), rgba(53,224,255,.05));border-color:rgba(255,61,139,.5);}
+.mrow.off{opacity:.72;}
+.mcover{width:38px;height:38px;border-radius:9px;display:grid;place-items:center;font:800 12px ui-monospace,monospace;color:#fff;background:linear-gradient(140deg,hsl(var(--h) 75% 34%),hsl(var(--h) 70% 16%));border:1px solid hsl(var(--h) 85% 62%/.4);}
+.mmain{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;}
+.mmain b{font-size:12.5px;color:#fff;}
+.mmain small{font-size:10px;color:rgba(232,240,255,.55);}
+.mpill{font:600 10px ui-monospace,monospace;color:rgba(232,240,255,.7);background:rgba(255,255,255,.05);padding:3px 6px;border-radius:6px;}
+.mswitch{width:34px;height:19px;border-radius:999px;background:rgba(255,255,255,.12);position:relative;}
+.mswitch::after{content:'';position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#c9d2ea;}
+.mswitch.on{background:linear-gradient(90deg,#1fc2e0,#35e0ff);box-shadow:0 0 14px rgba(53,224,255,.45);}
+.mswitch.on::after{transform:translateX(15px);background:#fff;}
+.detail-panel{display:flex;flex-direction:column;}
+.mhero{height:112px;display:grid;place-items:center;position:relative;background:radial-gradient(110% 130% at 18% 0%, hsl(322 92% 58%/.55), transparent 58%), linear-gradient(150deg,hsl(322 65% 20%), #120c14 78%);}
+.mhero span{font:800 26px ui-monospace,monospace;color:#fff;}
+.mhero em{position:absolute;left:10px;top:10px;font:700 9px ui-monospace,monospace;padding:3px 7px;border-radius:999px;border:1px solid rgba(61,240,165,.45);color:#3df0a5;background:rgba(4,8,18,.6);}
+.mdetail{padding:12px 14px;display:flex;flex-direction:column;gap:9px;flex:1;}
+.mdetail h2{margin:0;font-size:14px;color:#fff;}
+.mchips{display:flex;gap:6px;}
+.mchips span{font-size:9px;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12);color:rgba(232,240,255,.78);}
+.mdetail p{margin:0;font-size:10.5px;line-height:1.65;color:rgba(232,240,255,.6);}
+.mstat{display:flex;justify-content:space-between;gap:10px;font-size:10.5px;padding:7px 0;border-bottom:1px solid rgba(255,255,255,.08);}
+.mstat span{color:rgba(232,240,255,.5);}
+.mstat b{color:#fff;font-weight:500;}
+.mcta{margin-top:auto;height:36px;border:none;border-radius:10px;background:linear-gradient(92deg,#ff3d8b,#c26bff 48%,#35e0ff);color:#04070f;font-weight:800;font-size:12px;}
+.macts{display:flex;gap:6px;}
+.macts .btn{flex:1;height:28px;}
+.memo{font-size:9px;background:rgba(255,209,102,.18);color:#ffd166;border-radius:999px;padding:0 5px;margin-left:4px;}
+
+</style></head><body><div class="preview-shell">
+<div class="app-root" data-module="mods" style="background:radial-gradient(120% 85% at 12% 0%, rgba(219, 197, 72, 0.42) 0%, transparent 56%), radial-gradient(85% 70% at 95% 100%, rgba(150, 128, 40, 0.36) 0%, transparent 60%), linear-gradient(160deg, #55521f 0%, #33310f 58%, #1d1c09 100%);--m-accent:#ffd75e">
+  <div class="app-ambient"></div>
+  <header class="chrome win" style="height:32px">
+    <button class="menu-btn"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3h11v10h-11z"/><path d="M4.8 6.2 6.8 8l-2 1.8"/><path d="M8.2 9.8h3.2"/></svg></button><span class="app-name">ConsoleKit</span><div class="spacer"></div>
+    <div class="search win-search"><span class="placeholder">搜索或运行命令</span><span class="hotkey">Ctrl K</span></div>
+    <div class="win-controls"><button class="win-btn">–</button><button class="win-btn">▢</button><button class="win-btn close">×</button></div>
+  </header>
+  <header class="dock">
+    <div class="dock-left">
+      <button class="brand"><span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 7.4A6.6 6.6 0 1 0 16.5 16.6"/><path d="M10.2 8.6 14 12l-3.8 3.4"/></svg></span></button>
+      <nav class="dock-tabs"><button class="dock-tab">工作台</button><button class="dock-tab active">模块</button></nav>
+    </div>
+    <div class="dock-strip"><button class="dock-item" style="--tab-accent:#a5c8ff;--tab-ink:#152032" title="我的工作台"><span class="dock-ico"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7.5 8 2.5l5.5 5"/><path d="M4.2 6.8V13h7.6V6.8"/></svg></span></button><button class="dock-item" style="--tab-accent:#94adff;--tab-ink:#ffffff" title="应用"><span class="dock-ico"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 2.5h4.5v4.5H2.5z"/><path d="M9 2.5h4.5v4.5H9z"/><path d="M2.5 9h4.5v4.5H2.5z"/><path d="M9 9h4.5v4.5H9z"/></svg></span></button><button class="dock-item" style="--tab-accent:#d6a5ff;--tab-ink:#ffffff" title="技能"><span class="dock-ico"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.8l1.6 4.6L14.2 8l-4.6 1.6L8 14.2 6.4 9.6 1.8 8l4.6-1.6z"/></svg></span></button><button class="dock-item" style="--tab-accent:#62e3cf;--tab-ink:#04211f" title="命令"><span class="dock-ico"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3h11v10h-11z"/><path d="M4.8 6.2 6.8 8l-2 1.8"/><path d="M8.2 9.8h3.2"/></svg></span></button><button class="dock-item" style="--tab-accent:#ffc27a;--tab-ink:#2b1803" title="书签"><span class="dock-ico"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 2.5h7.6v11L8 11l-3.8 2.5z"/></svg></span></button><button class="dock-item active" style="--tab-accent:#ffd75e;--tab-ink:#261d02" title="MOD 管理"><span class="dock-ico"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.2 8 2.4l5.5 2.8L8 8z"/><path d="M2.5 8l5.5 2.8L13.5 8"/><path d="M2.5 11l5.5 2.8L13.5 11"/></svg></span></button><button class="dock-item" style="--tab-accent:#82e3a8;--tab-ink:#052315" title="剪藏"><span class="dock-ico"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 2.5h5v2h-5z"/><path d="M4 4.5h8v9H4z"/><path d="M6 8h4M6 10.5h3"/></svg></span></button><button class="dock-item" style="--tab-accent:#ff95bd;--tab-ink:#2b0816" title="截图"><span class="dock-ico"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.5V2.5h3"/><path d="M10.5 2.5h3v3"/><path d="M13.5 10.5v3h-3"/><path d="M5.5 13.5h-3v-3"/></svg></span></button><button class="dock-plus"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg></button></div>
+    <div class="dock-right"><span class="dock-clock">12/27 周日 22:48</span></div>
+  </header>
+  <div class="app-body module-mode">
+    <aside class="mid" style="--mod-accent:#ffd75e">
+      <div class="mid-main">
+        <div class="mid-tile" style="background:linear-gradient(155deg, #ffe27a 0%, #d4ae2a 100%);color:#261d02"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.2 8 2.4l5.5 2.8L8 8z"/><path d="M2.5 8l5.5 2.8L13.5 8"/><path d="M2.5 11l5.5 2.8L13.5 11"/></svg></div>
+        <h1>MOD 管理</h1>
+        <div class="mid-en">MOD LIBRARY</div>
+        <p class="mid-desc">游戏 MOD · 安装、优先级、冲突与部署</p>
+        <div class="mid-stat"><b>37</b><span>个 MOD</span></div>
+      </div>
+      <div class="mid-foot">
+        <button class="mid-primary">返回工作台</button>
+        <button class="mid-gear"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"/><path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"/></svg></button>
+      </div>
+    </aside>
+    <main class="app-content">
+      <div class="mock-page">
+        <header class="mock-head">
+          <button class="btn ghost">部署中心</button>
+          <button class="btn ghost">冲突 <span class="memo">3</span></button>
+          <button class="btn ghost">安装 MOD</button>
+          <button class="btn primary">部署</button>
+        </header>
+        <div class="mock-split">
+          <section class="mock-panel list-panel">
+            <div class="mock-tool"><span class="mock-search">⌕ Search mods…</span><button class="chip on">全部启用</button><button class="chip">全部停用</button><button class="chip scan">扫描磁盘</button></div>
+            <div class="mrow"><span style="opacity:.4;font-size:10px">⋮⋮</span><span class="mcover" style="--h:190">CY</span><div class="mmain"><b>Cyber Engine Tweaks</b><small>v1.39.2 · yamashi · 外观</small></div><span class="mpill"># 0</span><span class="mswitch on"></span></div><div class="mrow on"><span style="opacity:.4;font-size:10px">⋮⋮</span><span class="mcover" style="--h:322">AP</span><div class="mmain"><b>Appearance Menu Mod</b><small>v2.4.1 · maximiliumM · 外观</small></div><span class="mpill"># 1</span><span class="mswitch on"></span></div><div class="mrow"><span style="opacity:.4;font-size:10px">⋮⋮</span><span class="mcover" style="--h:262">AR</span><div class="mmain"><b>ArchiveXL</b><small>v1.26.1 · psiberx · 外观</small></div><span class="mpill"># 2</span><span class="mswitch on"></span></div><div class="mrow"><span style="opacity:.4;font-size:10px">⋮⋮</span><span class="mcover" style="--h:44">BE</span><div class="mmain"><b>Better Loot Markers</b><small>v1.3.2 · r447 · 外观</small></div><span class="mpill"># 3</span><span class="mswitch on"></span></div><div class="mrow off"><span style="opacity:.4;font-size:10px">⋮⋮</span><span class="mcover" style="--h:222">RE</span><div class="mmain"><b>Redscript</b><small>v0.5.25 · jac3km4 · 外观</small></div><span class="mpill"># 4</span><span class="mswitch"></span></div>
+          </section>
+          <aside class="mock-panel detail-panel">
+            <div class="mhero" style="--h:322"><span>AP</span><em>已启用</em></div>
+            <div class="mdetail">
+              <h2>Appearance Menu Mod</h2>
+              <div class="mchips"><span>v2.4.1</span><span>maximiliumM</span><span>外观</span></div>
+              <p>给 V 加一个可热键唤出的外观 / 摄影 / NPC 生成面板。需要 CET、ArchiveXL、redscript。</p>
+              <div class="mstat"><span>生效</span><b>已启用 · 游戏目录 128 / 128</b></div>
+              <div class="mstat"><span>优先级</span><b># 1</b></div>
+              <button class="mcta">在 Nexus 查看 ↗</button>
+              <div class="macts"><button class="btn ghost sm">打开库目录</button><button class="btn ghost sm">卸载</button></div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </main>
+    <aside class="util-rail">
+      <button class="ur-avatar" style="background:linear-gradient(155deg, #ffe27a 0%, #d4ae2a 100%);color:#261d02"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.2 8 2.4l5.5 2.8L8 8z"/><path d="M2.5 8l5.5 2.8L13.5 8"/><path d="M2.5 11l5.5 2.8L13.5 11"/></svg></button>
+      <span class="ur-sep"></span>
+      <button class="ur-btn"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7.2 11.4a4.2 4.2 0 1 0 0-8.4 4.2 4.2 0 0 0 0 8.4z"/><path d="M10.4 10.4 13.6 13.6"/></svg></button><button class="ur-btn"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 14.2A6.2 6.2 0 1 0 8 1.8a6.2 6.2 0 0 0 0 12.4z"/><path d="M6.4 6.2a1.7 1.7 0 1 1 2.3 1.6c-.5.2-.7.6-.7 1.1"/><path d="M8 11.2h.01"/></svg></button><button class="ur-btn"><svg class="" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"/><path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"/></svg></button>
+    </aside>
+  </div>
+</div></div></body></html>
