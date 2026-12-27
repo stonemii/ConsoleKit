@@ -126,7 +126,7 @@ function goDomain(id: string) {
   letter-spacing: -0.3px;
 }
 .greet-sub {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ck-on-surface-3);
   margin-left: 8px;
 }
@@ -137,16 +137,18 @@ function goDomain(id: string) {
   border-radius: var(--ck-radius-m);
   background: var(--ck-panel-sunken);
   color: var(--ck-on-surface-2);
-  font-size: 12px;
+  font-size: 13px;
   cursor: pointer;
 }
+/* 自适应网格：含侧栏在内，1160px 收起态每行 4 张，900px 最小窗每行 3 张；展开 220px 时折 2 列，不挤扁不横向溢出 */
 .cards {
-  display: flex;
-  gap: 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 14px;
 }
 .hub-settings {
   font-family: var(--ck-font);
-  border: none;
+  border: 1px solid var(--ck-line);
   text-align: left;
   color: var(--ck-on-surface);
 }

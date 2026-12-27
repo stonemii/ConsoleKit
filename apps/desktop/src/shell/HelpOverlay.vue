@@ -8,18 +8,17 @@ import { escStack, usePlatform } from '@ck/kernel'
 import { CloseButton } from '@ck/ui'
 
 const open = ref(false)
-const { isMac } = usePlatform()
-const mod = isMac ? '⌘' : 'Ctrl'
+const { isMac, shortcut } = usePlatform()
 
 const SHORTCUTS = [
-  [`${mod} + K`, '命令面板（任何位置）'],
+  [shortcut('palette'), '命令面板（任何位置）'],
   [isMac ? '⌥ Space' : 'Ctrl + Alt + Space', '命令面板（全局热键）'],
-  [isMac ? '⌥ S' : 'Ctrl + Alt + S', '快速截图（全局热键）'],
+  [shortcut('capture'), '快速截图（全局热键）'],
   ['?', '快捷键帮助（本浮层）'],
   ['Esc', '逐层退出：浮层 → 多选 → 编辑器 → 全屏'],
-  [`${mod} + [`, '返回工作台'],
+  [shortcut('back'), '返回工作台'],
   ['↑↓ / Enter', '命令面板选择与执行'],
-  [`${mod} + S`, '技能编辑器保存'],
+  [shortcut('save'), '技能编辑器保存'],
   ['双击', '应用卡 / 技能行 / 命令行启动'],
   ['长按 450ms', '应用卡进入多选'],
 ]
@@ -115,7 +114,7 @@ defineExpose({ toggle })
   gap: 16px;
   padding: 7px 0;
   border-bottom: 1px solid var(--ck-line);
-  font-size: 12px;
+  font-size: 13px;
 }
 .row:last-child {
   border-bottom: none;

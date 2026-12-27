@@ -21,6 +21,7 @@ import {
   shellOverlayReady,
   shellPinShow,
   shellTextEditing,
+  usePlatform,
   windowClose,
   type OverlayGeometry,
 } from '@ck/kernel'
@@ -62,6 +63,7 @@ type DragMode = 'new' | 'move' | 'resize'
 const HANDLES: Handle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
 
 const route = useRoute()
+const { shortcut } = usePlatform()
 const sessionId = String(route.query.session ?? '')
 const root = ref<HTMLElement | null>(null)
 const imgEl = ref<HTMLImageElement | null>(null)
@@ -1064,8 +1066,8 @@ onBeforeUnmount(() => {
           <button v-for="t in TOOLS" :key="t.id" type="button" class="tool-btn" :class="{ active: tool === t.id }"
             :title="`${t.label} (${t.key})：${t.hint}`" @click="chooseTool(t.id)">{{ t.label }}</button>
           <span class="sep" />
-          <button type="button" :disabled="!undoStack.length" title="撤销 (Ctrl+Z)" @click="undo">撤销</button>
-          <button type="button" :disabled="!redoStack.length" title="重做 (Ctrl+Shift+Z)" @click="redo">重做</button>
+          <button type="button" :disabled="!undoStack.length" :title="`撤销 (${shortcut('undo')})`" @click="undo">撤销</button>
+          <button type="button" :disabled="!redoStack.length" :title="`重做 (${shortcut('redo')})`" @click="redo">重做</button>
         </div>
         <div class="ann-row">
           <span class="row-label">颜色</span>

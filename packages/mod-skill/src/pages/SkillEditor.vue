@@ -11,13 +11,14 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ConfirmDialog, CloseButton } from '@ck/ui'
-import { escStack, ipc } from '@ck/kernel'
+import { escStack, ipc, usePlatform } from '@ck/kernel'
 import { useSkillStore } from '../store'
 import { renderMarkdown } from '../markdown'
 
 const route = useRoute()
 const router = useRouter()
 const store = useSkillStore()
+const { shortcut } = usePlatform()
 
 const fileId = computed(() => String(route.query.id ?? ''))
 const activeFile = ref(String(route.query.file ?? 'SKILL.md'))
@@ -943,7 +944,7 @@ async function leaveEditor() {
         预览
       </button>
       <button class="btn primary" :class="{ dim: !dirty }" type="button" @click="save">
-        保存 ⌘S
+        保存 {{ shortcut('save') }}
       </button>
     </div>
 

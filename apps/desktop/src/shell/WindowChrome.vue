@@ -1,15 +1,15 @@
 <script setup lang="ts">
 /**
  * 双端窗口 chrome（brief §6）：
- * macOS：44px 顶栏，左交通灯 + 右搜索入口
- * Windows：40px 标题栏，左 ☰ + 应用名 + 搜索，右窗口键
+ * macOS：44px 顶栏（HIG），左交通灯 + 右搜索入口
+ * Windows：32px 标题栏（Fluent 2），左 ☰ + 应用名 + 搜索，右 46×32 窗口键
  * M0 先做视觉与占位交互；托盘/菜单/热键在 M4 接真。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { isTauri, usePlatform } from '@ck/kernel'
 import { paletteState } from './paletteState'
 
-const { isMac, chromeHeight } = usePlatform()
+const { isMac, chromeHeight, shortcut } = usePlatform()
 
 /**
  * 最大化状态：右上角「最大化 / 还原」图标要跟着变。
@@ -66,10 +66,8 @@ onBeforeUnmount(() => {
   if (syncTimer !== null) window.clearTimeout(syncTimer)
 })
 
-const searchPlaceholder = computed(() =>
-  isMac ? '搜索或运行命令' : '搜索或运行命令'
-)
-const searchHotkey = computed(() => (isMac ? '⌘K' : 'Ctrl K'))
+const searchPlaceholder = '搜索或运行命令'
+const searchHotkey = computed(() => shortcut('palette'))
 
 /**
  * 拖拽 + 双击最大化：交给 Tauri 内置的 drag-region 脚本（窗口脚本 drag.js）。
@@ -104,17 +102,18 @@ async function windowAction(action: 'minimize' | 'maximize' | 'close') {
     data-tauri-drag-region="deep"
   >
     <div class="lights">
-      <button class="light red" type="button" @click="windowAction('close')" />
-      <button class="light yellow" type="button" @click="windowAction('minimize')" />
+      <button class="light red" type="button" data-glyph="×" title="关闭" @click="windowAction('close')" />
+      <button class="light yellow" type="button" data-glyph="−" title="最小化" @click="windowAction('minimize')" />
       <button
         class="light green"
         type="button"
+        data-glyph="+"
         :title="maximized ? '还原' : '最大化'"
         @click="windowAction('maximize')"
       />
     </div>
     <div class="spacer" />
-    <div class="search" role="button" @click="paletteState.open = true">
+    <div class="search" role="button" tabindex="0" aria-label="搜索或运行命令" @click="paletteState.open = true" @keydown.enter.prevent="paletteState.open = true" @keydown.space.prevent="paletteState.open = true">
       <span class="placeholder">{{ searchPlaceholder }}</span>
       <span class="hotkey">{{ searchHotkey }}</span>
     </div>
@@ -127,14 +126,14 @@ async function windowAction(action: 'minimize' | 'maximize' | 'close') {
     :style="{ height: `${chromeHeight}px` }"
     data-tauri-drag-region="deep"
   >
-    <button class="menu-btn" type="button" title="菜单">
+    <button class="menu-btn" type="button" title="菜单与命令" aria-label="菜单与命令" @click="paletteState.open = true">
       <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
         <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
       </svg>
     </button>
     <span class="app-name">ConsoleKit</span>
     <div class="spacer" />
-    <div class="search win-search" role="button" @click="paletteState.open = true">
+    <div class="search win-search" role="button" tabindex="0" aria-label="搜索或运行命令" @click="paletteState.open = true" @keydown.enter.prevent="paletteState.open = true" @keydown.space.prevent="paletteState.open = true">
       <span class="placeholder">{{ searchPlaceholder }}</span>
       <span class="hotkey">{{ searchHotkey }}</span>
     </div>
@@ -213,6 +212,7 @@ async function windowAction(action: 'minimize' | 'maximize' | 'close') {
   border: none;
   padding: 0;
   cursor: pointer;
+  position: relative;
 }
 .light.red {
   background: #ff5f57;
@@ -222,6 +222,20 @@ async function windowAction(action: 'minimize' | 'maximize' | 'close') {
 }
 .light.green {
   background: #28c840;
+}
+.chrome .light:hover::after {
+  content: attr(data-glyph);
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 9px;
+  font-weight: 700;
+  color: rgba(0, 0, 0, 0.55);
+}
+.chrome .light:focus-visible {
+  box-shadow: var(--ck-focus-ring);
+  outline: none;
 }
 .spacer {
   flex: 1;
@@ -251,20 +265,25 @@ async function windowAction(action: 'minimize' | 'maximize' | 'close') {
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 248px;
-  height: 28px;
+  width: clamp(180px, 22vw, 248px);
+  height: 24px;
   padding: 0 6px 0 10px;
   border-radius: var(--ck-radius-m);
   background: var(--ck-panel);
   border: 1px solid var(--ck-line);
   box-sizing: border-box;
+  cursor: pointer;
   transition: border-color var(--ck-dur) var(--ck-ease), box-shadow var(--ck-dur) var(--ck-ease);
 }
 .search:hover {
   border-color: var(--ck-line-strong);
 }
+.search:focus-visible {
+  box-shadow: var(--ck-focus-ring);
+  outline: none;
+}
 .win-search {
-  width: 240px;
+  width: clamp(180px, 20vw, 240px);
 }
 .placeholder {
   flex: 1;
@@ -297,10 +316,14 @@ async function windowAction(action: 'minimize' | 'maximize' | 'close') {
   transition: background var(--ck-dur) var(--ck-ease), color var(--ck-dur) var(--ck-ease);
 }
 .win-btn:hover {
-  background: var(--ck-panel-sunken);
+  background: var(--ck-panel-hover);
+}
+.win-btn:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ck-accent);
+  outline: none;
 }
 .win-btn.close:hover {
-  background: #e81123;
+  background: #c42b1c;
   color: #fff;
 }
 </style>

@@ -10,8 +10,7 @@ import { revealPath, usePlatform } from '@ck/kernel'
 import { registry } from '../registry'
 import { useSettingsStore, ACCENTS, type ThemeMode } from './settings'
 
-const { isMac } = usePlatform()
-const mod = isMac ? '⌘' : 'Ctrl'
+const { isMac, shortcut } = usePlatform()
 
 const THEMES: Array<{ id: ThemeMode; label: string; chip: string }> = [
   { id: 'light', label: '亮色', chip: 'linear-gradient(135deg, #f4f5f8 50%, #ffffff 50%)' },
@@ -53,13 +52,13 @@ async function saveRemote() {
 }
 
 const SHORTCUTS = [
-  [`${mod} + K`, '命令面板'],
+  [shortcut('palette'), '命令面板'],
   [isMac ? '⌥ Space' : 'Ctrl + Alt + Space', '命令面板（全局热键）'],
-  [isMac ? '⌥ S' : 'Ctrl + Alt + S', '快速截图（全局热键）'],
+  [shortcut('capture'), '快速截图（全局热键）'],
   ['?', '快捷键帮助'],
   ['Esc', '逐层退出（浮层 / 多选 / 编辑器）'],
-  [`${mod} + [`, '返回工作台'],
-  [`${mod} + S`, '编辑器保存（技能编辑器内）'],
+  [shortcut('back'), '返回工作台'],
+  [shortcut('save'), '编辑器保存（技能编辑器内）'],
 ]
 
 const domainNames = computed(() => registry.all().map((m) => m.id))

@@ -55,12 +55,12 @@
   --ck-danger-soft: color-mix(in srgb, var(--ck-danger) 12%, transparent);
   --ck-track: rgba(122, 92, 255, 0.14);
 
-  /* ---- 圆角体系（对齐 AppMgr 的 corner 尺度：4 / 8 / 14 / 18 / 28） ---- */
+  /* ---- 圆角体系（v0.3.84 收敛为 4 / 6 / 8 / 12 / 16，贴近 Fluent 2 / HIG 的工具密度） ---- */
   --ck-radius-xs: 4px;
-  --ck-radius-s: 8px;
-  --ck-radius-m: 14px;
-  --ck-radius-l: 18px;
-  --ck-radius-xl: 28px;
+  --ck-radius-s: 6px;
+  --ck-radius-m: 8px;
+  --ck-radius-l: 12px;
+  --ck-radius-xl: 16px;
 
   /* ---- 阴影：中性极轻（AppMgr ELEV.light），只表达层级不做装饰 ---- */
   --ck-shadow-e1: 0 1px 2px rgba(20, 22, 28, 0.05), 0 1px 1px rgba(20, 22, 28, 0.03);
@@ -70,12 +70,12 @@
   --ck-focus-ring: 0 0 0 3px rgba(74, 91, 212, 0.24); /* fallback */
   --ck-focus-ring: 0 0 0 3px color-mix(in srgb, var(--ck-accent) 26%, transparent);
 
-  /* ---- 字体与排版（字号数值不变，布局零位移） ---- */
+  /* ---- 字体与排版（v0.3.84 起 --ck-fs-m 统一到 13px 正文基准；既有密集表格保留原值防位移） ---- */
   --ck-font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
   --ck-mono: ui-monospace, 'Cascadia Code', 'SF Mono', 'JetBrains Mono', Consolas, monospace;
   --ck-fs-xs: 10px;
   --ck-fs-s: 11px;
-  --ck-fs-m: 12px;
+  --ck-fs-m: 13px;
   --ck-fs-l: 14px;
   --ck-fs-xl: 18px;
   --ck-lh: 1.5;
@@ -131,6 +131,51 @@
   --ck-shadow-e3: 0 12px 32px rgba(0, 0, 0, 0.5);
   --ck-focus-ring: 0 0 0 3px rgba(185, 195, 255, 0.3); /* fallback */
   --ck-focus-ring: 0 0 0 3px color-mix(in srgb, var(--ck-accent) 32%, transparent);
+}
+
+/* ============================================================
+ * 双端平台层（docs/18-dual-platform-ui.md）
+ * 只覆盖圆角 / 焦点 / 阴影 / 底妆，不改任何 width/height/padding/gap/字号，
+ * 保证主题切换仍然零位移；data-platform 由 kernel initPlatform 注入。
+ * ============================================================ */
+[data-platform='win'] {
+  /* Fluent 2：矩形精度，柔光收敛贴近 Mica */
+  --ck-radius-xs: 3px;
+  --ck-radius-s: 6px;
+  --ck-radius-m: 8px;
+  --ck-radius-l: 10px;
+  --ck-radius-xl: 14px;
+  --ck-surface: #f4f3fa;
+  --ck-focus-ring: 0 0 0 2px var(--ck-accent), 0 0 0 3px var(--ck-panel);
+  --ck-shadow-e1: 0 1px 2px rgba(16, 20, 32, 0.06);
+  --ck-shadow-e2: 0 2px 8px rgba(16, 20, 32, 0.09);
+  --ck-shadow-e3: 0 8px 24px rgba(16, 20, 32, 0.14);
+  --ck-glow-a: radial-gradient(58% 52% at 8% 2%, rgba(196, 168, 255, 0.36) 0%, rgba(196, 168, 255, 0) 100%);
+  --ck-glow-b: radial-gradient(52% 48% at 96% 96%, rgba(150, 205, 255, 0.30) 0%, rgba(150, 205, 255, 0) 100%);
+  --ck-glow-c: none;
+}
+[data-platform='win'][data-theme='dark'] {
+  --ck-surface: #16161d;
+  --ck-panel: #202028;
+  --ck-panel-sunken: rgba(255, 255, 255, 0.05);
+  --ck-panel-hover: rgba(255, 255, 255, 0.09);
+  --ck-panel-glass: rgba(255, 255, 255, 0.06);
+  --ck-on-surface: #f2f1f7;
+  --ck-on-surface-2: #b6b4c4;
+  --ck-on-surface-3: #8f8da0;
+  --ck-line: rgba(190, 190, 220, 0.16);
+  --ck-line-strong: rgba(190, 190, 220, 0.28);
+  --ck-glow-a: radial-gradient(60% 50% at 10% 0%, rgba(100, 110, 180, 0.18) 0%, rgba(100, 110, 180, 0) 100%);
+  --ck-glow-b: none;
+  --ck-glow-c: none;
+}
+[data-platform='mac'] {
+  /* Apple HIG：显式声明以对齐单一来源，圆角与全局统一收敛 */
+  --ck-radius-xs: 4px;
+  --ck-radius-s: 8px;
+  --ck-radius-m: 8px;
+  --ck-radius-l: 12px;
+  --ck-radius-xl: 16px;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -20,6 +20,7 @@ import {
   shellPickFile,
   shellPickFiles,
   shellSaveFile,
+  usePlatform,
 } from '@ck/kernel'
 import {
   useModsStore,
@@ -36,6 +37,7 @@ import {
 const router = useRouter()
 const route = useRoute()
 const store = useModsStore()
+const { shortcut } = usePlatform()
 
 const activeCat = ref<string>('all')
 const selectedId = ref('')
@@ -1811,7 +1813,7 @@ function kb(n: number): string {
             v-model="q"
             type="search"
             placeholder="搜索名字 / 作者 / 备注"
-            title="快捷键：↑↓ 选择 · 空格 启停 · Delete 卸载 · Ctrl/Cmd+A 全选 · Esc 退出多选"
+            :title="`快捷键：↑↓ 选择 · 空格 启停 · Delete 卸载 · ${shortcut('selectAll')} 全选 · Esc 退出多选`"
             spellcheck="false"
           />
           <label class="sort-pick" title="只改变显示顺序，不影响谁覆盖谁（加载顺序是数据）">

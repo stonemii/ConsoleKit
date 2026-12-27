@@ -25,7 +25,7 @@ import ShotEditor from './ShotEditor.vue'
 const store = useScreenshotStore()
 const route = useRoute()
 const router = useRouter()
-const { isMac } = usePlatform()
+const { shortcut } = usePlatform()
 
 const busy = ref(false)
 const search = ref('')
@@ -91,7 +91,7 @@ const grouped = computed(() => {
 })
 
 const filteredBytes = computed(() => filtered.value.reduce((sum, it) => sum + it.bytes, 0))
-const hotkey = computed(() => (isMac ? '⌥ S' : 'Ctrl + Alt + S'))
+const hotkey = computed(() => shortcut('capture'))
 
 /** 懒加载缩略图：每次最多补 18 张，避免一次性把几十 MB dataUrl 拉进前端 */
 async function ensureThumbs() {

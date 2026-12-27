@@ -3,10 +3,11 @@
  * 壳根组件（M4）：窗口 chrome + 内容区 + 全局浮层（W-02 面板 / G-02 帮助）+ 全局热键。
  * brief §3：顶栏只承载窗口 chrome 与 ⌘K；accent 由设置切片应用到 CSS 变量。
  */
-import { computed, onBeforeUnmount, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { deepLinkTake, escStack, listenTopic } from '@ck/kernel'
+import { currentPlatform, deepLinkTake, escStack, initPlatform, listenTopic } from '@ck/kernel'
 import WindowChrome from './shell/WindowChrome.vue'
+import SideRail from './shell/SideRail.vue'
 import PalettePanel from './shell/PalettePanel.vue'
 import HelpOverlay from './shell/HelpOverlay.vue'
 import { paletteState } from './shell/paletteState'
@@ -15,6 +16,7 @@ import { useSettingsStore } from './shell/settings'
 const router = useRouter()
 const route = useRoute()
 const settings = useSettingsStore()
+const helpRef = ref<{ toggle: () => void } | null>(null)
 /** 截图选区覆盖层是独立透明窗口：不能套主窗的顶栏、内边距和不透明底妆 */
 const isOverlay = computed(
   () => route.name === 'screenshot-overlay' || window.location.hash.startsWith('#/screenshot/overlay')
@@ -70,6 +72,9 @@ async function drainDeepLinks() {
 }
 
 onMounted(() => {
+  // 首帧即写入平台标记，再在 Tauri 内用 os.platform() 二次校正（CSS 令牌层据此分化）
+  document.documentElement.dataset.platform = currentPlatform()
+  void initPlatform()
   // capture：Esc 分发必须先于组件层 listener
   window.addEventListener('keydown', onKey, true)
   void settings.init()
@@ -100,11 +105,14 @@ onBeforeUnmount(() => {
   <router-view v-if="isOverlay" />
   <div v-else class="app-root">
     <WindowChrome />
-    <main class="app-content">
-      <router-view />
-    </main>
+    <div class="app-body">
+      <SideRail @help="helpRef?.toggle()" />
+      <main class="app-content">
+        <router-view />
+      </main>
+    </div>
     <PalettePanel />
-    <HelpOverlay />
+    <HelpOverlay ref="helpRef" />
   </div>
 </template>
 
@@ -132,11 +140,17 @@ body {
   /* AppMgr 的"底妆"：三层柔光叠在淡紫底上，玻璃层（顶栏/侧栏/卡片）透出这一层 */
   background: var(--ck-glow-a), var(--ck-glow-b), var(--ck-glow-c), var(--ck-surface);
 }
-/* 内容区 padding 28 36 32 36，可用宽 1088（brief §3） */
-.app-content {
+/* 顶栏全宽 + 侧栏/主区两栏（对齐 x-hub 壳骨架）；侧栏全透明，底妆仍由 app-root 提供 */
+.app-body {
   flex: 1;
   min-height: 0;
-  padding: 28px 36px 32px;
+  display: flex;
+}
+.app-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: 24px 28px 28px;
   overflow: auto;
 }
 .stub-page {
@@ -145,9 +159,9 @@ body {
   font-size: 13px;
 }
 .hub-card {
-  width: 352px;
-  height: 132px;
-  border-radius: var(--ck-radius-xl);
+  width: auto;
+  min-height: 112px;
+  border-radius: var(--ck-radius-l);
   background: var(--ck-panel);
   border: 1px solid var(--ck-line);
   box-shadow: var(--ck-shadow-e1);
