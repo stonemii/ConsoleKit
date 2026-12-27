@@ -1,17 +1,16 @@
 <script setup lang="ts">
 /**
  * W-01 工作台首页（2026-12-27 启动器式 Bento 改版）：
- * - 左侧：身份栏（Logo / 我的工作台 / 模块数 / 命令面板主按钮 + 设置）
- * - 右侧：Bento 卡片网格 —— 日历 + 实时时钟大卡、7 个模块彩色卡、模块自报区块（快速启动 / 运行中）
+ * - 身份栏已移到壳层左侧抽屉（LeftSidebar，默认隐藏，边缘触发）；
+ * - Bento 卡片网格占满内容区 —— 日历 + 实时时钟大卡、7 个模块彩色卡、模块自报区块（快速启动 / 运行中）
  *
  * 模块卡与模块页底色共用 `moduleThemes.ts`；新增模块仍然自动出现在网格里。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { Skeleton } from '@ck/ui'
-import { shortcut, type DomainStats } from '@ck/kernel'
+import type { DomainStats } from '@ck/kernel'
 import { registry } from '../registry'
-import { paletteState } from './paletteState'
 import { iconPaths, skinOf, type ModuleSkin } from './moduleThemes'
 import { useSettingsStore } from './settings'
 
@@ -74,14 +73,6 @@ const greeting = computed(() => {
   if (h < 14) return '中午好'
   if (h < 18) return '下午好'
   return '晚上好'
-})
-
-const lastVisitLabel = computed(() => {
-  if (!settings.lastPath || settings.lastPath === '/') return ''
-  const domain = settings.lastPath.split('/')[1] ?? ''
-  if (domain === 'settings') return '设置'
-  const mod = registry.all().find((m) => m.id === domain)
-  return mod?.title ?? settings.lastPath
 })
 
 // ---------------------------------------------------------------------------
@@ -175,46 +166,6 @@ function pickDay(c: CalCell) {
 
 <template>
   <div class="home">
-    <!-- 左侧身份栏 -->
-    <aside class="home-id" aria-label="工作台信息">
-      <div class="hi-top">
-        <div class="hi-logo" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M16.5 7.4A6.6 6.6 0 1 0 16.5 16.6" />
-            <path d="M10.2 8.6 14 12l-3.8 3.4" />
-          </svg>
-        </div>
-        <h1>我的工作台</h1>
-        <div class="hi-en">CONSOLEKIT · WORKBENCH</div>
-        <p class="hi-desc">一个壳，装下所有常用模块。挑一张卡片继续今天的事。</p>
-        <div class="hi-meta">
-          <span>{{ registry.all().length }} 个模块在线</span>
-          <i class="hi-dot" aria-hidden="true" />
-          <span>{{ greeting }}</span>
-        </div>
-        <button
-          v-if="lastVisitLabel"
-          class="last-visit"
-          type="button"
-          @click="router.push(settings.lastPath)"
-        >
-          上次停在：{{ lastVisitLabel }} →
-        </button>
-      </div>
-
-      <div class="hi-foot">
-        <button class="hi-primary" type="button" @click="paletteState.open = true">
-          打开命令面板
-          <kbd>{{ shortcut('palette') }}</kbd>
-        </button>
-        <button class="hi-gear" type="button" title="设置" aria-label="设置" @click="router.push('/settings')">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-            <path v-for="(d, i) in iconPaths('gear')" :key="i" :d="d" />
-          </svg>
-        </button>
-      </div>
-    </aside>
-
     <!-- 右侧 Bento 卡片 -->
     <section class="bento" aria-label="工作台卡片">
       <!-- 日历与时间 -->
@@ -319,151 +270,9 @@ function pickDay(c: CalCell) {
 
 <style scoped>
 .home {
-  display: flex;
-  align-items: stretch;
-  gap: 16px;
   height: 100%;
-  min-height: 560px;
+  min-height: 0;
 }
-.home-id {
-  flex: none;
-  width: 196px;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 18px;
-  padding: 14px 4px 4px 0;
-}
-.hi-logo {
-  display: grid;
-  place-items: center;
-  width: 78px;
-  height: 78px;
-  border-radius: 20px;
-  background: linear-gradient(155deg, #ffffff 0%, #dbe6f6 100%);
-  color: #142033;
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.5);
-}
-.hi-logo svg {
-  width: 38px;
-  height: 38px;
-}
-.hi-top h1 {
-  margin: 16px 0 0;
-  font-size: 25px;
-  line-height: 1.15;
-  font-weight: 800;
-  letter-spacing: 0.01em;
-  color: #fff;
-  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.28);
-}
-.hi-en {
-  margin-top: 6px;
-  font-family: var(--ck-mono);
-  font-size: 9.5px;
-  font-weight: 600;
-  letter-spacing: 0.16em;
-  color: #b6d3ff;
-  opacity: 0.9;
-}
-.hi-desc {
-  margin: 12px 0 0;
-  font-size: 12px;
-  line-height: 1.7;
-  color: rgba(236, 242, 255, 0.66);
-}
-.hi-meta {
-  margin-top: 14px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 10.5px;
-  color: rgba(236, 242, 255, 0.58);
-}
-.hi-dot {
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: #6fe3a8;
-  box-shadow: 0 0 8px #6fe3a8;
-}
-.last-visit {
-  margin-top: 12px;
-  padding: 4px 9px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(240, 246, 255, 0.82);
-  font-family: var(--ck-font);
-  font-size: 10.5px;
-  cursor: pointer;
-  transition: background 140ms ease, border-color 140ms ease;
-}
-.last-visit:hover {
-  background: rgba(255, 255, 255, 0.13);
-  border-color: rgba(255, 255, 255, 0.26);
-}
-.hi-foot {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-right: 4px;
-}
-.hi-primary {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  width: 100%;
-  height: 38px;
-  border: none;
-  border-radius: 9px;
-  background: #f3f6fc;
-  color: #101723;
-  font-family: var(--ck-font);
-  font-size: 12.5px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
-  cursor: pointer;
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.24);
-  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background 150ms ease;
-}
-.hi-primary:hover {
-  background: #fff;
-  transform: translateY(-1px);
-}
-.hi-primary kbd {
-  font-family: var(--ck-mono);
-  font-size: 9.5px;
-  font-weight: 600;
-  padding: 2px 5px;
-  border-radius: 4px;
-  background: rgba(16, 23, 35, 0.09);
-  color: #3c4859;
-}
-.hi-gear {
-  align-self: center;
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 30px;
-  padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.07);
-  color: rgba(240, 245, 255, 0.75);
-  cursor: pointer;
-  transition: background 140ms ease, color 140ms ease;
-}
-.hi-gear:hover {
-  background: rgba(255, 255, 255, 0.15);
-  color: #fff;
-}
-.hi-gear svg {
-  width: 15px;
-  height: 15px;
-}
-
 /* ---- Bento 网格 ---- */
 .bento {
   flex: 1;
@@ -826,17 +635,6 @@ function pickDay(c: CalCell) {
 }
 
 @media (max-width: 1180px) {
-  .home-id {
-    width: 168px;
-  }
-  .hi-logo {
-    width: 66px;
-    height: 66px;
-    border-radius: 17px;
-  }
-  .hi-top h1 {
-    font-size: 21px;
-  }
   .clock-time {
     font-size: 40px;
   }

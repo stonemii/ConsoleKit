@@ -1833,6 +1833,19 @@ function kb(n: number): string {
         </div>
       </div>
       <div class="mh-actions">
+        <button
+          class="btn ghost game-switch"
+          type="button"
+          title="切换游戏：回到游戏画廊重新选择"
+          @click="router.push('/mods?stay=1')"
+        >
+          <svg class="gs-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 5.5h8.6M9.6 3.4 11.8 5.5 9.6 7.6" />
+            <path d="M13 10.5H4.4M6.4 8.4 4.2 10.5l2.2 2.1" />
+          </svg>
+          <span class="gs-name">{{ store.settings?.gameName || '选择游戏' }}</span>
+          <span v-if="store.settings?.gameName" class="gs-hint">切换</span>
+        </button>
         <button class="btn ghost" type="button" @click="openCenter">部署中心</button>
         <button class="btn ghost" type="button" @click="openConflicts()">
           冲突
@@ -5384,22 +5397,25 @@ function kb(n: number): string {
  * 通过把 --ck-* 重绑为暗色霓虹，页面里既有的按钮/输入/树/弹层层控件自动跟随。
  * ========================================================================== */
 .mods-page {
-  --m-bg: #070910;
-  --m-panel: rgba(13, 17, 31, 0.86);
-  --m-panel-2: rgba(20, 25, 44, 0.78);
-  --m-line: rgba(120, 170, 255, 0.14);
-  --m-line-2: rgba(120, 190, 255, 0.3);
-  --m-text: #eef3ff;
-  --m-text-2: #a9b5d6;
-  --m-text-3: #6f7c9e;
-  --m-cyan: #35e0ff;
-  --m-pink: #ff3d8b;
-  --m-amber: #ffd166;
+  /* 配色随模块主题走：取壳上的 --m-accent（MOD 管理 = 夜之城橄榄金） */
+  --m-gold: var(--m-accent, #ffd75e);
+  --m-flare: #ff9f43;
+  --m-bg: #0a0906;
+  --m-panel: rgba(22, 19, 12, 0.88);
+  --m-panel-2: rgba(32, 27, 16, 0.8);
+  --m-line: rgba(255, 215, 94, 0.14);
+  --m-line-2: rgba(255, 224, 130, 0.3);
+  --m-text: #f5f1e6;
+  --m-text-2: #bdb49f;
+  --m-text-3: #8f8873;
+  --m-cyan: var(--m-gold);
+  --m-pink: var(--m-flare);
+  --m-amber: #ffc857;
   --m-mint: #3df0a5;
   --m-mono: ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'SF Mono', Consolas, monospace;
 
-  /* 局部重绑全局令牌：暗色 + 霓虹强调 */
-  --ck-panel: #111529;
+  /* 局部重绑全局令牌：暗色 + 模块强调色 */
+  --ck-panel: #1b1710;
   --ck-panel-sunken: rgba(255, 255, 255, 0.045);
   --ck-panel-hover: rgba(255, 255, 255, 0.08);
   --ck-on-surface: var(--m-text);
@@ -5407,16 +5423,16 @@ function kb(n: number): string {
   --ck-on-surface-3: var(--m-text-3);
   --ck-line: var(--m-line);
   --ck-line-strong: var(--m-line-2);
-  --ck-accent: var(--m-cyan);
-  --ck-accent-hover: #7cecff;
-  --ck-accent-soft: rgba(53, 224, 255, 0.12);
-  --ck-accent-contrast: #041019;
+  --ck-accent: var(--m-gold);
+  --ck-accent-hover: #fff0b8;
+  --ck-accent-soft: rgba(255, 215, 94, 0.12);
+  --ck-accent-contrast: #221a02;
   --ck-success: var(--m-mint);
   --ck-warning: var(--m-amber);
-  --ck-danger: #ff6b95;
-  --ck-danger-soft: rgba(255, 107, 149, 0.14);
+  --ck-danger: #ff7a7a;
+  --ck-danger-soft: rgba(255, 122, 122, 0.14);
   --ck-track: rgba(255, 255, 255, 0.1);
-  --ck-focus-ring: 0 0 0 2px rgba(53, 224, 255, 0.55);
+  --ck-focus-ring: 0 0 0 2px rgba(255, 215, 94, 0.55);
 
   position: relative;
   isolation: isolate;
@@ -5424,13 +5440,13 @@ function kb(n: number): string {
   gap: 10px;
   padding: 14px 16px 16px;
   border-radius: 16px;
-  border: 1px solid rgba(120, 170, 255, 0.16);
+  border: 1px solid rgba(255, 215, 94, 0.16);
   background:
-    radial-gradient(120% 90% at 0% 0%, rgba(53, 224, 255, 0.1), transparent 55%),
-    radial-gradient(90% 80% at 100% 100%, rgba(255, 61, 139, 0.1), transparent 60%),
-    linear-gradient(180deg, #0b0f1d 0%, #070910 100%);
+    radial-gradient(120% 90% at 0% 0%, rgba(255, 215, 94, 0.1), transparent 55%),
+    radial-gradient(90% 80% at 100% 100%, rgba(255, 159, 67, 0.1), transparent 60%),
+    linear-gradient(180deg, #121008 0%, #0a0906 100%);
   color: var(--m-text);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35), 0 18px 50px rgba(4, 6, 14, 0.4);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35), 0 18px 50px rgba(8, 6, 3, 0.4);
 }
 .mods-page::before {
   content: '';
@@ -5439,8 +5455,8 @@ function kb(n: number): string {
   z-index: -1;
   pointer-events: none;
   background-image:
-    linear-gradient(rgba(120, 180, 255, 0.04) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(120, 180, 255, 0.04) 1px, transparent 1px);
+    linear-gradient(rgba(255, 215, 94, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 215, 94, 0.04) 1px, transparent 1px);
   background-size: 44px 44px;
   mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.8), transparent 85%);
   -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.8), transparent 85%);
@@ -5454,17 +5470,53 @@ function kb(n: number): string {
   background: transparent;
 }
 .mods-page ::-webkit-scrollbar-thumb {
-  background: linear-gradient(180deg, rgba(255, 61, 139, 0.55), rgba(53, 224, 255, 0.55));
+  background: linear-gradient(180deg, rgba(255, 159, 67, 0.55), rgba(255, 215, 94, 0.55));
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 .mods-page ::-webkit-scrollbar-thumb:hover {
-  background: linear-gradient(180deg, rgba(255, 61, 139, 0.85), rgba(53, 224, 255, 0.85));
+  background: linear-gradient(180deg, rgba(255, 159, 67, 0.85), rgba(255, 215, 94, 0.85));
   background-clip: padding-box;
 }
 
 /* ---- 自定义页头 ---- */
+/* 切换游戏：当前游戏名 + 双向箭头，金色描边 */
+.mods-page .game-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-color: color-mix(in srgb, var(--m-gold) 34%, transparent);
+  background: color-mix(in srgb, var(--m-gold) 10%, transparent);
+  color: #fff3c9;
+}
+.mods-page .game-switch:hover {
+  border-color: color-mix(in srgb, var(--m-gold) 58%, transparent);
+  background: color-mix(in srgb, var(--m-gold) 18%, transparent);
+  color: #fff;
+}
+.game-switch .gs-ico {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--m-gold);
+}
+.game-switch .gs-name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.game-switch .gs-hint {
+  font-family: var(--m-mono);
+  font-size: 9px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--m-gold) 18%, transparent);
+  color: var(--m-gold);
+}
+
 .mods-page .mods-head {
   display: flex;
   align-items: center;
@@ -5488,7 +5540,7 @@ function kb(n: number): string {
   padding: 0 10px 0 6px;
   border-radius: 8px;
   border: 1px solid var(--m-line);
-  background: rgba(10, 14, 28, 0.65);
+  background: rgba(14, 12, 8, 0.65);
   color: var(--m-text-2);
   font-size: 11px;
   cursor: pointer;
@@ -5496,9 +5548,9 @@ function kb(n: number): string {
     background var(--ck-dur) var(--ck-ease);
 }
 .mh-back:hover {
-  color: var(--m-cyan);
-  border-color: rgba(53, 224, 255, 0.45);
-  background: rgba(53, 224, 255, 0.08);
+  color: var(--m-gold);
+  border-color: rgba(255, 215, 94, 0.45);
+  background: rgba(255, 215, 94, 0.08);
 }
 .mh-back-arrow {
   font-size: 15px;
@@ -5514,14 +5566,14 @@ function kb(n: number): string {
   font: 600 9.5px/1 var(--m-mono);
   letter-spacing: 0.18em;
   text-transform: uppercase;
-  color: var(--m-cyan);
+  color: var(--m-gold);
   white-space: nowrap;
   opacity: 0.92;
 }
 .mh-eyebrow .sig {
   font-size: 7px;
-  color: var(--m-pink);
-  text-shadow: 0 0 8px var(--m-pink);
+  color: var(--m-flare);
+  text-shadow: 0 0 8px var(--m-flare);
 }
 .mh-slash {
   color: var(--m-text-3);
@@ -5545,11 +5597,11 @@ function kb(n: number): string {
   line-height: 1.05;
   font-weight: 800;
   letter-spacing: 0.02em;
-  background: linear-gradient(92deg, #ffffff 0%, #b9f4ff 55%, #35e0ff 100%);
+  background: linear-gradient(92deg, #ffffff 0%, #fff0b8 55%, var(--m-gold) 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  filter: drop-shadow(0 0 12px rgba(53, 224, 255, 0.25));
+  filter: drop-shadow(0 0 12px rgba(255, 215, 94, 0.25));
   white-space: nowrap;
 }
 .mh-count {
@@ -5579,54 +5631,54 @@ function kb(n: number): string {
   padding: 0 12px;
   border-radius: 8px;
   font-size: 11.5px;
-  background: rgba(10, 15, 30, 0.62);
+  background: rgba(14, 12, 8, 0.62);
   border: 1px solid var(--m-line);
   color: var(--m-text-2);
 }
 .mods-page .mh-actions .btn:hover:not(:disabled) {
   color: #fff;
   border-color: var(--m-line-2);
-  background: rgba(53, 224, 255, 0.09);
+  background: rgba(255, 215, 94, 0.09);
 }
 .mods-page .mh-actions .install-btn {
-  border-color: rgba(255, 61, 139, 0.45);
-  color: #ff9dc3;
-  background: rgba(255, 61, 139, 0.08);
+  border-color: rgba(255, 159, 67, 0.45);
+  color: #ffc27a;
+  background: rgba(255, 159, 67, 0.08);
 }
 .mods-page .mh-actions .install-btn:hover:not(:disabled) {
-  border-color: rgba(255, 61, 139, 0.8);
-  background: rgba(255, 61, 139, 0.18);
+  border-color: rgba(255, 159, 67, 0.8);
+  background: rgba(255, 159, 67, 0.18);
   color: #fff;
-  box-shadow: 0 0 16px rgba(255, 61, 139, 0.22);
+  box-shadow: 0 0 16px rgba(255, 159, 67, 0.22);
 }
 .mods-page .mh-actions .btn.primary {
   border: none;
-  background: linear-gradient(92deg, #35e0ff 0%, #6fb8ff 100%);
-  color: #041019;
+  background: linear-gradient(92deg, var(--m-gold) 0%, #ffc061 100%);
+  color: #221a02;
   font-weight: 800;
-  box-shadow: 0 0 18px rgba(53, 224, 255, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  box-shadow: 0 0 18px rgba(255, 215, 94, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.35);
 }
 .mods-page .mh-actions .btn.primary:hover:not(:disabled) {
   filter: brightness(1.07);
-  background: linear-gradient(92deg, #35e0ff 0%, #6fb8ff 100%);
-  color: #041019;
-  box-shadow: 0 0 24px rgba(53, 224, 255, 0.45);
+  background: linear-gradient(92deg, var(--m-gold) 0%, #ffc061 100%);
+  color: #221a02;
+  box-shadow: 0 0 24px rgba(255, 215, 94, 0.45);
 }
 .mods-page .mh-actions .btn.on {
-  border-color: rgba(53, 224, 255, 0.5);
-  color: var(--m-cyan);
-  background: rgba(53, 224, 255, 0.1);
+  border-color: rgba(255, 215, 94, 0.5);
+  color: var(--m-gold);
+  background: rgba(255, 215, 94, 0.1);
 }
 .mods-page .more-menu {
-  background: #10152b;
-  border-color: rgba(120, 170, 255, 0.28);
+  background: #1c1810;
+  border-color: rgba(255, 215, 94, 0.28);
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
 }
 .mods-page .more-menu .ctx-item {
   color: var(--m-text-2);
 }
 .mods-page .more-menu .ctx-item:hover {
-  background: rgba(53, 224, 255, 0.1);
+  background: rgba(255, 215, 94, 0.1);
   color: #fff;
 }
 
@@ -5637,7 +5689,7 @@ function kb(n: number): string {
   padding: 7px 11px;
   border-radius: 10px;
   border: 1px solid var(--m-line);
-  background: rgba(8, 12, 24, 0.72);
+  background: rgba(12, 10, 6, 0.72);
   font-family: var(--m-mono);
   font-size: 10px;
   letter-spacing: 0.01em;
@@ -5647,8 +5699,8 @@ function kb(n: number): string {
   flex: none;
   padding: 1px 6px;
   border-radius: 4px;
-  border: 1px solid rgba(53, 224, 255, 0.35);
-  color: var(--m-cyan);
+  border: 1px solid rgba(255, 215, 94, 0.35);
+  color: var(--m-gold);
   font-size: 8.5px;
   letter-spacing: 0.14em;
 }
@@ -5690,8 +5742,8 @@ function kb(n: number): string {
   background: rgba(255, 255, 255, 0.08);
 }
 .mods-page .deploy-fill {
-  background: linear-gradient(90deg, var(--m-pink), var(--m-cyan));
-  box-shadow: 0 0 10px rgba(53, 224, 255, 0.45);
+  background: linear-gradient(90deg, var(--m-flare), var(--m-gold));
+  box-shadow: 0 0 10px rgba(255, 215, 94, 0.45);
 }
 
 /* ---- 三栏骨架 ---- */
@@ -5729,8 +5781,8 @@ function kb(n: number): string {
   width: 5px;
   height: 5px;
   border-radius: 1px;
-  background: var(--m-cyan);
-  box-shadow: 0 0 8px var(--m-cyan);
+  background: var(--m-gold);
+  box-shadow: 0 0 8px var(--m-gold);
 }
 .cat-stats {
   padding: 2px 2px 10px;
@@ -5784,9 +5836,9 @@ function kb(n: number): string {
   color: var(--m-text);
 }
 .mods-page .cat-row.on {
-  background: linear-gradient(90deg, rgba(53, 224, 255, 0.17), rgba(53, 224, 255, 0.03));
-  border-color: rgba(53, 224, 255, 0.38);
-  color: #bdf5ff;
+  background: linear-gradient(90deg, rgba(255, 215, 94, 0.17), rgba(255, 215, 94, 0.03));
+  border-color: rgba(255, 215, 94, 0.38);
+  color: #fff0b8;
 }
 .mods-page .cat-row.on::before {
   content: '';
@@ -5796,8 +5848,8 @@ function kb(n: number): string {
   bottom: 8px;
   width: 2px;
   border-radius: 2px;
-  background: var(--m-cyan);
-  box-shadow: 0 0 10px var(--m-cyan);
+  background: var(--m-gold);
+  box-shadow: 0 0 10px var(--m-gold);
 }
 .mods-page .cat-row .n {
   padding: 1px 5px;
@@ -5807,14 +5859,14 @@ function kb(n: number): string {
   color: var(--m-text-3);
 }
 .mods-page .cat-row.on .n {
-  color: var(--m-cyan);
-  background: rgba(53, 224, 255, 0.12);
+  color: var(--m-gold);
+  background: rgba(255, 215, 94, 0.12);
 }
 .mods-page .cat-input {
   height: 28px;
   border-radius: 8px;
   border-color: var(--m-line);
-  background: rgba(4, 8, 18, 0.6);
+  background: rgba(10, 8, 4, 0.6);
   color: var(--m-text);
   font-size: 11px;
 }
@@ -5822,8 +5874,8 @@ function kb(n: number): string {
   color: var(--m-text-3);
 }
 .mods-page .cat-input:focus {
-  border-color: var(--m-cyan);
-  box-shadow: 0 0 0 2px rgba(53, 224, 255, 0.16);
+  border-color: var(--m-gold);
+  box-shadow: 0 0 0 2px rgba(255, 215, 94, 0.16);
 }
 
 /* ---- 中：工具栏 ---- */
@@ -5836,7 +5888,7 @@ function kb(n: number): string {
   gap: 8px;
   padding: 10px;
   border-bottom: 1px solid var(--m-line);
-  background: rgba(8, 12, 24, 0.35);
+  background: rgba(12, 10, 6, 0.35);
 }
 .search-box {
   flex: 1 1 190px;
@@ -5848,18 +5900,18 @@ function kb(n: number): string {
   padding: 0 10px;
   border-radius: 9px;
   border: 1px solid var(--m-line);
-  background: rgba(4, 8, 18, 0.62);
+  background: rgba(10, 8, 4, 0.62);
   transition: border-color var(--ck-dur) var(--ck-ease), box-shadow var(--ck-dur) var(--ck-ease);
 }
 .search-box:focus-within {
-  border-color: var(--m-cyan);
-  box-shadow: 0 0 0 2px rgba(53, 224, 255, 0.15), 0 0 22px rgba(53, 224, 255, 0.1);
+  border-color: var(--m-gold);
+  box-shadow: 0 0 0 2px rgba(255, 215, 94, 0.15), 0 0 22px rgba(255, 215, 94, 0.1);
 }
 .search-ico {
   flex: none;
   font-size: 15px;
   line-height: 1;
-  color: var(--m-cyan);
+  color: var(--m-gold);
   opacity: 0.85;
 }
 .mods-page .search-box input {
@@ -5893,7 +5945,7 @@ function kb(n: number): string {
   padding: 0 8px;
   border-radius: 9px;
   border-color: var(--m-line);
-  background: rgba(4, 8, 18, 0.62);
+  background: rgba(10, 8, 4, 0.62);
   color: var(--m-text-2);
   font-size: 11px;
 }
@@ -5920,7 +5972,7 @@ function kb(n: number): string {
 .chip-btn:hover:not(:disabled) {
   color: #fff;
   border-color: var(--m-line-2);
-  background: rgba(53, 224, 255, 0.09);
+  background: rgba(255, 215, 94, 0.09);
 }
 .chip-btn:disabled {
   opacity: 0.34;
@@ -5928,16 +5980,16 @@ function kb(n: number): string {
 }
 .chip-btn.scan {
   border-color: transparent;
-  background: linear-gradient(92deg, #35e0ff, #6fd0ff);
-  color: #041019;
+  background: linear-gradient(92deg, var(--m-gold), #ffe08a);
+  color: #221a02;
   font-weight: 800;
-  box-shadow: 0 0 14px rgba(53, 224, 255, 0.26);
+  box-shadow: 0 0 14px rgba(255, 215, 94, 0.26);
 }
 .chip-btn.scan:hover:not(:disabled) {
   filter: brightness(1.06);
-  color: #041019;
-  background: linear-gradient(92deg, #35e0ff, #6fd0ff);
-  box-shadow: 0 0 20px rgba(53, 224, 255, 0.4);
+  color: #221a02;
+  background: linear-gradient(92deg, var(--m-gold), #ffe08a);
+  box-shadow: 0 0 20px rgba(255, 215, 94, 0.4);
 }
 
 /* 视角提示 / MOD组筛选 / 多选批量条 */
@@ -5969,8 +6021,8 @@ function kb(n: number): string {
   border-color: var(--m-line);
 }
 .mods-page .group.on {
-  border-color: rgba(53, 224, 255, 0.5);
-  background: rgba(53, 224, 255, 0.1);
+  border-color: rgba(255, 215, 94, 0.5);
+  background: rgba(255, 215, 94, 0.1);
 }
 .mods-page .group-name {
   color: var(--m-text-2);
@@ -5984,10 +6036,10 @@ function kb(n: number): string {
   flex: none;
   padding: 7px 10px;
   border-bottom: 1px solid var(--m-line);
-  background: linear-gradient(90deg, rgba(255, 61, 139, 0.12), rgba(53, 224, 255, 0.07));
+  background: linear-gradient(90deg, rgba(255, 159, 67, 0.12), rgba(255, 215, 94, 0.07));
 }
 .mods-page .bulk-count {
-  color: #ffb1cf;
+  color: #ffc27a;
   font-weight: 600;
 }
 
@@ -6004,7 +6056,7 @@ function kb(n: number): string {
   height: 28px;
   padding: 0 20px;
   border-bottom: 1px solid var(--m-line);
-  background: rgba(8, 12, 24, 0.5);
+  background: rgba(12, 10, 6, 0.5);
   font: 600 8.5px/1 var(--m-mono);
   letter-spacing: 0.14em;
   color: var(--m-text-3);
@@ -6038,13 +6090,13 @@ function kb(n: number): string {
     box-shadow var(--ck-dur) var(--ck-ease);
 }
 .mods-page .row:hover {
-  background: rgba(53, 224, 255, 0.055);
-  border-color: rgba(53, 224, 255, 0.16);
+  background: rgba(255, 215, 94, 0.055);
+  border-color: rgba(255, 215, 94, 0.16);
 }
 .mods-page .row.on {
-  background: linear-gradient(90deg, rgba(255, 61, 139, 0.17) 0%, rgba(255, 61, 139, 0.05) 40%, rgba(53, 224, 255, 0.05) 100%);
-  border-color: rgba(255, 61, 139, 0.55);
-  box-shadow: inset 3px 0 0 var(--m-pink), 0 0 18px rgba(255, 61, 139, 0.12);
+  background: linear-gradient(90deg, rgba(255, 159, 67, 0.17) 0%, rgba(255, 159, 67, 0.05) 40%, rgba(255, 215, 94, 0.05) 100%);
+  border-color: rgba(255, 159, 67, 0.55);
+  box-shadow: inset 3px 0 0 var(--m-flare), 0 0 18px rgba(255, 159, 67, 0.12);
 }
 .mods-page .row.off {
   opacity: 1;
@@ -6060,21 +6112,21 @@ function kb(n: number): string {
   background: rgba(255, 255, 255, 0.09);
 }
 .mods-page .row.picked {
-  border-color: rgba(53, 224, 255, 0.45);
-  background: rgba(53, 224, 255, 0.08);
-  box-shadow: inset 2px 0 0 var(--m-cyan);
+  border-color: rgba(255, 215, 94, 0.45);
+  background: rgba(255, 215, 94, 0.08);
+  box-shadow: inset 2px 0 0 var(--m-gold);
 }
 .mods-page .row.dragging {
   opacity: 0.5;
 }
 .mods-page .row.drop-before {
-  box-shadow: inset 0 2px 0 var(--m-cyan);
+  box-shadow: inset 0 2px 0 var(--m-gold);
 }
 .mods-page .row.drop-after {
-  box-shadow: inset 0 -2px 0 var(--m-cyan);
+  box-shadow: inset 0 -2px 0 var(--m-gold);
 }
 .mods-page .row:focus-visible {
-  box-shadow: inset 0 0 0 1px var(--m-cyan), 0 0 0 2px rgba(53, 224, 255, 0.25);
+  box-shadow: inset 0 0 0 1px var(--m-gold), 0 0 0 2px rgba(255, 215, 94, 0.25);
   outline: none;
 }
 .mods-page .grip {
@@ -6095,14 +6147,14 @@ function kb(n: number): string {
   height: 16px;
   border-radius: 5px;
   border: 1px solid var(--m-line-2);
-  color: #041019;
+  color: #221a02;
   font-size: 10px;
   font-weight: 800;
 }
 .mods-page .pick.on {
-  background: var(--m-cyan);
-  border-color: var(--m-cyan);
-  box-shadow: 0 0 10px rgba(53, 224, 255, 0.4);
+  background: var(--m-gold);
+  border-color: var(--m-gold);
+  box-shadow: 0 0 10px rgba(255, 215, 94, 0.4);
 }
 .mods-page .col-cover {
   display: flex;
@@ -6202,8 +6254,8 @@ function kb(n: number): string {
   flex: none;
   padding: 0 4px;
   border-radius: 4px;
-  background: rgba(53, 224, 255, 0.08);
-  color: var(--m-cyan);
+  background: rgba(255, 215, 94, 0.08);
+  color: var(--m-gold);
   font: 600 9px/1.5 var(--m-mono);
 }
 .mods-page .meta-row .author {
@@ -6225,8 +6277,8 @@ function kb(n: number): string {
 .mods-page .tag-chip {
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(155, 123, 255, 0.14);
-  color: #c9b8ff;
+  background: rgba(217, 199, 137, 0.14);
+  color: #d9c789;
   font-size: 9px;
 }
 .mods-page .tag-chip.rule {
@@ -6253,9 +6305,9 @@ function kb(n: number): string {
   font: 600 10px/1 var(--m-mono);
 }
 .mods-page .prio-btn:hover {
-  border-color: rgba(53, 224, 255, 0.42);
-  color: var(--m-cyan);
-  background: rgba(53, 224, 255, 0.08);
+  border-color: rgba(255, 215, 94, 0.42);
+  color: var(--m-gold);
+  background: rgba(255, 215, 94, 0.08);
 }
 .mods-page .prio-input {
   width: 46px;
@@ -6263,9 +6315,9 @@ function kb(n: number): string {
   padding: 0 4px;
   font: 600 10px/1 var(--m-mono);
   border-radius: 6px;
-  border-color: rgba(53, 224, 255, 0.5);
-  background: rgba(4, 8, 18, 0.8);
-  color: var(--m-cyan);
+  border-color: rgba(255, 215, 94, 0.5);
+  background: rgba(10, 8, 4, 0.8);
+  color: var(--m-gold);
 }
 .mods-page .col-conf {
   display: flex;
@@ -6331,9 +6383,9 @@ function kb(n: number): string {
 }
 .mods-page .col-up .mini:hover,
 .mods-page .col-down .mini:hover {
-  background: rgba(53, 224, 255, 0.12);
-  border-color: rgba(53, 224, 255, 0.35);
-  color: var(--m-cyan);
+  background: rgba(255, 215, 94, 0.12);
+  border-color: rgba(255, 215, 94, 0.35);
+  color: var(--m-gold);
 }
 
 /* 开关：青色霓虹（列表与详情共用这套尺寸，sm 变体保持更小） */
@@ -6351,14 +6403,14 @@ function kb(n: number): string {
   left: 2px;
   width: 13px;
   height: 13px;
-  background: #c9d2ea;
+  background: #d8cfb8;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
   transition: transform var(--ck-dur) var(--ck-ease), background var(--ck-dur) var(--ck-ease);
 }
 .mods-page .switch.on {
-  border-color: rgba(53, 224, 255, 0.55);
-  background: linear-gradient(90deg, #1fc2e0, #35e0ff);
-  box-shadow: 0 0 14px rgba(53, 224, 255, 0.45), inset 0 0 4px rgba(255, 255, 255, 0.35);
+  border-color: rgba(255, 215, 94, 0.55);
+  background: linear-gradient(90deg, #ffb347, var(--m-gold));
+  box-shadow: 0 0 14px rgba(255, 215, 94, 0.45), inset 0 0 4px rgba(255, 255, 255, 0.35);
 }
 .mods-page .switch.on::after {
   transform: translateX(15px);
@@ -6408,7 +6460,7 @@ function kb(n: number): string {
   background:
     radial-gradient(110% 130% at 18% 0%, hsl(var(--cv-h) 92% 58% / 0.55), transparent 58%),
     radial-gradient(90% 100% at 100% 100%, hsl(var(--cv-h2) 88% 52% / 0.42), transparent 62%),
-    linear-gradient(150deg, hsl(var(--cv-h) 65% 20%), #070a14 78%);
+    linear-gradient(150deg, hsl(var(--cv-h) 65% 20%), #0a0906 78%);
 }
 .d-hero::before {
   content: '';
@@ -6416,7 +6468,7 @@ function kb(n: number): string {
   inset: 0;
   background:
     repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.18) 0 1px, transparent 1px 4px),
-    linear-gradient(180deg, transparent 45%, rgba(7, 9, 16, 0.82) 100%);
+    linear-gradient(180deg, transparent 45%, rgba(10, 9, 6, 0.82) 100%);
   opacity: 0.55;
   pointer-events: none;
 }
@@ -6443,11 +6495,11 @@ function kb(n: number): string {
   user-select: none;
 }
 .d-hero.has-img {
-  background: #070a14;
+  background: #0a0906;
 }
 .d-hero.has-img::before {
   background:
-    linear-gradient(180deg, rgba(7, 9, 16, 0.38) 0%, rgba(7, 9, 16, 0.12) 38%, rgba(7, 9, 16, 0.86) 100%);
+    linear-gradient(180deg, rgba(10, 9, 6, 0.38) 0%, rgba(10, 9, 6, 0.12) 38%, rgba(10, 9, 6, 0.86) 100%);
   opacity: 1;
 }
 .d-hero-art {
@@ -6475,7 +6527,7 @@ function kb(n: number): string {
   padding: 3px 7px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(4, 8, 18, 0.62);
+  background: rgba(10, 8, 4, 0.62);
   color: var(--m-text-2);
   font: 700 8.5px/1.2 var(--m-mono);
   letter-spacing: 0.12em;
@@ -6493,7 +6545,7 @@ function kb(n: number): string {
   padding: 2px 7px;
   border-radius: 999px;
   border: 1px solid var(--m-line);
-  background: rgba(4, 8, 18, 0.55);
+  background: rgba(10, 8, 4, 0.55);
   color: var(--m-text-2);
   font: 600 8.5px/1.4 var(--m-mono);
   letter-spacing: 0.06em;
@@ -6534,9 +6586,9 @@ function kb(n: number): string {
   gap: 6px;
 }
 .mods-page .d-meta .pill {
-  color: var(--m-cyan);
-  background: rgba(53, 224, 255, 0.1);
-  border-color: rgba(53, 224, 255, 0.28);
+  color: var(--m-gold);
+  background: rgba(255, 215, 94, 0.1);
+  border-color: rgba(255, 215, 94, 0.28);
   font-family: var(--m-mono);
   font-size: 9px;
 }
@@ -6557,7 +6609,7 @@ function kb(n: number): string {
   font-family: var(--m-mono);
 }
 .mods-page .d-meta2 .link {
-  color: var(--m-cyan);
+  color: var(--m-gold);
   font-size: 10px;
 }
 .mods-page .d-notes {
@@ -6565,7 +6617,7 @@ function kb(n: number): string {
   margin: 0;
   padding: 6px 8px;
   border-radius: 7px;
-  border-left: 2px solid rgba(255, 61, 139, 0.6);
+  border-left: 2px solid rgba(255, 159, 67, 0.6);
   background: rgba(255, 255, 255, 0.03);
   color: var(--m-text-2);
   font-size: 10.5px;
@@ -6578,7 +6630,7 @@ function kb(n: number): string {
   align-items: center;
   gap: 8px;
   padding: 7px 0;
-  border-bottom: 1px solid rgba(120, 170, 255, 0.08);
+  border-bottom: 1px solid rgba(255, 215, 94, 0.08);
   font-size: 11px;
 }
 .mods-page .d-row:last-of-type {
@@ -6626,7 +6678,7 @@ function kb(n: number): string {
   font-weight: 600;
 }
 .mods-page .tree-toggle:hover {
-  color: var(--m-cyan);
+  color: var(--m-gold);
 }
 .mods-page .tree-legend {
   border-color: rgba(255, 209, 102, 0.4);
@@ -6639,7 +6691,7 @@ function kb(n: number): string {
   height: 26px;
   border-radius: 7px;
   border-color: var(--m-line);
-  background: rgba(4, 8, 18, 0.6);
+  background: rgba(10, 8, 4, 0.6);
   color: var(--m-text);
   font-size: 10.5px;
 }
@@ -6648,7 +6700,7 @@ function kb(n: number): string {
   padding: 6px 8px;
   border-radius: 8px;
   border-color: var(--m-line);
-  background: rgba(4, 8, 18, 0.48);
+  background: rgba(10, 8, 4, 0.48);
   font-family: var(--m-mono);
   font-size: 9.5px;
   color: var(--m-text-2);
@@ -6661,7 +6713,7 @@ function kb(n: number): string {
   background: rgba(255, 255, 255, 0.04);
 }
 .mods-page .tree-row.hit {
-  background: rgba(53, 224, 255, 0.12);
+  background: rgba(255, 215, 94, 0.12);
 }
 .mods-page .tree-rel {
   color: var(--m-text-2);
@@ -6679,7 +6731,7 @@ function kb(n: number): string {
   padding: 0 8px;
   border-radius: 7px;
   border-color: var(--m-line);
-  background: rgba(4, 8, 18, 0.6);
+  background: rgba(10, 8, 4, 0.6);
   color: var(--m-text);
   font-size: 10.5px;
 }
@@ -6692,16 +6744,16 @@ function kb(n: number): string {
   font-size: 10px;
 }
 .mods-page .tag-pick.on {
-  border-color: rgba(53, 224, 255, 0.5);
-  background: rgba(53, 224, 255, 0.12);
-  color: var(--m-cyan);
+  border-color: rgba(255, 215, 94, 0.5);
+  background: rgba(255, 215, 94, 0.12);
+  color: var(--m-gold);
 }
 .mods-page .tag-input {
   height: 24px;
   padding: 0 8px;
   border-radius: 999px;
   border-color: var(--m-line);
-  background: rgba(4, 8, 18, 0.6);
+  background: rgba(10, 8, 4, 0.6);
   color: var(--m-text);
   font-size: 10px;
 }
@@ -6733,7 +6785,7 @@ function kb(n: number): string {
 }
 .mods-page .mini:hover:not(:disabled) {
   border-color: var(--m-line-2);
-  background: rgba(53, 224, 255, 0.09);
+  background: rgba(255, 215, 94, 0.09);
   color: #fff;
 }
 .mods-page .mini.danger {
@@ -6751,7 +6803,7 @@ function kb(n: number): string {
   margin-top: 0;
   padding: 10px 14px 12px;
   border-top: 1px solid var(--m-line);
-  background: rgba(8, 12, 24, 0.6);
+  background: rgba(12, 10, 6, 0.6);
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -6766,21 +6818,21 @@ function kb(n: number): string {
   border: none;
   border-radius: 10px;
   cursor: pointer;
-  color: #04070f;
+  color: #221a02;
   font-family: var(--ck-font);
   font-size: 12px;
   font-weight: 800;
   letter-spacing: 0.04em;
-  background: linear-gradient(92deg, #ff3d8b 0%, #c26bff 48%, #35e0ff 100%);
+  background: linear-gradient(92deg, var(--m-flare) 0%, #ff9f43 48%, var(--m-gold) 100%);
   background-size: 170% 100%;
-  box-shadow: 0 8px 22px rgba(255, 61, 139, 0.22), 0 0 18px rgba(53, 224, 255, 0.18);
+  box-shadow: 0 8px 22px rgba(255, 159, 67, 0.22), 0 0 18px rgba(255, 215, 94, 0.18);
   transition: transform var(--ck-dur) var(--ck-ease), box-shadow var(--ck-dur) var(--ck-ease),
     background-position 0.3s var(--ck-ease);
 }
 .d-cta:hover {
   background-position: 100% 0;
   transform: translateY(-1px);
-  box-shadow: 0 10px 26px rgba(255, 61, 139, 0.3), 0 0 24px rgba(53, 224, 255, 0.26);
+  box-shadow: 0 10px 26px rgba(255, 159, 67, 0.3), 0 0 24px rgba(255, 215, 94, 0.26);
 }
 .d-cta:active {
   transform: translateY(0);
@@ -6812,7 +6864,7 @@ function kb(n: number): string {
   margin-top: 0;
   padding: 10px 12px;
   border-top: 1px solid var(--m-line);
-  background: rgba(8, 12, 24, 0.45);
+  background: rgba(12, 10, 6, 0.45);
 }
 .mods-page .d-new .cat-input {
   width: 100%;
@@ -6823,19 +6875,19 @@ function kb(n: number): string {
   background: transparent;
 }
 .ctx-menu {
-  background: #10152b;
-  border: 1px solid rgba(120, 170, 255, 0.28);
+  background: #1c1810;
+  border: 1px solid rgba(255, 215, 94, 0.28);
   border-radius: 10px;
   box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
   padding: 5px;
 }
 .ctx-menu .ctx-item {
-  color: #a9b5d6;
+  color: #bdb49f;
   border-radius: 7px;
   font-size: 11px;
 }
 .ctx-menu .ctx-item:hover {
-  background: rgba(53, 224, 255, 0.1);
+  background: rgba(255, 215, 94, 0.1);
   color: #fff;
 }
 .ctx-menu .ctx-item.danger {
@@ -6845,15 +6897,15 @@ function kb(n: number): string {
   background: rgba(255, 107, 149, 0.14);
 }
 .ctx-menu .ctx-sep {
-  background: rgba(120, 170, 255, 0.14);
+  background: rgba(255, 215, 94, 0.14);
 }
 .ctx-menu .ctx-hint {
-  color: #6f7c9e;
+  color: #8f8873;
 }
 
 /* ---- 下载列表弹窗（暗色控制台风格，与 MOD 工作区一致） ---- */
 .dl-list {
-  --dl-line: rgba(120, 170, 255, 0.14);
+  --dl-line: rgba(255, 215, 94, 0.14);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -6861,17 +6913,17 @@ function kb(n: number): string {
   overflow-y: auto;
   padding: 10px;
   border-radius: 12px;
-  border: 1px solid rgba(120, 170, 255, 0.16);
-  background: linear-gradient(180deg, #0c1120 0%, #070910 100%);
-  color: #eef3ff;
+  border: 1px solid rgba(255, 215, 94, 0.16);
+  background: linear-gradient(180deg, #121008 0%, #0a0906 100%);
+  color: #f5f1e6;
 }
 .dl-empty {
   padding: 28px 16px;
   text-align: center;
-  color: #6f7c9e;
+  color: #8f8873;
 }
 .dl-empty-title {
-  color: #eef3ff;
+  color: #f5f1e6;
   font-size: 13px;
   font-weight: 600;
 }
@@ -6925,7 +6977,7 @@ function kb(n: number): string {
   white-space: nowrap;
   font-size: 12.5px;
   font-weight: 600;
-  color: #eef3ff;
+  color: #f5f1e6;
 }
 .dl-badge {
   flex: none;
@@ -6933,7 +6985,7 @@ function kb(n: number): string {
   border-radius: 999px;
   border: 1px solid transparent;
   background: rgba(255, 255, 255, 0.06);
-  color: #a9b5d6;
+  color: #bdb49f;
   font: 600 8.5px/1.5 var(--ck-mono);
 }
 .dl-badge.ok {
@@ -6951,13 +7003,13 @@ function kb(n: number): string {
   flex-wrap: wrap;
   gap: 8px;
   font-size: 10px;
-  color: #6f7c9e;
+  color: #8f8873;
 }
 .dl-meta .mono {
   font-family: var(--ck-mono);
 }
 .dl-gone {
-  color: #ffd166;
+  color: #ffd75e;
 }
 .dl-err {
   font-size: 10.5px;
@@ -6971,7 +7023,7 @@ function kb(n: number): string {
   white-space: nowrap;
   font-family: var(--ck-mono);
   font-size: 9.5px;
-  color: #6f7c9e;
+  color: #8f8873;
   user-select: text;
 }
 .dl-acts {
@@ -6984,18 +7036,18 @@ function kb(n: number): string {
   height: 24px;
   padding: 0 9px;
   border-radius: 7px;
-  border: 1px solid rgba(120, 170, 255, 0.18);
+  border: 1px solid rgba(255, 215, 94, 0.18);
   background: rgba(255, 255, 255, 0.04);
-  color: #a9b5d6;
+  color: #bdb49f;
   font-size: 10px;
   font-family: var(--ck-font);
   cursor: pointer;
   white-space: nowrap;
 }
 .dl-mini:hover:not(:disabled) {
-  border-color: rgba(120, 190, 255, 0.4);
+  border-color: rgba(255, 224, 130, 0.4);
   color: #fff;
-  background: rgba(53, 224, 255, 0.1);
+  background: rgba(255, 215, 94, 0.1);
 }
 .dl-mini:disabled {
   opacity: 0.4;
@@ -7003,8 +7055,8 @@ function kb(n: number): string {
 }
 .dl-mini.primary {
   border-color: transparent;
-  background: linear-gradient(92deg, #35e0ff, #6fb8ff);
-  color: #041019;
+  background: linear-gradient(92deg, var(--m-gold), #ffc061);
+  color: #221a02;
   font-weight: 800;
 }
 .dl-mini.danger {

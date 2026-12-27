@@ -44,14 +44,13 @@ const icon = computed(() => iconPaths(props.moduleId))
 
 <style scoped>
 .mid {
-  flex: none;
-  width: 196px;
-  min-height: 0;
+  width: 100%;
+  min-height: 100%;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   gap: 16px;
-  padding: 14px 10px 16px 24px;
+  padding: 20px 16px 18px;
 }
 .mid-main {
   display: flex;
@@ -120,7 +119,6 @@ const icon = computed(() => iconPaths(props.moduleId))
   flex-direction: column;
   align-items: stretch;
   gap: 10px;
-  padding-right: 4px;
 }
 .mid-primary {
   width: 100%;
@@ -166,23 +164,5 @@ const icon = computed(() => iconPaths(props.moduleId))
 .mid-gear svg {
   width: 15px;
   height: 15px;
-}
-@media (max-width: 1200px) {
-  .mid {
-    width: 172px;
-    padding-left: 18px;
-  }
-  .mid-tile {
-    width: 66px;
-    height: 66px;
-    border-radius: 17px;
-  }
-  .mid-tile svg {
-    width: 30px;
-    height: 30px;
-  }
-  .mid h1 {
-    font-size: 21px;
-  }
 }
 </style>

@@ -1,11 +1,11 @@
 <script setup lang="ts">
 /**
- * 壳根组件：窗口 chrome + 顶部模块 Dock + 模块身份栏 + 内容画布 + 右侧工具轨 + 全局浮层/热键。
+ * 壳根组件：窗口 chrome + 顶部模块 Dock + 可隐藏左侧栏 + 内容画布 + 右侧工具轨 + 全局浮层/热键。
  *
  * 2026-12-27 布局改版（参考游戏加速器式卡片工作台）：
  * - 模块切换从左侧 SideRail 改为顶部 Dock（工作台 / 模块 文字标签 + 模块图标条）；
- * - 首页为「左侧身份 + 右侧 Bento 卡片」；
- * - 模块页统一「左侧身份栏 + 右侧内容画布」，每个模块拥有自己的环境底色（moduleThemes.ts）。
+ * - 左侧栏（首页身份 / 模块身份）默认完全隐藏，鼠标移到左边缘才出现展开按钮，点击后抽屉展开；
+ * - 内容区全宽展示，每个模块拥有自己的环境底色（moduleThemes.ts）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -20,7 +20,7 @@ import {
 } from '@ck/kernel'
 import WindowChrome from './shell/WindowChrome.vue'
 import TopDock from './shell/TopDock.vue'
-import ModuleIdentity from './shell/ModuleIdentity.vue'
+import LeftSidebar from './shell/LeftSidebar.vue'
 import PalettePanel from './shell/PalettePanel.vue'
 import HelpOverlay from './shell/HelpOverlay.vue'
 import { paletteState } from './shell/paletteState'
@@ -176,11 +176,7 @@ onBeforeUnmount(() => {
     <TopDock />
 
     <div class="app-body" :class="{ 'module-mode': isModuleRoute }">
-      <ModuleIdentity
-        v-if="isModuleRoute"
-        :module-id="activeModule"
-        :count="statsMap[activeModule]?.count ?? null"
-      />
+      <LeftSidebar :count="activeModule ? statsMap[activeModule]?.count ?? null : null" />
 
       <main class="app-content" :class="{ 'is-home': !isModuleRoute }">
         <router-view />
@@ -346,10 +342,12 @@ body {
   display: flex;
 }
 .app-content {
+  position: relative;
+  z-index: 1;
   flex: 1;
   min-width: 0;
   min-height: 0;
-  padding: 8px 20px 22px 8px;
+  padding: 8px 20px 22px 22px;
   overflow: auto;
 }
 .app-content.is-home {
@@ -435,12 +433,6 @@ body {
   justify-content: flex-end !important;
 }
 .app-root .app-body.module-mode .mods-head .mh-left {
-  display: none;
-}
-.app-root .app-body.module-mode .gallery-page {
-  padding: 0 0 8px;
-}
-.app-root .app-body.module-mode .gallery-page .ck-page-header {
   display: none;
 }
 .app-root[data-module='settings'] .ck-page-header {

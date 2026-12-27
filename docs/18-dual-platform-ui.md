@@ -230,3 +230,33 @@ export function shortcut(kind: 'palette' | 'capture' | 'save' | 'undo' | 'redo' 
 - 弹窗 / 确认框（Teleport 到 body）在 `App.vue` 里单独重绑暗色令牌，避免浅色主题下弹窗与页面割裂
 - 设置页「外观」改为展示模块底色清单（原亮/暗主题与强调色选择器不再影响新壳，已移除）
 - 设计样张：`design/launcher-home-preview.html`、`design/launcher-module-preview.html`
+
+
+---
+
+## 8. 可隐藏左侧栏与 MOD 主题统一（v0.3.92）
+
+### 8.1 左侧栏改为边缘触发的抽屉（`shell/LeftSidebar.vue`）
+
+- 原先固定占位的 `ModuleIdentity` / 首页 `.home-id` 移除，内容区全宽展示；
+- 左边缘 14px 热区：鼠标移入才出现竖向「侧栏」展开按钮（`›`），移出即隐藏；
+- 点击后以悬浮抽屉展开（宽 236px、暗色玻璃 + 模块强调色柔光、右侧圆角与投影）：
+  - 首页 → 工作台身份（Logo、描述、在线模块数、上次停留、命令面板按钮、设置）；
+  - 模块页 → `ModuleIdentity`（图标瓦片、模块名、英文小标、描述、体量统计、返回工作台、设置）；
+  - 设置页 → `skinOf('settings')` 的身份内容；
+- 关闭方式：点遮罩、点抽屉右上角「‹」、按 Esc、切换路由均自动收起；抽屉不挤压内容区
+- 首页 Bento 网格现在占满内容区
+
+### 8.2 MOD 工作区配色与模块主题统一
+
+- `.mods-page` 不再固定青/粉霓虹，改为跟随模块强调色：`--m-gold: var(--m-accent, #ffd75e)`（当前 `moduleThemes.mods` = 夜之城橄榄金 `#ffd75e`），
+  辅助强调色 `--m-flare: #ff9f43`（暖橙），成功/警告/危险仍保留语义色；
+- 背景、面板、描边、文字、滚动条、遮罩网格、弹窗与下载列表颜色一并从冷蓝黑改为暖黑 + 金色调；
+- 全局 `--ck-*` 令牌在 `.mods-page` 内重绑为 `--ck-accent: var(--m-gold)`，所有沿用通用令牌的按钮、输入、树、标签自动跟随；
+- 如果以后在 `moduleThemes.ts` 改 MOD 管理的 `accent`，工作区主色会跟着变，无需改 `ModsPage.vue`。
+
+### 8.3 游戏切换入口与画廊页
+
+- MOD 页头部操作区新增「当前游戏 · 切换」按钮（`.game-switch`，金色描边），点击跳转 `/mods?stay=1` 回到游戏画廊；
+- 画廊页（`GalleryPage.vue`）移除被壳隐藏的通用 `PageHeader`，改为自有页头：`◆ MOD LIBRARY // GAME SELECT`、标题「切换游戏」、
+  游戏数量徽标与「返回当前游戏」按钮；卡片与底色统一为暖黑 + 橄榄金，与 MOD 工作区同风格。
