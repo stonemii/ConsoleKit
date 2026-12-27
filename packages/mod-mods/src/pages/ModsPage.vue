@@ -7,7 +7,7 @@
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ConfirmDialog, Modal, PageHeader, Skeleton } from '@ck/ui'
+import { ConfirmDialog, Modal, Skeleton } from '@ck/ui'
 import {
   deepLinkRegister,
   deepLinkStatus,
@@ -212,7 +212,7 @@ const scanResult = ref<{
 const rowsEl = ref<HTMLElement | null>(null)
 const scrollTop = ref(0)
 const viewH = ref(600)
-const ROW_H = 36
+const ROW_H = 54
 const V_THRESHOLD = 80
 const virtualOn = computed(() => filtered.value.length > V_THRESHOLD)
 const vStart = computed(() =>
@@ -1676,6 +1676,63 @@ function driftsClear() {
   drift.value = null
 }
 
+/** 批量启停进行中（「全部启用/停用」防重入） */
+const bulkBusy = ref(false)
+/** 当前筛选结果里还有没有未启用 / 已启用的，决定工具栏两个批量按钮是否可点 */
+const canEnableAll = computed(() => filtered.value.some((it) => !it.enabled))
+const canDisableAll = computed(() => filtered.value.some((it) => it.enabled))
+
+/** 「全部启用 / 全部停用」只作用在当前筛选（分类 / 搜索 / MOD 组）结果上，不碰别的 */
+async function setAllFiltered(enabled: boolean) {
+  if (bulkBusy.value) return
+  const ids = filtered.value.filter((it) => it.enabled !== enabled).map((it) => it.id)
+  if (!ids.length) return
+  bulkBusy.value = true
+  try {
+    const r = await store.bulkSetEnabled(ids, enabled)
+    if (!r.sync.synced) {
+      store.flash('error', `状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
+    } else {
+      const d = r.sync.detail
+      store.flash(
+        'info',
+        `已${enabled ? '启用' : '停用'} ${r.affected} 个 MOD${d ? `（+${d.added} / -${d.removed} 文件）` : ''}`,
+        {
+          label: '撤销',
+          run: async () => {
+            await store.bulkSetEnabled(ids, !enabled)
+            store.flash('info', `已撤销：这 ${r.affected} 个 MOD 恢复${enabled ? '停用' : '启用'}`)
+          },
+        }
+      )
+    }
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    bulkBusy.value = false
+  }
+}
+
+/** 列表 / 详情里的程序化封面：没有真实截图时按名字+ID 哈希出稳定色调，不是随机色 */
+const COVER_HUES = [190, 322, 44, 262, 152, 12, 222, 284]
+function coverStyle(it: { id: string; name: string }): Record<string, string> {
+  let h = 0
+  for (let i = 0; i < it.name.length; i++) h = (h * 31 + it.name.charCodeAt(i)) % 9973
+  for (let i = 0; i < it.id.length; i++) h = (h * 17 + it.id.charCodeAt(i)) % 9973
+  const hue = COVER_HUES[h % COVER_HUES.length]
+  return {
+    '--cv-h': String(hue),
+    '--cv-h2': String((hue + 42) % 360),
+  }
+}
+function coverMono(name: string): string {
+  const s = name.replace(/[\s\-_./[\]()（）:「」【】]+/g, '')
+  return (s.slice(0, 2) || '??').toUpperCase()
+}
+function categoryNameOf(it: { categoryId: string | null }): string {
+  return store.categories.find((c) => c.id === it.categoryId)?.name ?? '未分类'
+}
+
 function kb(n: number): string {
   if (!n) return '0'
   if (n < 1024) return `${Math.round(n)} B`
@@ -1686,20 +1743,35 @@ function kb(n: number): string {
 
 <template>
   <div class="mods-page">
-    <PageHeader
-      title="MOD 管理"
-      :count="`${store.counts.mods} 个 · 启用 ${store.counts.enabled} · ${store.settings?.gameName ?? ''}`"
-      back-label="画廊"
-      @back="router.push('/mods?stay=1')"
-    >
-      <template #actions>
+    <!-- 自定义页头：夜之城控制台风格（不用通用 PageHeader，避免暗色工作区里不一致） -->
+    <header class="mods-head">
+      <div class="mh-left">
+        <button class="mh-back" type="button" title="返回画廊" @click="router.push('/mods?stay=1')">
+          <span class="mh-back-arrow">‹</span> 画廊
+        </button>
+        <div class="mh-titles">
+          <div class="mh-eyebrow">
+            <span class="sig">◆</span> MOD LIBRARY
+            <span class="mh-slash">//</span>
+            <span class="mh-game">{{ store.settings?.gameName || 'GAME' }}</span>
+          </div>
+          <div class="mh-title-row">
+            <h1>MOD 管理</h1>
+            <span class="mh-count">
+              <b>{{ store.counts.mods }}</b> MODS
+              <span class="mh-count-sep">·</span> {{ store.counts.enabled }} 启用
+            </span>
+          </div>
+        </div>
+      </div>
+      <div class="mh-actions">
         <button class="btn ghost" type="button" @click="openCenter">部署中心</button>
         <button class="btn ghost" type="button" @click="openConflicts()">
           冲突
           <span v-if="conflicts?.pathLevel.total" class="badge-dot">{{ conflicts.pathLevel.total }}</span>
         </button>
         <button
-          class="btn ghost"
+          class="btn ghost install-btn"
           type="button"
           title="可一次选多个 zip / 7z；也可以直接把文件拖进窗口"
           @click="pickZips"
@@ -1757,11 +1829,12 @@ function kb(n: number): string {
             取消
           </button>
         </div>
-      </template>
-    </PageHeader>
+      </div>
+    </header>
 
     <!-- 状态条：路径与同盘判定（跨盘是硬链接的硬门槛） -->
     <div class="mods-bar" :class="{ warn: store.settings && !store.settings.gameDirExists }">
+      <span class="bar-tag">SYSTEM</span>
       <span class="dot" />
       <span class="bar-main">
         <b>{{ store.settings?.gameDir || '未设置游戏目录' }}</b>
@@ -1802,7 +1875,24 @@ function kb(n: number): string {
     <div v-else class="mods-split">
       <!-- 左：分类 -->
       <aside class="cat-pane">
-        <div class="pane-title">分类</div>
+        <div class="cat-stats">
+          <div class="pane-title">STATISTICS</div>
+          <div class="stat-grid">
+            <div class="stat">
+              <b>{{ store.counts.mods }}</b>
+              <span>总 MOD</span>
+            </div>
+            <div class="stat on">
+              <b>{{ store.counts.enabled }}</b>
+              <span>启用</span>
+            </div>
+            <div class="stat off">
+              <b>{{ Math.max(0, store.counts.mods - store.counts.enabled) }}</b>
+              <span>停用</span>
+            </div>
+          </div>
+        </div>
+        <div class="pane-title">CATEGORIES</div>
         <button class="cat-row" :class="{ on: activeCat === 'all' }" type="button" @click="activeCat = 'all'">
           <span>全部</span><span class="n">{{ store.items.length }}</span>
         </button>
@@ -1839,15 +1929,18 @@ function kb(n: number): string {
       <!-- 中：列表 -->
       <section class="list-pane">
         <div class="list-search">
-          <input
-            v-model="q"
-            type="search"
-            placeholder="搜索名字 / 作者 / 备注"
-            :title="`快捷键：↑↓ 选择 · 空格 启停 · Delete 卸载 · ${shortcut('selectAll')} 全选 · Esc 退出多选`"
-            spellcheck="false"
-          />
+          <label class="search-box">
+            <span class="search-ico" aria-hidden="true">⌕</span>
+            <input
+              v-model="q"
+              type="search"
+              placeholder="Search mods… 名字 / 作者 / 备注"
+              :title="`快捷键：↑↓ 选择 · 空格 启停 · Delete 卸载 · ${shortcut('selectAll')} 全选 · Esc 退出多选`"
+              spellcheck="false"
+            />
+          </label>
           <label class="sort-pick" title="只改变显示顺序，不影响谁覆盖谁（加载顺序是数据）">
-            <span>显示</span>
+            <span>SORT</span>
             <select :value="sortMode" @change="setSortMode(($event.target as HTMLSelectElement).value as SortMode)">
               <option value="priority">按优先级</option>
               <option value="name">名称 A→Z</option>
@@ -1856,6 +1949,35 @@ function kb(n: number): string {
               <option value="time-asc">最早安装优先</option>
             </select>
           </label>
+          <div class="search-actions">
+            <button
+              class="chip-btn"
+              type="button"
+              :disabled="bulkBusy || !canEnableAll"
+              :title="'启用当前筛选结果里的全部 MOD'"
+              @click="setAllFiltered(true)"
+            >
+              全部启用
+            </button>
+            <button
+              class="chip-btn"
+              type="button"
+              :disabled="bulkBusy || !canDisableAll"
+              title="停用当前筛选出的全部 MOD"
+              @click="setAllFiltered(false)"
+            >
+              全部停用
+            </button>
+            <button
+              class="chip-btn scan"
+              type="button"
+              :disabled="scanBusy"
+              title="重扫 MOD 库目录，找回孤儿目录 / 失效记录"
+              @click="runRescan(false)"
+            >
+              {{ scanBusy ? '扫描中…' : '扫描磁盘' }}
+            </button>
+          </div>
         </div>
 
         <!-- 非「按优先级」视图时，明确告诉用户拖动无效 -->
@@ -1921,14 +2043,14 @@ function kb(n: number): string {
 
         <div class="list-head">
           <span class="col-drag" title="按住拖动调整优先级">拖动</span>
+          <span class="col-cover" aria-hidden="true" />
+          <span class="col-name">MOD</span>
           <span
             class="col-pri"
             title="优先级：数字越小越先加载（先加载者胜）。可以填任意整数，也允许重复——相同则按名字排。它与「显示」排序无关。"
           >
             优先级
           </span>
-          <span class="col-name">MOD</span>
-          <span class="col-cat">分类</span>
           <span class="col-conf">冲突</span>
           <span class="col-up" title="更优先（数值 -）">上移</span>
           <span class="col-down" title="更靠后（数值 +）">下移</span>
@@ -2003,6 +2125,30 @@ function kb(n: number): string {
             >{{ picked.includes(it.id) ? '✓' : '' }}</span
           >
           <span v-else class="grip" title="按住拖动调整优先级（整行都可以拖）">⋮⋮</span>
+          <span class="col-cover">
+            <span class="cover" :style="coverStyle(it)" aria-hidden="true">
+              <span class="cover-mono">{{ coverMono(it.name) }}</span>
+            </span>
+          </span>
+          <span class="col-name">
+            <span class="nm-row">
+              <span class="nm">{{ it.name }}</span>
+              <span v-if="it.empty" class="tag-empty">空占位</span>
+              <span v-for="t in it.tags" :key="t.id" class="tag-chip">{{ t.name }}</span>
+              <span
+                v-if="it.overrideOut || it.overrideIn"
+                class="tag-chip rule"
+                :title="`覆盖规则：覆盖 ${it.overrideOut} 个 / 被 ${it.overrideIn} 个覆盖（右键可改）`"
+              >
+                ⇄{{ it.overrideOut }}/{{ it.overrideIn }}
+              </span>
+            </span>
+            <span class="meta-row">
+              <span v-if="it.version" class="ver">v{{ it.version }}</span>
+              <span v-if="it.author" class="author">{{ it.author }}</span>
+              <span class="cat-tag">{{ categoryNameOf(it) }}</span>
+            </span>
+          </span>
           <span class="col-pri">
             <input
               v-if="prioEditId === it.id"
@@ -2021,24 +2167,8 @@ function kb(n: number): string {
               :title="`优先级 ${it.priority}（越小越优先）—— 点一下可以直接改，任意整数`"
               @click.stop="startPrio(it)"
             >
-              {{ it.priority }}
+              #{{ it.priority }}
             </button>
-          </span>
-          <span class="col-name">
-            <span class="nm">{{ it.name }}</span>
-            <span v-if="it.empty" class="tag-empty">空占位</span>
-            <span v-if="it.version" class="ver">{{ it.version }}</span>
-            <span v-for="t in it.tags" :key="t.id" class="tag-chip">{{ t.name }}</span>
-            <span
-              v-if="it.overrideOut || it.overrideIn"
-              class="tag-chip rule"
-              :title="`覆盖规则：覆盖 ${it.overrideOut} 个 / 被 ${it.overrideIn} 个覆盖（右键可改）`"
-            >
-              ⇄{{ it.overrideOut }}/{{ it.overrideIn }}
-            </span>
-          </span>
-          <span class="col-cat">
-            {{ store.categories.find((c) => c.id === it.categoryId)?.name ?? '未分类' }}
           </span>
           <span class="col-conf">
             <button
@@ -2100,8 +2230,18 @@ function kb(n: number): string {
           <button class="mini" type="button" @click="exitSelMode">退出多选</button>
         </div>
         <template v-else-if="selected">
+          <div class="d-hero" :style="coverStyle(selected)" :class="{ off: !selected.enabled }">
+            <div class="d-hero-art" aria-hidden="true">
+              <span class="cover-mono">{{ coverMono(selected.name) }}</span>
+            </div>
+            <span class="d-hero-badge" :class="{ on: selected.enabled }">
+              {{ selected.enabled ? '已启用' : '已停用' }}
+            </span>
+            <span class="d-hero-cat">{{ categoryNameOf(selected) }}</span>
+          </div>
+          <div class="d-scroll">
           <div class="d-title">
-            {{ selected.name }}
+            <span class="d-name">{{ selected.name }}</span>
             <button class="mini" type="button" title="改版本/作者/来源/备注" @click="openEdit">
               编辑
             </button>
@@ -2265,24 +2405,55 @@ function kb(n: number): string {
               />
             </span>
           </div>
-
+          </div>
 
           <div class="d-foot">
             <button
-              v-if="selected.stagingDir"
-              class="mini wide"
+              v-if="selected.sourceUrl"
+              class="d-cta"
+              type="button"
+              title="在浏览器里打开来源页"
+              @click="openUrl(selected.sourceUrl)"
+            >
+              在 Nexus 查看 <span aria-hidden="true">↗</span>
+            </button>
+            <button
+              v-else-if="selected.stagingDir"
+              class="d-cta"
               type="button"
               title="在系统文件管理器中打开这个 MOD 的库目录"
               @click="openModDir(selected)"
             >
-              打开库目录
+              打开库目录 <span aria-hidden="true">↗</span>
             </button>
-            <button v-if="selected.empty" class="mini wide" type="button" @click="selected && remove(selected)">
-              删除
-            </button>
-            <button v-else class="mini wide danger" type="button" :disabled="busy === 'uninstall'" @click="askUninstall">
-              {{ busy === 'uninstall' ? '卸载中…' : '卸载' }}
-            </button>
+            <div class="d-foot-row">
+              <button
+                v-if="selected.sourceUrl && selected.stagingDir"
+                class="mini"
+                type="button"
+                title="在系统文件管理器中打开这个 MOD 的库目录"
+                @click="openModDir(selected)"
+              >
+                打开库目录
+              </button>
+              <button
+                v-if="selected.empty"
+                class="mini danger"
+                type="button"
+                @click="selected && remove(selected)"
+              >
+                删除
+              </button>
+              <button
+                v-else
+                class="mini danger"
+                type="button"
+                :disabled="busy === 'uninstall'"
+                @click="askUninstall"
+              >
+                {{ busy === 'uninstall' ? '卸载中…' : '卸载' }}
+              </button>
+            </div>
           </div>
         </template>
         <div v-else class="d-empty">
@@ -5035,5 +5206,1471 @@ function kb(n: number): string {
   margin: 0;
   font-size: 10px;
   color: var(--ck-on-surface-3);
+}
+
+/* ==========================================================================
+ * MOD 工作区视觉改造（v0.3.87）—— 夜之城控制台
+ * 独立暗色皮肤：只作用于 .mods-page 与其后代，不改全局令牌。
+ * 通过把 --ck-* 重绑为暗色霓虹，页面里既有的按钮/输入/树/弹层层控件自动跟随。
+ * ========================================================================== */
+.mods-page {
+  --m-bg: #070910;
+  --m-panel: rgba(13, 17, 31, 0.86);
+  --m-panel-2: rgba(20, 25, 44, 0.78);
+  --m-line: rgba(120, 170, 255, 0.14);
+  --m-line-2: rgba(120, 190, 255, 0.3);
+  --m-text: #eef3ff;
+  --m-text-2: #a9b5d6;
+  --m-text-3: #6f7c9e;
+  --m-cyan: #35e0ff;
+  --m-pink: #ff3d8b;
+  --m-amber: #ffd166;
+  --m-mint: #3df0a5;
+  --m-mono: ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'SF Mono', Consolas, monospace;
+
+  /* 局部重绑全局令牌：暗色 + 霓虹强调 */
+  --ck-panel: #111529;
+  --ck-panel-sunken: rgba(255, 255, 255, 0.045);
+  --ck-panel-hover: rgba(255, 255, 255, 0.08);
+  --ck-on-surface: var(--m-text);
+  --ck-on-surface-2: var(--m-text-2);
+  --ck-on-surface-3: var(--m-text-3);
+  --ck-line: var(--m-line);
+  --ck-line-strong: var(--m-line-2);
+  --ck-accent: var(--m-cyan);
+  --ck-accent-hover: #7cecff;
+  --ck-accent-soft: rgba(53, 224, 255, 0.12);
+  --ck-accent-contrast: #041019;
+  --ck-success: var(--m-mint);
+  --ck-warning: var(--m-amber);
+  --ck-danger: #ff6b95;
+  --ck-danger-soft: rgba(255, 107, 149, 0.14);
+  --ck-track: rgba(255, 255, 255, 0.1);
+  --ck-focus-ring: 0 0 0 2px rgba(53, 224, 255, 0.55);
+
+  position: relative;
+  isolation: isolate;
+  color-scheme: dark;
+  gap: 10px;
+  padding: 14px 16px 16px;
+  border-radius: 16px;
+  border: 1px solid rgba(120, 170, 255, 0.16);
+  background:
+    radial-gradient(120% 90% at 0% 0%, rgba(53, 224, 255, 0.1), transparent 55%),
+    radial-gradient(90% 80% at 100% 100%, rgba(255, 61, 139, 0.1), transparent 60%),
+    linear-gradient(180deg, #0b0f1d 0%, #070910 100%);
+  color: var(--m-text);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35), 0 18px 50px rgba(4, 6, 14, 0.4);
+}
+.mods-page::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(120, 180, 255, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(120, 180, 255, 0.04) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.8), transparent 85%);
+  -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.8), transparent 85%);
+  opacity: 0.6;
+}
+.mods-page ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.mods-page ::-webkit-scrollbar-track {
+  background: transparent;
+}
+.mods-page ::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, rgba(255, 61, 139, 0.55), rgba(53, 224, 255, 0.55));
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.mods-page ::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(180deg, rgba(255, 61, 139, 0.85), rgba(53, 224, 255, 0.85));
+  background-clip: padding-box;
+}
+
+/* ---- 自定义页头 ---- */
+.mods-page .mods-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex: none;
+  min-height: 54px;
+  padding: 2px 2px 0;
+}
+.mh-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.mh-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 28px;
+  padding: 0 10px 0 6px;
+  border-radius: 8px;
+  border: 1px solid var(--m-line);
+  background: rgba(10, 14, 28, 0.65);
+  color: var(--m-text-2);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color var(--ck-dur) var(--ck-ease), color var(--ck-dur) var(--ck-ease),
+    background var(--ck-dur) var(--ck-ease);
+}
+.mh-back:hover {
+  color: var(--m-cyan);
+  border-color: rgba(53, 224, 255, 0.45);
+  background: rgba(53, 224, 255, 0.08);
+}
+.mh-back-arrow {
+  font-size: 15px;
+  line-height: 1;
+}
+.mh-titles {
+  min-width: 0;
+}
+.mh-eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: 600 9.5px/1 var(--m-mono);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--m-cyan);
+  white-space: nowrap;
+  opacity: 0.92;
+}
+.mh-eyebrow .sig {
+  font-size: 7px;
+  color: var(--m-pink);
+  text-shadow: 0 0 8px var(--m-pink);
+}
+.mh-slash {
+  color: var(--m-text-3);
+}
+.mh-game {
+  color: var(--m-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+.mh-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-top: 4px;
+  min-width: 0;
+}
+.mh-title-row h1 {
+  margin: 0;
+  font-size: 25px;
+  line-height: 1.05;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  background: linear-gradient(92deg, #ffffff 0%, #b9f4ff 55%, #35e0ff 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 12px rgba(53, 224, 255, 0.25));
+  white-space: nowrap;
+}
+.mh-count {
+  font: 500 10px/1 var(--m-mono);
+  letter-spacing: 0.08em;
+  color: var(--m-text-3);
+  white-space: nowrap;
+}
+.mh-count b {
+  color: var(--m-amber);
+  font-weight: 700;
+  font-size: 12px;
+}
+.mh-count-sep {
+  margin: 0 3px;
+  color: var(--m-text-3);
+}
+.mh-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.mods-page .mh-actions .btn {
+  height: 31px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  background: rgba(10, 15, 30, 0.62);
+  border: 1px solid var(--m-line);
+  color: var(--m-text-2);
+}
+.mods-page .mh-actions .btn:hover:not(:disabled) {
+  color: #fff;
+  border-color: var(--m-line-2);
+  background: rgba(53, 224, 255, 0.09);
+}
+.mods-page .mh-actions .install-btn {
+  border-color: rgba(255, 61, 139, 0.45);
+  color: #ff9dc3;
+  background: rgba(255, 61, 139, 0.08);
+}
+.mods-page .mh-actions .install-btn:hover:not(:disabled) {
+  border-color: rgba(255, 61, 139, 0.8);
+  background: rgba(255, 61, 139, 0.18);
+  color: #fff;
+  box-shadow: 0 0 16px rgba(255, 61, 139, 0.22);
+}
+.mods-page .mh-actions .btn.primary {
+  border: none;
+  background: linear-gradient(92deg, #35e0ff 0%, #6fb8ff 100%);
+  color: #041019;
+  font-weight: 800;
+  box-shadow: 0 0 18px rgba(53, 224, 255, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+.mods-page .mh-actions .btn.primary:hover:not(:disabled) {
+  filter: brightness(1.07);
+  background: linear-gradient(92deg, #35e0ff 0%, #6fb8ff 100%);
+  color: #041019;
+  box-shadow: 0 0 24px rgba(53, 224, 255, 0.45);
+}
+.mods-page .mh-actions .btn.on {
+  border-color: rgba(53, 224, 255, 0.5);
+  color: var(--m-cyan);
+  background: rgba(53, 224, 255, 0.1);
+}
+.mods-page .more-menu {
+  background: #10152b;
+  border-color: rgba(120, 170, 255, 0.28);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+}
+.mods-page .more-menu .ctx-item {
+  color: var(--m-text-2);
+}
+.mods-page .more-menu .ctx-item:hover {
+  background: rgba(53, 224, 255, 0.1);
+  color: #fff;
+}
+
+/* ---- 系统状态条 ---- */
+.mods-page .mods-bar {
+  flex: none;
+  gap: 7px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--m-line);
+  background: rgba(8, 12, 24, 0.72);
+  font-family: var(--m-mono);
+  font-size: 10px;
+  letter-spacing: 0.01em;
+  color: var(--m-text-2);
+}
+.mods-page .mods-bar .bar-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(53, 224, 255, 0.35);
+  color: var(--m-cyan);
+  font-size: 8.5px;
+  letter-spacing: 0.14em;
+}
+.mods-page .mods-bar .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--m-mint);
+  box-shadow: 0 0 8px var(--m-mint);
+}
+.mods-page .mods-bar.warn {
+  border-color: rgba(255, 107, 149, 0.4);
+}
+.mods-page .mods-bar.warn .dot {
+  background: var(--ck-danger);
+  box-shadow: 0 0 8px var(--ck-danger);
+}
+.mods-page .bar-main b {
+  color: var(--m-text);
+  font-weight: 600;
+}
+.mods-page .deploy-state {
+  font-family: var(--m-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.03em;
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+.mods-page .drift-bar {
+  flex: none;
+  padding: 7px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 209, 102, 0.28);
+  background: rgba(255, 209, 102, 0.08);
+  color: #ffe2a0;
+  font-size: 10.5px;
+}
+.mods-page .deploy-bar {
+  background: rgba(255, 255, 255, 0.08);
+}
+.mods-page .deploy-fill {
+  background: linear-gradient(90deg, var(--m-pink), var(--m-cyan));
+  box-shadow: 0 0 10px rgba(53, 224, 255, 0.45);
+}
+
+/* ---- 三栏骨架 ---- */
+.mods-page .mods-split {
+  grid-template-columns: 196px minmax(0, 1fr) 308px;
+  gap: 10px;
+}
+.mods-page .cat-pane,
+.mods-page .list-pane,
+.mods-page .detail-pane {
+  border: 1px solid var(--m-line);
+  border-radius: 12px;
+  background: var(--m-panel);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 10px 30px rgba(0, 0, 0, 0.22);
+}
+
+/* ---- 左：统计 + 分类 ---- */
+.mods-page .cat-pane {
+  padding: 12px 10px;
+  gap: 2px;
+  overflow-y: auto;
+}
+.mods-page .pane-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 8px;
+  font: 600 9px/1 var(--m-mono);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--m-text-3);
+}
+.mods-page .pane-title::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 1px;
+  background: var(--m-cyan);
+  box-shadow: 0 0 8px var(--m-cyan);
+}
+.cat-stats {
+  padding: 2px 2px 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--m-line);
+}
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 0 4px;
+}
+.stat {
+  padding: 8px 4px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--m-line);
+  background: rgba(255, 255, 255, 0.035);
+  text-align: center;
+}
+.stat b {
+  display: block;
+  font: 700 16px/1.1 var(--m-mono);
+  color: var(--m-text);
+}
+.stat span {
+  display: block;
+  margin-top: 3px;
+  font-size: 9px;
+  color: var(--m-text-3);
+  letter-spacing: 0.04em;
+}
+.stat.on b {
+  color: var(--m-mint);
+  text-shadow: 0 0 12px rgba(61, 240, 165, 0.45);
+}
+.stat.off b {
+  color: var(--m-text-3);
+}
+.mods-page .cat-row {
+  position: relative;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  color: var(--m-text-2);
+  font-size: 12px;
+  transition: background var(--ck-dur) var(--ck-ease), color var(--ck-dur) var(--ck-ease),
+    border-color var(--ck-dur) var(--ck-ease);
+}
+.mods-page .cat-row:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--m-text);
+}
+.mods-page .cat-row.on {
+  background: linear-gradient(90deg, rgba(53, 224, 255, 0.17), rgba(53, 224, 255, 0.03));
+  border-color: rgba(53, 224, 255, 0.38);
+  color: #bdf5ff;
+}
+.mods-page .cat-row.on::before {
+  content: '';
+  position: absolute;
+  left: -1px;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--m-cyan);
+  box-shadow: 0 0 10px var(--m-cyan);
+}
+.mods-page .cat-row .n {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.055);
+  font: 600 9.5px/1.4 var(--m-mono);
+  color: var(--m-text-3);
+}
+.mods-page .cat-row.on .n {
+  color: var(--m-cyan);
+  background: rgba(53, 224, 255, 0.12);
+}
+.mods-page .cat-input {
+  height: 28px;
+  border-radius: 8px;
+  border-color: var(--m-line);
+  background: rgba(4, 8, 18, 0.6);
+  color: var(--m-text);
+  font-size: 11px;
+}
+.mods-page .cat-input::placeholder {
+  color: var(--m-text-3);
+}
+.mods-page .cat-input:focus {
+  border-color: var(--m-cyan);
+  box-shadow: 0 0 0 2px rgba(53, 224, 255, 0.16);
+}
+
+/* ---- 中：工具栏 ---- */
+.mods-page .list-pane {
+  position: relative;
+}
+.mods-page .list-search {
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px;
+  border-bottom: 1px solid var(--m-line);
+  background: rgba(8, 12, 24, 0.35);
+}
+.search-box {
+  flex: 1 1 190px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--m-line);
+  background: rgba(4, 8, 18, 0.62);
+  transition: border-color var(--ck-dur) var(--ck-ease), box-shadow var(--ck-dur) var(--ck-ease);
+}
+.search-box:focus-within {
+  border-color: var(--m-cyan);
+  box-shadow: 0 0 0 2px rgba(53, 224, 255, 0.15), 0 0 22px rgba(53, 224, 255, 0.1);
+}
+.search-ico {
+  flex: none;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--m-cyan);
+  opacity: 0.85;
+}
+.mods-page .search-box input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--m-text);
+  font-size: 12px;
+  outline: none;
+}
+.mods-page .search-box input::placeholder {
+  color: var(--m-text-3);
+}
+.mods-page .search-box input::-webkit-search-cancel-button {
+  filter: invert(0.7);
+}
+.mods-page .sort-pick {
+  gap: 6px;
+  font-size: 10px;
+}
+.mods-page .sort-pick > span {
+  font: 600 8.5px/1 var(--m-mono);
+  letter-spacing: 0.14em;
+  color: var(--m-text-3);
+}
+.mods-page .sort-pick select {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 9px;
+  border-color: var(--m-line);
+  background: rgba(4, 8, 18, 0.62);
+  color: var(--m-text-2);
+  font-size: 11px;
+}
+.search-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.chip-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--m-line);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--m-text-2);
+  font-size: 11px;
+  font-family: var(--ck-font);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--ck-dur) var(--ck-ease), border-color var(--ck-dur) var(--ck-ease),
+    color var(--ck-dur) var(--ck-ease), box-shadow var(--ck-dur) var(--ck-ease);
+}
+.chip-btn:hover:not(:disabled) {
+  color: #fff;
+  border-color: var(--m-line-2);
+  background: rgba(53, 224, 255, 0.09);
+}
+.chip-btn:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
+.chip-btn.scan {
+  border-color: transparent;
+  background: linear-gradient(92deg, #35e0ff, #6fd0ff);
+  color: #041019;
+  font-weight: 800;
+  box-shadow: 0 0 14px rgba(53, 224, 255, 0.26);
+}
+.chip-btn.scan:hover:not(:disabled) {
+  filter: brightness(1.06);
+  color: #041019;
+  background: linear-gradient(92deg, #35e0ff, #6fd0ff);
+  box-shadow: 0 0 20px rgba(53, 224, 255, 0.4);
+}
+
+/* 视角提示 / MOD组筛选 / 多选批量条 */
+.mods-page .view-note {
+  flex: none;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--m-line);
+  background: rgba(255, 209, 102, 0.06);
+  color: #d9c789;
+  font-size: 10px;
+}
+.mods-page .view-note .link {
+  color: var(--m-amber);
+}
+.mods-page .tag-bar {
+  flex: none;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--m-line);
+}
+.mods-page .tag-bar-label {
+  font: 600 8.5px/1 var(--m-mono);
+  letter-spacing: 0.14em;
+  color: var(--m-text-3);
+  margin-right: 2px;
+}
+.mods-page .group {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--m-line);
+}
+.mods-page .group.on {
+  border-color: rgba(53, 224, 255, 0.5);
+  background: rgba(53, 224, 255, 0.1);
+}
+.mods-page .group-name {
+  color: var(--m-text-2);
+}
+.mods-page .tag-count {
+  font-family: var(--m-mono);
+  font-size: 9px;
+  color: var(--m-text-3);
+}
+.mods-page .bulk-bar {
+  flex: none;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--m-line);
+  background: linear-gradient(90deg, rgba(255, 61, 139, 0.12), rgba(53, 224, 255, 0.07));
+}
+.mods-page .bulk-count {
+  color: #ffb1cf;
+  font-weight: 600;
+}
+
+/* ---- 中：表头与行（封面 + 双行元数据） ---- */
+.mods-page .list-head,
+.mods-page .row {
+  display: grid;
+  grid-template-columns: 24px 42px minmax(0, 1fr) 50px 102px 24px 24px 40px;
+  align-items: center;
+  column-gap: 8px;
+}
+.mods-page .list-head {
+  flex: none;
+  height: 28px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--m-line);
+  background: rgba(8, 12, 24, 0.5);
+  font: 600 8.5px/1 var(--m-mono);
+  letter-spacing: 0.14em;
+  color: var(--m-text-3);
+}
+.mods-page .list-head > span {
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mods-page .list-head .col-name {
+  text-align: left;
+  padding-left: 2px;
+}
+.mods-page .rows-scroll {
+  padding: 6px 0 8px;
+}
+.mods-page .row {
+  position: relative;
+  height: 50px;
+  width: calc(100% - 16px);
+  margin: 2px 8px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.018);
+  color: var(--m-text);
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--ck-dur) var(--ck-ease), border-color var(--ck-dur) var(--ck-ease),
+    box-shadow var(--ck-dur) var(--ck-ease);
+}
+.mods-page .row:hover {
+  background: rgba(53, 224, 255, 0.055);
+  border-color: rgba(53, 224, 255, 0.16);
+}
+.mods-page .row.on {
+  background: linear-gradient(90deg, rgba(255, 61, 139, 0.17) 0%, rgba(255, 61, 139, 0.05) 40%, rgba(53, 224, 255, 0.05) 100%);
+  border-color: rgba(255, 61, 139, 0.55);
+  box-shadow: inset 3px 0 0 var(--m-pink), 0 0 18px rgba(255, 61, 139, 0.12);
+}
+.mods-page .row.off {
+  opacity: 1;
+}
+.mods-page .row.off .cover {
+  filter: saturate(0.18) brightness(0.62);
+  opacity: 0.72;
+}
+.mods-page .row.off .nm {
+  color: var(--m-text-2);
+}
+.mods-page .row.off .switch {
+  background: rgba(255, 255, 255, 0.09);
+}
+.mods-page .row.picked {
+  border-color: rgba(53, 224, 255, 0.45);
+  background: rgba(53, 224, 255, 0.08);
+  box-shadow: inset 2px 0 0 var(--m-cyan);
+}
+.mods-page .row.dragging {
+  opacity: 0.5;
+}
+.mods-page .row.drop-before {
+  box-shadow: inset 0 2px 0 var(--m-cyan);
+}
+.mods-page .row.drop-after {
+  box-shadow: inset 0 -2px 0 var(--m-cyan);
+}
+.mods-page .row:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--m-cyan), 0 0 0 2px rgba(53, 224, 255, 0.25);
+  outline: none;
+}
+.mods-page .grip {
+  color: var(--m-text-3);
+  font-size: 10px;
+  letter-spacing: -1px;
+  opacity: 0.6;
+}
+.mods-page .row:hover .grip {
+  opacity: 1;
+  color: var(--m-text-2);
+}
+.mods-page .pick {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  border: 1px solid var(--m-line-2);
+  color: #041019;
+  font-size: 10px;
+  font-weight: 800;
+}
+.mods-page .pick.on {
+  background: var(--m-cyan);
+  border-color: var(--m-cyan);
+  box-shadow: 0 0 10px rgba(53, 224, 255, 0.4);
+}
+.mods-page .col-cover {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.cover {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid hsl(var(--cv-h) 90% 66% / 0.38);
+  background:
+    radial-gradient(120% 120% at 15% 0%, hsl(var(--cv-h) 95% 62% / 0.55), transparent 55%),
+    linear-gradient(140deg, hsl(var(--cv-h) 72% 24%), hsl(var(--cv-h2) 78% 10%));
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+}
+.cover::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.16) 0 1px, transparent 1px 3px);
+  opacity: 0.4;
+  mix-blend-mode: overlay;
+  pointer-events: none;
+}
+.cover-mono {
+  position: relative;
+  z-index: 1;
+  font: 800 13px/1 var(--m-mono);
+  letter-spacing: 0.02em;
+  color: #fff;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55), 0 0 12px hsl(var(--cv-h) 95% 70% / 0.45);
+  user-select: none;
+}
+.mods-page .col-name {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+}
+.nm-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+.mods-page .nm {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--m-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mods-page .row.on .nm {
+  color: #fff;
+}
+.meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--m-text-3);
+}
+.mods-page .meta-row .ver {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(53, 224, 255, 0.08);
+  color: var(--m-cyan);
+  font: 600 9px/1.5 var(--m-mono);
+}
+.mods-page .meta-row .author {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--m-text-2);
+}
+.mods-page .meta-row .cat-tag {
+  flex: none;
+  padding: 0 6px;
+  height: 15px;
+  line-height: 15px;
+  border-radius: 999px;
+  border: 1px solid var(--m-line);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--m-text-2);
+  font-size: 9px;
+}
+.mods-page .tag-chip {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(155, 123, 255, 0.14);
+  color: #c9b8ff;
+  font-size: 9px;
+}
+.mods-page .tag-chip.rule {
+  background: rgba(255, 209, 102, 0.1);
+  color: var(--m-amber);
+}
+.mods-page .tag-empty {
+  padding: 1px 5px;
+  border-color: var(--m-line-2);
+  color: var(--m-text-3);
+}
+.mods-page .col-pri {
+  justify-self: center;
+  text-align: center;
+}
+.mods-page .prio-btn {
+  height: 22px;
+  min-width: 36px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--m-text-2);
+  font: 600 10px/1 var(--m-mono);
+}
+.mods-page .prio-btn:hover {
+  border-color: rgba(53, 224, 255, 0.42);
+  color: var(--m-cyan);
+  background: rgba(53, 224, 255, 0.08);
+}
+.mods-page .prio-input {
+  width: 46px;
+  height: 22px;
+  padding: 0 4px;
+  font: 600 10px/1 var(--m-mono);
+  border-radius: 6px;
+  border-color: rgba(53, 224, 255, 0.5);
+  background: rgba(4, 8, 18, 0.8);
+  color: var(--m-cyan);
+}
+.mods-page .col-conf {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  overflow: hidden;
+}
+.mods-page .conf-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.mods-page .col-conf .pill {
+  padding: 1px 5px;
+  font: 600 8.5px/1.45 var(--m-mono);
+}
+.mods-page .pill {
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--m-text-2);
+  font-size: 9.5px;
+  padding: 2px 6px;
+  border-radius: 999px;
+}
+.mods-page .col-conf .pill.warn,
+.mods-page .pill.warn {
+  background: rgba(255, 209, 102, 0.11);
+  border-color: rgba(255, 209, 102, 0.24);
+  color: var(--m-amber);
+}
+.mods-page .col-conf .pill.danger,
+.mods-page .pill.danger {
+  background: rgba(255, 107, 149, 0.12);
+  border-color: rgba(255, 107, 149, 0.3);
+  color: #ff8aac;
+}
+.mods-page .col-up,
+.mods-page .col-down,
+.mods-page .col-on {
+  justify-self: center;
+}
+.mods-page .col-up .mini,
+.mods-page .col-down .mini {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--m-text-2);
+  opacity: 0;
+  transition: opacity var(--ck-dur) var(--ck-ease), background var(--ck-dur) var(--ck-ease);
+}
+.mods-page .row:hover .col-up .mini,
+.mods-page .row:hover .col-down .mini,
+.mods-page .row.on .col-up .mini,
+.mods-page .row.on .col-down .mini,
+.mods-page .col-up .mini:focus-visible,
+.mods-page .col-down .mini:focus-visible {
+  opacity: 1;
+}
+.mods-page .col-up .mini:hover,
+.mods-page .col-down .mini:hover {
+  background: rgba(53, 224, 255, 0.12);
+  border-color: rgba(53, 224, 255, 0.35);
+  color: var(--m-cyan);
+}
+
+/* 开关：青色霓虹（列表与详情共用这套尺寸，sm 变体保持更小） */
+.mods-page .switch {
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.12);
+  transition: background var(--ck-dur) var(--ck-ease), border-color var(--ck-dur) var(--ck-ease),
+    box-shadow var(--ck-dur) var(--ck-ease);
+}
+.mods-page .switch::after {
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  background: #c9d2ea;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  transition: transform var(--ck-dur) var(--ck-ease), background var(--ck-dur) var(--ck-ease);
+}
+.mods-page .switch.on {
+  border-color: rgba(53, 224, 255, 0.55);
+  background: linear-gradient(90deg, #1fc2e0, #35e0ff);
+  box-shadow: 0 0 14px rgba(53, 224, 255, 0.45), inset 0 0 4px rgba(255, 255, 255, 0.35);
+}
+.mods-page .switch.on::after {
+  transform: translateX(15px);
+  background: #fff;
+}
+.mods-page .switch.sm {
+  width: 24px;
+  height: 14px;
+}
+.mods-page .switch.sm::after {
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+}
+.mods-page .switch.sm.on::after {
+  transform: translateX(10px);
+}
+
+/* 空态 / 搜索空态 */
+.mods-page .empty {
+  padding: 34px 18px;
+  color: var(--m-text-2);
+  font-size: 12px;
+  line-height: 1.8;
+}
+.mods-page .empty-sub {
+  color: var(--m-text-3);
+  font-size: 11px;
+}
+
+/* ---- 右：详情面板（封面 hero + 分区 + 渐变 CTA） ---- */
+.mods-page .detail-pane {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.d-hero {
+  position: relative;
+  flex: none;
+  height: 126px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-bottom: 1px solid var(--m-line);
+  background:
+    radial-gradient(110% 130% at 18% 0%, hsl(var(--cv-h) 92% 58% / 0.55), transparent 58%),
+    radial-gradient(90% 100% at 100% 100%, hsl(var(--cv-h2) 88% 52% / 0.42), transparent 62%),
+    linear-gradient(150deg, hsl(var(--cv-h) 65% 20%), #070a14 78%);
+}
+.d-hero::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.18) 0 1px, transparent 1px 4px),
+    linear-gradient(180deg, transparent 45%, rgba(7, 9, 16, 0.82) 100%);
+  opacity: 0.55;
+  pointer-events: none;
+}
+.d-hero::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(105deg, transparent 35%, rgba(255, 255, 255, 0.14) 48%, transparent 60%);
+  pointer-events: none;
+}
+.d-hero.off {
+  filter: saturate(0.45) brightness(0.82);
+}
+.d-hero-art {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 78px;
+  height: 78px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: linear-gradient(145deg, hsl(var(--cv-h) 80% 26% / 0.7), hsl(var(--cv-h2) 85% 10% / 0.75));
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+.d-hero-art .cover-mono {
+  font-size: 28px;
+  letter-spacing: 0.04em;
+}
+.d-hero-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 2;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(4, 8, 18, 0.62);
+  color: var(--m-text-2);
+  font: 700 8.5px/1.2 var(--m-mono);
+  letter-spacing: 0.12em;
+}
+.d-hero-badge.on {
+  border-color: rgba(61, 240, 165, 0.45);
+  color: var(--m-mint);
+  box-shadow: 0 0 12px rgba(61, 240, 165, 0.25);
+}
+.d-hero-cat {
+  position: absolute;
+  right: 10px;
+  bottom: 9px;
+  z-index: 2;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--m-line);
+  background: rgba(4, 8, 18, 0.55);
+  color: var(--m-text-2);
+  font: 600 8.5px/1.4 var(--m-mono);
+  letter-spacing: 0.06em;
+}
+.d-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px 14px;
+}
+.d-scroll > * {
+  flex: none;
+}
+.mods-page .d-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 14.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  color: #fff;
+  user-select: text;
+}
+.mods-page .d-name {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+.mods-page .d-title .mini {
+  margin-left: auto;
+  flex: none;
+}
+.mods-page .d-meta {
+  gap: 6px;
+}
+.mods-page .d-meta .pill {
+  color: var(--m-cyan);
+  background: rgba(53, 224, 255, 0.1);
+  border-color: rgba(53, 224, 255, 0.28);
+  font-family: var(--m-mono);
+  font-size: 9px;
+}
+.mods-page .d-meta2 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 9px;
+  border: 1px solid var(--m-line);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 10px;
+}
+.mods-page .d-meta2 .pill {
+  background: rgba(255, 209, 102, 0.1);
+  color: var(--m-amber);
+  font-family: var(--m-mono);
+}
+.mods-page .d-meta2 .link {
+  color: var(--m-cyan);
+  font-size: 10px;
+}
+.mods-page .d-notes {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border-left: 2px solid rgba(255, 61, 139, 0.6);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--m-text-2);
+  font-size: 10.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+.mods-page .d-row {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 7px 0;
+  border-bottom: 1px solid rgba(120, 170, 255, 0.08);
+  font-size: 11px;
+}
+.mods-page .d-row:last-of-type {
+  border-bottom: none;
+}
+.mods-page .d-row.vtop {
+  align-items: start;
+}
+.mods-page .d-row .k {
+  width: auto;
+  flex: none;
+  padding-top: 2px;
+  font: 600 8.5px/1.5 var(--m-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--m-text-3);
+}
+.mods-page .d-row .v {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--m-text);
+}
+.mods-page .d-row .v.wrap {
+  gap: 5px;
+}
+.mods-page .d-row .muted {
+  font-size: 10px;
+}
+.mods-page .d-hint {
+  margin: 0;
+  color: var(--m-text-3);
+  font-size: 10px;
+  line-height: 1.65;
+}
+.mods-page .d-tree-head {
+  margin: 2px 0 4px;
+  gap: 5px;
+}
+.mods-page .tree-toggle {
+  color: var(--m-text-2);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.mods-page .tree-toggle:hover {
+  color: var(--m-cyan);
+}
+.mods-page .tree-legend {
+  border-color: rgba(255, 209, 102, 0.4);
+  color: var(--m-amber);
+  font-family: var(--m-mono);
+  font-size: 8.5px;
+  padding: 1px 6px;
+}
+.mods-page .tree-q {
+  height: 26px;
+  border-radius: 7px;
+  border-color: var(--m-line);
+  background: rgba(4, 8, 18, 0.6);
+  color: var(--m-text);
+  font-size: 10.5px;
+}
+.mods-page .tree {
+  gap: 1px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border-color: var(--m-line);
+  background: rgba(4, 8, 18, 0.48);
+  font-family: var(--m-mono);
+  font-size: 9.5px;
+  color: var(--m-text-2);
+}
+.mods-page .tree-row {
+  padding: 1px 2px;
+  border-radius: 4px;
+}
+.mods-page .tree-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+.mods-page .tree-row.hit {
+  background: rgba(53, 224, 255, 0.12);
+}
+.mods-page .tree-rel {
+  color: var(--m-text-2);
+}
+.mods-page .tree-size {
+  color: var(--m-text-3);
+}
+.mods-page .tree-legend-line,
+.mods-page .tree-more {
+  color: var(--m-text-3);
+  font-size: 9.5px;
+}
+.mods-page .d-select {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border-color: var(--m-line);
+  background: rgba(4, 8, 18, 0.6);
+  color: var(--m-text);
+  font-size: 10.5px;
+}
+.mods-page .tag-pick {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--m-line);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--m-text-2);
+  font-size: 10px;
+}
+.mods-page .tag-pick.on {
+  border-color: rgba(53, 224, 255, 0.5);
+  background: rgba(53, 224, 255, 0.12);
+  color: var(--m-cyan);
+}
+.mods-page .tag-input {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border-color: var(--m-line);
+  background: rgba(4, 8, 18, 0.6);
+  color: var(--m-text);
+  font-size: 10px;
+}
+.mods-page .req-pill {
+  background: rgba(255, 255, 255, 0.045);
+  border-color: var(--m-line);
+  color: var(--m-text-2);
+  font-size: 9.5px;
+  padding: 2px 7px;
+}
+.mods-page .req-pill.warn {
+  background: rgba(255, 209, 102, 0.1);
+  border-color: rgba(255, 209, 102, 0.28);
+  color: var(--m-amber);
+}
+.mods-page .req-pill.danger {
+  background: rgba(255, 107, 149, 0.12);
+  border-color: rgba(255, 107, 149, 0.3);
+  color: #ff8aac;
+}
+.mods-page .mini {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border-color: var(--m-line);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--m-text-2);
+  font-size: 10px;
+}
+.mods-page .mini:hover:not(:disabled) {
+  border-color: var(--m-line-2);
+  background: rgba(53, 224, 255, 0.09);
+  color: #fff;
+}
+.mods-page .mini.danger {
+  color: #ff8aac;
+  border-color: rgba(255, 107, 149, 0.3);
+  background: rgba(255, 107, 149, 0.08);
+}
+.mods-page .mini.danger:hover:not(:disabled) {
+  background: rgba(255, 107, 149, 0.18);
+  color: #fff;
+  border-color: rgba(255, 107, 149, 0.55);
+}
+.mods-page .d-foot {
+  flex: none;
+  margin-top: 0;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--m-line);
+  background: rgba(8, 12, 24, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.d-cta {
+  width: 100%;
+  height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: none;
+  border-radius: 10px;
+  cursor: pointer;
+  color: #04070f;
+  font-family: var(--ck-font);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  background: linear-gradient(92deg, #ff3d8b 0%, #c26bff 48%, #35e0ff 100%);
+  background-size: 170% 100%;
+  box-shadow: 0 8px 22px rgba(255, 61, 139, 0.22), 0 0 18px rgba(53, 224, 255, 0.18);
+  transition: transform var(--ck-dur) var(--ck-ease), box-shadow var(--ck-dur) var(--ck-ease),
+    background-position 0.3s var(--ck-ease);
+}
+.d-cta:hover {
+  background-position: 100% 0;
+  transform: translateY(-1px);
+  box-shadow: 0 10px 26px rgba(255, 61, 139, 0.3), 0 0 24px rgba(53, 224, 255, 0.26);
+}
+.d-cta:active {
+  transform: translateY(0);
+}
+.d-foot-row {
+  display: flex;
+  gap: 6px;
+}
+.d-foot-row .mini {
+  flex: 1;
+  height: 28px;
+}
+.mods-page .d-pick,
+.mods-page .d-empty {
+  padding: 24px 16px;
+}
+.mods-page .d-empty-title {
+  color: var(--m-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+.mods-page .d-empty-sub {
+  color: var(--m-text-3);
+  font-size: 10.5px;
+  line-height: 1.7;
+}
+.mods-page .d-new {
+  flex: none;
+  margin-top: 0;
+  padding: 10px 12px;
+  border-top: 1px solid var(--m-line);
+  background: rgba(8, 12, 24, 0.45);
+}
+.mods-page .d-new .cat-input {
+  width: 100%;
+}
+
+/* 右键菜单（Teleport 到 body，拿不到 .mods-page 的局部令牌，这里写死暗色） */
+.ctx-scrim {
+  background: transparent;
+}
+.ctx-menu {
+  background: #10152b;
+  border: 1px solid rgba(120, 170, 255, 0.28);
+  border-radius: 10px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
+  padding: 5px;
+}
+.ctx-menu .ctx-item {
+  color: #a9b5d6;
+  border-radius: 7px;
+  font-size: 11px;
+}
+.ctx-menu .ctx-item:hover {
+  background: rgba(53, 224, 255, 0.1);
+  color: #fff;
+}
+.ctx-menu .ctx-item.danger {
+  color: #ff8aac;
+}
+.ctx-menu .ctx-item.danger:hover {
+  background: rgba(255, 107, 149, 0.14);
+}
+.ctx-menu .ctx-sep {
+  background: rgba(120, 170, 255, 0.14);
+}
+.ctx-menu .ctx-hint {
+  color: #6f7c9e;
+}
+
+/* 窄窗口收敛列宽，保证列表主列仍有空间 */
+@media (max-width: 1400px) {
+  .mods-page .mods-split {
+    grid-template-columns: 184px minmax(0, 1fr) 292px;
+  }
+}
+@media (max-width: 1200px) {
+  .mods-page .mods-split {
+    grid-template-columns: 170px minmax(0, 1fr) 268px;
+  }
+  .mods-page .list-head,
+  .mods-page .row {
+    grid-template-columns: 22px 38px minmax(0, 1fr) 44px 84px 22px 22px 36px;
+    column-gap: 6px;
+  }
+  .mods-page .mh-count {
+    display: none;
+  }
+}
+@media (max-width: 1040px) {
+  .mods-page .list-head,
+  .mods-page .row {
+    grid-template-columns: 22px 38px minmax(0, 1fr) 44px 22px 22px 36px;
+  }
+  .mods-page .list-head .col-conf,
+  .mods-page .row .col-conf {
+    display: none;
+  }
 }
 </style>
