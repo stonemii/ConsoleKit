@@ -423,6 +423,18 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
     Firefox 有独立处理器设置（`设置 → 文件和应用 → nxm`），会覆盖系统默认，需单独改
   - macOS 不支持运行时注册，必须用 Release 的 `universal.dmg` 装进 `/Applications`
 
+### 页面没有「Mod Manager Download」按钮时（v0.3.86）
+
+按钮由 N 网按文件开关决定（游戏是否接入 + 作者是否允许），与本机装了什么管理器、浏览器是否关联无关；
+但作者关闭只能隐藏按钮，**服务端仍接受 `nmm=1` 参数**（实测在手动下载链接后补 `&nmm=1` 照常唤起 `nxm://`）。
+
+- 「从 N 网下载」对话框现在除 `nxm://` 外也接受 nexusmods.com 的 MOD / 文件页链接（可省略协议与 `www`）：
+  `packages/mod-mods/src/nexusUrl.ts` 的 `toNmmDownloadEntry()` 规范化为
+  `https://www.nexusmods.com/<game>/mods/<id>?tab=files&file_id=<id>&nmm=1`，再交给系统浏览器打开，
+  由浏览器会话换出 nxm 回到 CK；没有 `file_id` 时只打开 Files 页
+- 打开对话框时剪贴板里有这两类链接都会自动填入；浏览器链接按钮文案变「在浏览器打开下载入口」
+- `packages/mod-mods` 首次接入 vitest（`nexusUrl.test.ts`），根 `pnpm test` 已包含
+
 ### 安装流程防卡死
 
 - `status()` 的 `deployFiles` 改用 `SELECT COUNT(DISTINCT f.rel_path)` 直接统计启用 MOD 的目标路径数，

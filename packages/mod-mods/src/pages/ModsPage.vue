@@ -33,6 +33,7 @@ import {
   type ModRow,
   type ProfileRow,
 } from '../store'
+import { looksLikeNexusUrl, toNmmDownloadEntry } from '../nexusUrl'
 
 const router = useRouter()
 const route = useRoute()
@@ -1337,8 +1338,8 @@ function openNxm(url = '') {
     void navigator.clipboard
       ?.readText?.()
       .then((t) => {
-        const v = (t ?? '').trim()
-        if (!nxmUrl.value && v.startsWith('nxm://')) nxmUrl.value = v
+        const v = (t ?? '').trim().replace(/^「|」$/g, '')
+        if (!nxmUrl.value && (v.startsWith('nxm://') || looksLikeNexusUrl(v))) nxmUrl.value = v
       })
       .catch(() => {})
   }
@@ -1395,8 +1396,37 @@ async function startNxmDownload(rawUrl: string) {
   }
 }
 
-function doNxmDownload() {
-  void startNxmDownload(nxmUrl.value)
+/** 输入框里如果是 N 网网页链接，给出补好 nmm=1 的下载入口 */
+const nxmPageEntry = computed(() => {
+  const v = nxmUrl.value.trim()
+  return v && !v.startsWith('nxm://') ? toNmmDownloadEntry(v) : null
+})
+
+async function doNxmDownload() {
+  const raw = nxmUrl.value.trim()
+  if (!raw) return
+  if (raw.startsWith('nxm://')) {
+    void startNxmDownload(raw)
+    return
+  }
+  const entry = toNmmDownloadEntry(raw)
+  if (!entry) {
+    nxmError.value =
+      '只认 nxm:// 链接，或 nexusmods.com 的 MOD / 文件页链接（例如 https://www.nexusmods.com/cyberpunk2077/mods/41666?tab=files&file_id=…）'
+    return
+  }
+  nxmError.value = ''
+  try {
+    await openUrl(entry.url)
+    store.flash(
+      'info',
+      entry.fileId
+        ? '已在浏览器打开管理器下载入口（自动补了 nmm=1），浏览器会把链接交回这里'
+        : '已打开 Files 页：复制某个文件的手动下载链接（带 file_id）粘回来'
+    )
+  } catch (e) {
+    nxmError.value = `打开浏览器失败：${String(e).replace(/^module error:\s*/, '')}`
+  }
 }
 
 function nxmQStatus(d: NxmDownloadItem): string {
@@ -2774,14 +2804,17 @@ function kb(n: number): string {
           </button>
         </li>
         <li>点「Mod Manager Download」（免费账号即可）</li>
-        <li>浏览器把 <code class="mono">nxm://…</code> 交给本应用，或把链接粘到下面</li>
+        <li>
+          浏览器把 <code class="mono">nxm://…</code> 交给本应用，或把链接粘到下面；
+          页面没有按钮时，粘 <strong>文件页链接</strong>（带 <code class="mono">file_id</code>）也行
+        </li>
       </ol>
       <textarea
         v-model="nxmUrl"
         class="nxm-input"
         rows="3"
         spellcheck="false"
-        placeholder="nxm://cyberpunk2077/mods/107/files/3231?key=…&expires=…"
+        placeholder="nxm://cyberpunk2077/mods/107/files/3231?key=…&expires=…&#10;或 https://www.nexusmods.com/cyberpunk2077/mods/41666?tab=files&file_id=…"
       />
       <p v-if="!store.nexus.hasKey" class="warn-line">
         还没填 API key ——
@@ -2791,6 +2824,10 @@ function kb(n: number): string {
       <p v-if="nxmError" class="warn-line">{{ nxmError }}</p>
       <p class="dlg-hint">
         只有链接自带 key/expires 才能下（这是免费账号的合法路径）；应用内直接搜下载需要 Premium。
+      </p>
+      <p class="dlg-hint">
+        页面上没有「Mod Manager Download」按钮（作者关了）：在 Files 页右键复制该文件的手动下载链接粘到这里，
+        CK 会自动补上 <code class="mono">nmm=1</code> 并在浏览器打开，再由浏览器交回本应用。
       </p>
 
       <div v-if="nxmDownloads.length" class="nxm-queue">
@@ -2832,7 +2869,7 @@ function kb(n: number): string {
 
       <template #foot><button class="btn ghost" type="button" @click="nxmOpen = false">关闭</button>
         <button class="btn primary" type="button" :disabled="!nxmUrl.trim()" @click="doNxmDownload">
-          下载并加入队列
+          {{ nxmPageEntry ? (nxmPageEntry.fileId ? '在浏览器打开下载入口' : '打开 Files 页') : '下载并加入队列' }}
         </button>
         </template>
     </Modal>
