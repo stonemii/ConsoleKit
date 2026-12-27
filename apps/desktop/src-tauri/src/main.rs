@@ -291,6 +291,7 @@ fn shell_info(state: tauri::State<AppState>) -> Result<serde_json::Value, String
     Ok(serde_json::json!({
         "dataDir": dir,
         "version": env!("CARGO_PKG_VERSION"),
+        "platform": std::env::consts::OS,
         "bootMs": BOOT_T0.get().map(|t| t.elapsed().as_millis() as u64),
     }))
 }

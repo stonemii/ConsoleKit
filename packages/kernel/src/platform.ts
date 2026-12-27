@@ -6,6 +6,7 @@
  * 并写入 document.documentElement.dataset.platform，供 CSS 令牌层分化。
  */
 import { computed } from 'vue'
+import { shellInfo } from './shell'
 
 export type Platform = 'windows' | 'macos' | 'linux'
 export type ShortcutKind =
@@ -26,9 +27,11 @@ export function currentPlatform(): Platform {
 /** 在 Tauri 启动时校正真实平台并注入 CSS 平台标记 */
 export async function initPlatform(): Promise<Platform> {
   try {
-    const { platform } = await import('@tauri-apps/api/os')
-    const real = await platform()
-    if (real === 'macos' || real === 'windows' || real === 'linux') detected = real
+    // Tauri 2 的 os 已拆为可选插件；这里复用 shell_info 的编译目标平台，零新依赖
+    const info = await shellInfo()
+    if (info.platform === 'macos' || info.platform === 'windows' || info.platform === 'linux') {
+      detected = info.platform
+    }
   } catch {
     /* 浏览器预览环境沿用 UA 判定 */
   }

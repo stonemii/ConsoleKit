@@ -9,6 +9,8 @@ import { isTauri } from './ipc'
 export interface ShellInfo {
   dataDir: string
   version: string
+  /** 编译目标平台（std::env::consts::OS）：windows / macos / linux */
+  platform: string
   /** 冷启动到本次调用的毫秒数（方案 M5「指标 2s」验收口径） */
   bootMs: number | null
 }
