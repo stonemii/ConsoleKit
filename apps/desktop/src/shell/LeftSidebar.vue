@@ -151,7 +151,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
         <svg class="ls-open-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <path d="M6.2 3.8 10.4 8l-4.2 4.2" />
         </svg>
-        <span class="ls-open-label">侧栏</span>
       </button>
     </div>
   </div>
@@ -368,7 +367,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
   height: 15px;
 }
 
-/* ---- 左边缘热区与展开按钮 ---- */
+/* ---- 左边缘热区与圆形展开按钮（无文字） ---- */
 .ls-edge {
   position: absolute;
   left: 0;
@@ -380,30 +379,28 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
   transition: width 160ms ease;
 }
 .ls-edge:hover {
-  width: 64px;
+  width: 54px;
 }
 .ls-open-btn {
   position: absolute;
-  left: 14px;
+  left: 7px;
   top: 50%;
-  transform: translate(-8px, -50%);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  width: 32px;
-  padding: 9px 0 7px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-left: none;
-  border-radius: 0 11px 11px 0;
-  background: linear-gradient(180deg, rgba(26, 29, 38, 0.92), rgba(12, 14, 20, 0.94));
-  color: rgba(240, 245, 255, 0.82);
-  box-shadow: 8px 6px 22px rgba(0, 0, 0, 0.35);
+  transform: translate(-10px, -50%);
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 50%;
+  background: linear-gradient(160deg, rgba(34, 38, 50, 0.94), rgba(12, 14, 20, 0.96));
+  color: rgba(240, 245, 255, 0.86);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.12);
   cursor: pointer;
   opacity: 0;
   pointer-events: none;
   transition: opacity 160ms ease, transform 180ms cubic-bezier(0.16, 1, 0.3, 1), color 140ms ease,
-    border-color 140ms ease, background 140ms ease;
+    border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
 }
 .ls-edge:hover .ls-open-btn {
   opacity: 1;
@@ -412,20 +409,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 }
 .ls-open-btn:hover {
   color: #fff;
-  border-color: color-mix(in srgb, var(--m-accent) 55%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--m-accent) 24%, #171a22), rgba(12, 14, 20, 0.96));
+  border-color: color-mix(in srgb, var(--m-accent) 62%, transparent);
+  background: linear-gradient(160deg, color-mix(in srgb, var(--m-accent) 30%, #20242e), rgba(12, 14, 20, 0.97));
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48), 0 0 0 3px color-mix(in srgb, var(--m-accent) 18%, transparent);
 }
 .ls-open-chevron {
-  width: 15px;
-  height: 15px;
-}
-.ls-open-label {
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  writing-mode: vertical-rl;
-  line-height: 1;
-  opacity: 0.85;
+  width: 16px;
+  height: 16px;
 }
 
 /* ---- 抽屉过渡 ---- */

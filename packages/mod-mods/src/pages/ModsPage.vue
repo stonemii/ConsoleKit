@@ -72,8 +72,8 @@ const picked = ref<string[]>([])
 let lastPickIdx = -1
 /** 部署中心当前页签：部署 / 库维护 */
 const centerTab = ref<'deploy' | 'maint'>('deploy')
-/** 顶栏「更多」菜单 */
-const moreOpen = ref(false)
+/** 顶栏「安装 MOD」下拉菜单 */
+const installOpen = ref(false)
 /** 批量安装进度与取消（取消 = 当前这个装完就停，已装的保留） */
 const installCancel = ref(false)
 const installDone = ref(0)
@@ -1852,58 +1852,59 @@ function kb(n: number): string {
           <span v-if="conflicts?.pathLevel.total" class="badge-dot">{{ conflicts.pathLevel.total }}</span>
         </button>
         <button
-          class="btn ghost install-btn"
+          class="btn ghost settings-btn"
           type="button"
-          title="可一次选多个 zip / 7z；也可以直接把文件拖进窗口"
-          @click="pickZips"
+          title="MOD 设置：游戏目录、MOD 库、下载协议与安装方式"
+          @click="openSettings()"
         >
-          安装 MOD
+          <svg class="sb-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4z" />
+            <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" />
+          </svg>
+          设置
         </button>
-        <div class="more-wrap">
+        <div class="more-wrap install-wrap">
           <button
-            class="btn ghost"
-            :class="{ on: moreOpen || selMode }"
+            class="btn ghost install-btn"
+            :class="{ on: installOpen }"
             type="button"
-            aria-label="更多操作"
-            :aria-expanded="moreOpen"
-            @click="moreOpen = !moreOpen"
+            title="安装本地压缩包，或从 N 网下载 / 查看下载列表"
+            aria-haspopup="menu"
+            :aria-expanded="installOpen"
+            @click="installOpen = !installOpen"
           >
-            {{ selMode ? '更多（多选中）' : '更多' }} ▾
+            安装 MOD
+            <span class="caret" aria-hidden="true">▾</span>
           </button>
-          <div v-if="moreOpen" class="more-mask" @click="moreOpen = false" />
-          <div v-if="moreOpen" class="more-menu" role="menu">
+          <div v-if="installOpen" class="more-mask" @click="installOpen = false" />
+          <div v-if="installOpen" class="more-menu install-menu" role="menu">
             <button
               class="ctx-item"
               type="button"
               role="menuitem"
-              @click="moreOpen = false; openNxm()"
+              @click="installOpen = false; pickZips()"
             >
-              N 网下载{{ nxmDownloads.length ? `队列（${nxmDownloads.length}）` : '…' }}
-            </button>
-            <button
-              class="ctx-item"
-              type="button"
-              role="menuitem"
-              @click="moreOpen = false; openDownloads()"
-            >
-              下载列表{{ store.downloads.length ? `（${store.downloads.length}）` : '' }}
-            </button>
-            <button
-              class="ctx-item"
-              type="button"
-              role="menuitem"
-              @click="moreOpen = false; selMode ? exitSelMode() : enterSelMode()"
-            >
-              {{ selMode ? '退出多选' : '多选（批量操作）' }}
+              <span>从本地文件安装…</span>
+              <span class="ctx-hint">zip / 7z</span>
             </button>
             <div class="ctx-sep" />
             <button
               class="ctx-item"
               type="button"
               role="menuitem"
-              @click="moreOpen = false; openSettings()"
+              @click="installOpen = false; openNxm()"
             >
-              设置
+              <span>N 网下载{{ nxmDownloads.length ? `队列（${nxmDownloads.length}）` : '…' }}</span>
+              <span class="ctx-hint">nxm</span>
+            </button>
+            <button
+              class="ctx-item"
+              type="button"
+              role="menuitem"
+              @click="installOpen = false; openDownloads()"
+            >
+              <span>下载列表{{ store.downloads.length ? `（${store.downloads.length}）` : '' }}</span>
+              <span class="ctx-hint">记录</span>
             </button>
           </div>
         </div>
@@ -2039,6 +2040,16 @@ function kb(n: number): string {
             </select>
           </label>
           <div class="search-actions">
+            <button
+              class="chip-btn"
+              :class="{ on: selMode }"
+              type="button"
+              :disabled="!store.items.length && !selMode"
+              :title="selMode ? '退出多选模式（Esc）' : '多选：批量启用 / 停用 / 归类 / 加入 MOD 组'"
+              @click="selMode ? exitSelMode() : enterSelMode()"
+            >
+              {{ selMode ? '退出多选' : '多选' }}
+            </button>
             <button
               class="chip-btn"
               type="button"
@@ -5676,6 +5687,50 @@ function kb(n: number): string {
 }
 .mods-page .more-menu .ctx-item {
   color: var(--m-text-2);
+}
+ .mods-page .mh-actions .settings-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.mods-page .mh-actions .settings-btn .sb-ico {
+  width: 13px;
+  height: 13px;
+  opacity: 0.85;
+}
+.mods-page .mh-actions .install-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mods-page .mh-actions .install-btn .caret {
+  font-size: 9px;
+  line-height: 1;
+  opacity: 0.8;
+  transform: translateY(1px);
+}
+.mods-page .install-menu {
+  min-width: 208px;
+}
+.mods-page .install-menu .ctx-item {
+  padding: 7px 9px;
+}
+.mods-page .install-menu .ctx-hint {
+  font-family: var(--m-mono);
+  font-size: 8.5px;
+  color: var(--m-text-3);
+  letter-spacing: 0.04em;
+}
+.chip-btn.on {
+  border-color: rgba(255, 215, 94, 0.55);
+  background: rgba(255, 215, 94, 0.14);
+  color: var(--m-gold);
+  box-shadow: 0 0 12px rgba(255, 215, 94, 0.18);
+}
+.chip-btn.on:hover:not(:disabled) {
+  border-color: rgba(255, 215, 94, 0.8);
+  background: rgba(255, 215, 94, 0.22);
+  color: #fff3c9;
 }
 .mods-page .more-menu .ctx-item:hover {
   background: rgba(255, 215, 94, 0.1);
