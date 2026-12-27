@@ -225,57 +225,6 @@ const vEnd = computed(() =>
 )
 const shownRows = computed(() => filtered.value.slice(vStart.value, vEnd.value))
 
-/** —— N 网真实缩略图：只懒加载当前可见行；命中磁盘缓存不耗 API 配额 —— */
-const thumbTried = ref<Record<string, boolean>>({})
-const thumbPending = new Set<string>()
-let thumbRun = false
-
-const thumbTargets = computed(() => {
-  const list = filtered.value
-  if (!list.length) return [] as string[]
-  if (virtualOn.value) return list.slice(vStart.value, vEnd.value).map((x) => x.id)
-  const start = Math.max(0, Math.floor(scrollTop.value / ROW_H) - 1)
-  const end = Math.min(
-    list.length,
-    Math.ceil((scrollTop.value + Math.max(viewH.value, 320)) / ROW_H) + 2
-  )
-  return list.slice(start, end).map((x) => x.id)
-})
-
-/** 已拿到的真实缩略图（data URL）；空串表示继续用程序化封面 */
-function thumbOf(id: string): string {
-  return store.thumbs[id] ?? ''
-}
-
-async function ensureThumbs(ids: string[], refresh = false) {
-  const want = ids.filter((id) => (refresh || !store.thumbs[id]) && (refresh || !thumbTried.value[id]))
-  if (!want.length) return
-  for (const id of want) {
-    if (!refresh) thumbTried.value[id] = true
-    thumbPending.add(id)
-  }
-  if (thumbRun) return
-  thumbRun = true
-  try {
-    while (thumbPending.size) {
-      const batch = Array.from(thumbPending).slice(0, 8)
-      for (const id of batch) thumbPending.delete(id)
-      try {
-        await store.thumbsFor(batch, refresh)
-      } catch {
-        /* 无 key / 网络失败：保留程序化封面，不打断页面 */
-      }
-    }
-  } finally {
-    thumbRun = false
-  }
-}
-
-watch(thumbTargets, (ids) => void ensureThumbs(ids), { immediate: true })
-watch(selectedId, (id) => {
-  if (id) void ensureThumbs([id])
-})
-
 /** 部署进度（后端按 25 个一批推） */
 const deployProgress = ref<{ done: number; total: number } | null>(null)
 const deployPct = computed(() => {
@@ -456,6 +405,57 @@ const filtered = computed(() => {
     default:
       return list // 后端已按 priority 排好
   }
+})
+
+/** —— N 网真实缩略图：只懒加载当前可见行；命中磁盘缓存不耗 API 配额 —— */
+const thumbTried = ref<Record<string, boolean>>({})
+const thumbPending = new Set<string>()
+let thumbRun = false
+
+const thumbTargets = computed(() => {
+  const list = filtered.value
+  if (!list.length) return [] as string[]
+  if (virtualOn.value) return list.slice(vStart.value, vEnd.value).map((x) => x.id)
+  const start = Math.max(0, Math.floor(scrollTop.value / ROW_H) - 1)
+  const end = Math.min(
+    list.length,
+    Math.ceil((scrollTop.value + Math.max(viewH.value, 320)) / ROW_H) + 2
+  )
+  return list.slice(start, end).map((x) => x.id)
+})
+
+/** 已拿到的真实缩略图（data URL）；空串表示继续用程序化封面 */
+function thumbOf(id: string): string {
+  return store.thumbs[id] ?? ''
+}
+
+async function ensureThumbs(ids: string[], refresh = false) {
+  const want = ids.filter((id) => (refresh || !store.thumbs[id]) && (refresh || !thumbTried.value[id]))
+  if (!want.length) return
+  for (const id of want) {
+    if (!refresh) thumbTried.value[id] = true
+    thumbPending.add(id)
+  }
+  if (thumbRun) return
+  thumbRun = true
+  try {
+    while (thumbPending.size) {
+      const batch = Array.from(thumbPending).slice(0, 8)
+      for (const id of batch) thumbPending.delete(id)
+      try {
+        await store.thumbsFor(batch, refresh)
+      } catch {
+        /* 无 key / 网络失败：保留程序化封面，不打断页面 */
+      }
+    }
+  } finally {
+    thumbRun = false
+  }
+}
+
+watch(thumbTargets, (ids) => void ensureThumbs(ids), { immediate: true })
+watch(selectedId, (id) => {
+  if (id) void ensureThumbs([id])
 })
 
 onMounted(async () => {
