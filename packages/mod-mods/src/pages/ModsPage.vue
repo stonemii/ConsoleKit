@@ -32,10 +32,10 @@ import {
   type FrameworkItem,
   type InstallPreview,
   type LoadOrder,
+  type LabelRow,
   type ModRow,
   type NexusRequirementsPayload,
   type ProfileRow,
-  type TagRow,
 } from '../store'
 
 const router = useRouter()
@@ -50,10 +50,12 @@ const form = ref({ gameDir: '', modsDir: '', installKind: 'hardlink' as 'hardlin
 const newEmptyName = ref('')
 const emptyOpen = ref(false)
 const catDraft = ref('')
-/** 侧栏「标签管理」的新建输入框 */
+/** 侧栏「标签」页的新建输入框（标签，不是 MOD 组） */
 const sidebarTagDraft = ref('')
-/** 左侧栏管理页签：分类 / 标签（与列表的分类、标签两列对应） */
-const sideTab = ref<'cat' | 'tags'>('cat')
+/** 侧栏「MOD组」页的新建输入框 */
+const sidebarGroupDraft = ref('')
+/** 左侧栏管理页签：分类 / 标签 / MOD组（与列表三列一一对应） */
+const sideTab = ref<'cat' | 'tags' | 'groups'>('cat')
 /** 分类行内重命名（双击或点 ✎） */
 const renamingCat = ref('')
 const renameDraft = ref('')
@@ -63,13 +65,15 @@ const dividerEdit = ref<ModRow | null>(null)
 const dividerTitle = ref('')
 const dividerAfter = ref<string | null>(null)
 const dividerSaving = ref(false)
-/** MOD 组管理弹窗（勾选成员批量加入/移出） */
-const groupOpen = ref(false)
-const groupEdit = ref<TagRow | null>(null)
-const groupName = ref('')
-const groupPick = ref<string[]>([])
-const groupQ = ref('')
-const groupSaving = ref(false)
+/** 成员勾选弹窗：MOD 组 与 标签 共用同一套交互，用 kind 区分（两套数据互不混用） */
+const memberOpen = ref(false)
+const memberKind = ref<'group' | 'label'>('group')
+const memberEdit = ref<{ id: string; name: string; color: number } | null>(null)
+const memberName = ref('')
+const memberPick = ref<string[]>([])
+const memberQ = ref('')
+const memberSaving = ref(false)
+const memberNoun = computed(() => (memberKind.value === 'group' ? 'MOD 组' : '标签'))
 /** N 网依赖拉取弹窗 */
 const nxReqOpen = ref(false)
 const nxReqLoading = ref(false)
@@ -263,7 +267,7 @@ const deployPct = computed(() => {
   if (!p || !p.total) return 0
   return Math.min(100, Math.round((p.done / p.total) * 100))
 })
-/** 部署状态：部署中 > 最近一次失败 > 漂移 > 后端清单比对结果 */
+/** 部署状态：部署中 > 最近一次失败 > 漂移 > 待部署改动 > 后端清单比对结果 */
 const deployState = computed<{ tone: 'ok' | 'busy' | 'warn' | 'err'; text: string }>(() => {
   if (deploying.value) return { tone: 'busy', text: `部署中 ${deployPct.value}%` }
   if (deployIssue.value) return { tone: 'err', text: deployIssue.value }
@@ -272,9 +276,16 @@ const deployState = computed<{ tone: 'ok' | 'busy' | 'warn' | 'err'; text: strin
   }
   const done = store.deployedFiles
   const total = store.deployFiles
+  if (store.deployStatus === 'none') return { tone: 'ok', text: '无待部署文件' }
+  // 库里有改动还没点「部署」：哪怕文件数刚好一致也算未完成，必须点部署才算全部生效
+  if (store.deployPending) {
+    if (done === 0) return { tone: 'warn', text: `未部署（待部署 ${total} 个文件）` }
+    if (total === 0) return { tone: 'warn', text: `待清除部署（已部署 ${done} 个文件）` }
+    return { tone: 'warn', text: `有改动待部署（已部署 ${done}/${total}）` }
+  }
   switch (store.deployStatus) {
     case 'deployed':
-      return { tone: 'ok', text: `已部署 ${done}/${total}` }
+      return { tone: 'ok', text: `已全部部署 ${done}/${total}` }
     case 'partial':
       return { tone: 'warn', text: `部分部署 ${done}/${total}，需重新部署` }
     case 'undeployed':
@@ -541,8 +552,10 @@ const dragFrom = ref(-1)
 const dragTo = ref(-1)
 const dragging = ref(false)
 const confirmUninstallOpen = ref(false)
-const tagDraft = ref('')
+/** MOD 组筛选（对应 store.tags / mods_tag） */
 const tagFilter = ref('')
+/** 标签筛选（对应 store.labels / mods_label，与 MOD 组完全独立） */
+const labelFilter = ref('')
 /**
  * 排序只是看的方式，不改任何数据：
  * - 'order' = 手动顺序（列表顺序，可拖拽/上移下移，只在内存库里作为展示顺序）
@@ -583,7 +596,11 @@ const filtered = computed(() => {
   const onlyMods = (items: ModRow[]) => items.filter((it) => it.kind === 'mod')
   // 分割线只在「手动顺序 + 无筛选/搜索」时显示，避免干扰过滤结果
   const hideDividers =
-    sortMode.value !== 'order' || activeCat.value !== 'all' || !!tagFilter.value || !!kw
+    sortMode.value !== 'order' ||
+    activeCat.value !== 'all' ||
+    !!tagFilter.value ||
+    !!labelFilter.value ||
+    !!kw
   let list = store.items
   if (activeCat.value === '') list = list.filter((it) => it.kind === 'mod' && !it.categoryId)
   else if (activeCat.value !== 'all') {
@@ -592,6 +609,11 @@ const filtered = computed(() => {
   if (tagFilter.value) {
     list = list.filter(
       (it) => it.kind === 'mod' && it.tags.some((t) => t.id === tagFilter.value)
+    )
+  }
+  if (labelFilter.value) {
+    list = list.filter(
+      (it) => it.kind === 'mod' && it.labels.some((l) => l.id === labelFilter.value)
     )
   }
   if (kw) {
@@ -873,19 +895,26 @@ async function removeDivider(it: ModRow) {
   }
 }
 
-/** —— MOD 组管理弹窗：勾选一批 MOD 加入/移出这个组 —— */
-function openGroupDialog(tag: TagRow | null) {
-  groupEdit.value = tag
-  groupName.value = tag?.name ?? ''
-  groupQ.value = ''
-  groupPick.value = tag
-    ? store.mods.filter((m) => m.tags.some((t) => t.id === tag.id)).map((m) => m.id)
+/** —— MOD 组 / 标签 管理弹窗：勾选一批 MOD 加入/移出 —— */
+function openMemberDialog(kind: 'group' | 'label', item: { id: string; name: string; color: number } | null) {
+  memberKind.value = kind
+  memberEdit.value = item
+  memberName.value = item?.name ?? ''
+  memberQ.value = ''
+  memberPick.value = item
+    ? store.mods
+        .filter((m) =>
+          kind === 'group'
+            ? m.tags.some((t) => t.id === item.id)
+            : m.labels.some((l) => l.id === item.id)
+        )
+        .map((m) => m.id)
     : []
-  groupOpen.value = true
+  memberOpen.value = true
 }
 
-const groupCandidates = computed(() => {
-  const kw = groupQ.value.trim().toLowerCase()
+const memberCandidates = computed(() => {
+  const kw = memberQ.value.trim().toLowerCase()
   if (!kw) return store.mods
   return store.mods.filter(
     (m) =>
@@ -895,49 +924,67 @@ const groupCandidates = computed(() => {
   )
 })
 
-function toggleGroupPick(id: string) {
-  groupPick.value = groupPick.value.includes(id)
-    ? groupPick.value.filter((x) => x !== id)
-    : [...groupPick.value, id]
+function toggleMemberPick(id: string) {
+  memberPick.value = memberPick.value.includes(id)
+    ? memberPick.value.filter((x) => x !== id)
+    : [...memberPick.value, id]
 }
 
-function groupPickAll() {
-  groupPick.value = groupCandidates.value.map((m) => m.id)
+function memberPickAll() {
+  memberPick.value = memberCandidates.value.map((m) => m.id)
 }
 
-async function saveGroupDialog() {
-  const name = groupName.value.trim()
+async function saveMemberDialog() {
+  const name = memberName.value.trim()
   if (!name) {
-    store.flash('error', 'MOD 组名不能为空')
+    store.flash('error', `${memberNoun.value}名不能为空`)
     return
   }
-  groupSaving.value = true
+  memberSaving.value = true
   try {
-    let tagId = groupEdit.value?.id ?? ''
-    if (!tagId) {
-      const r = await store.saveTag({ name })
-      tagId = r.id
-    } else if (groupEdit.value && groupEdit.value.name !== name) {
-      await store.saveTag({ id: tagId, name })
+    let id = memberEdit.value?.id ?? ''
+    if (memberKind.value === 'group') {
+      if (!id) {
+        const r = await store.saveTag({ name })
+        id = r.id
+      } else if (memberEdit.value && memberEdit.value.name !== name) {
+        await store.saveTag({ id, name })
+      }
+      const r = await store.setGroupMembers(id, memberPick.value)
+      memberOpen.value = false
+      store.flash('info', `MOD 组「${name}」已更新 · ${r.count} 个 MOD`)
+    } else {
+      if (!id) {
+        const r = await store.saveLabel({ name })
+        id = r.id
+      } else if (memberEdit.value && memberEdit.value.name !== name) {
+        await store.saveLabel({ id, name })
+      }
+      const r = await store.setLabelMembers(id, memberPick.value)
+      memberOpen.value = false
+      store.flash('info', `标签「${name}」已更新 · ${r.count} 个 MOD`)
     }
-    const r = await store.setGroupMembers(tagId, groupPick.value)
-    groupOpen.value = false
-    store.flash('info', `MOD 组「${name}」已更新 · ${r.count} 个 MOD`)
   } catch (e) {
     store.flash('error', String(e))
   } finally {
-    groupSaving.value = false
+    memberSaving.value = false
   }
 }
 
-async function deleteGroupDialog() {
-  const tag = groupEdit.value
-  if (!tag) return
+async function deleteMemberDialog() {
+  const it = memberEdit.value
+  if (!it) return
   try {
-    await store.removeTag(tag.id)
-    if (tagFilter.value === tag.id) tagFilter.value = ''
-    groupOpen.value = false
-    store.flash('info', `已删除 MOD 组「${tag.name}」`)
+    if (memberKind.value === 'group') {
+      await store.removeTag(it.id)
+      if (tagFilter.value === it.id) tagFilter.value = ''
+      store.flash('info', `已删除 MOD 组「${it.name}」`)
+    } else {
+      await store.removeLabel(it.id)
+      if (labelFilter.value === it.id) labelFilter.value = ''
+      store.flash('info', `已删除标签「${it.name}」`)
+    }
+    memberOpen.value = false
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -1088,16 +1135,9 @@ async function switchGroup(t: { id: string; name: string; count: number; enabled
   const turnOn = groupState(t) !== 'on'
   try {
     const r = await store.groupSetEnabled(t.id, turnOn)
-    if (!r.sync.synced) {
-      store.flash('error', `组状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
-      return
-    }
-    const d = r.sync.detail
     store.flash(
       'info',
-      `MOD组「${t.name}」已${turnOn ? '全部启用' : '全部停用'}（${r.affected} 个 MOD）${
-        d ? ` +${d.added} / -${d.removed} 个文件` : ''
-      }`
+      `MOD组「${t.name}」已${turnOn ? '全部启用' : '全部停用'}（${r.affected} 个 MOD）· 待部署，点「部署」生效`
     )
   } catch (e) {
     store.flash('error', String(e))
@@ -1261,11 +1301,7 @@ async function saveOverride() {
   ovSaving.value = true
   try {
     const r = await store.overrideSet(it.id, ovPicked.value)
-    if (!r.sync.synced) {
-      store.flash('error', `规则已保存，但没同步到游戏目录：${r.sync.error ?? ''}`)
-    } else {
-      store.flash('info', `已保存 ${r.count} 条覆盖规则`)
-    }
+    store.flash('info', `已保存 ${r.count} 条覆盖规则 · 待部署，点「部署」生效`)
     ovOpen.value = false
   } catch (e) {
     store.flash('error', String(e))
@@ -1274,7 +1310,7 @@ async function saveOverride() {
   }
 }
 
-/** 把当前 MOD 加进包 / 移出包 */
+/** 把当前 MOD 加进 / 移出 MOD 组 */
 async function toggleModTag(tagId: string) {
   const it = selected.value
   if (!it) return
@@ -1287,25 +1323,24 @@ async function toggleModTag(tagId: string) {
   }
 }
 
-async function createTag() {
-  const name = tagDraft.value.trim()
-  if (!name) return
+/** 给当前 MOD 增删标签（标签与 MOD 组无关） */
+async function toggleModLabel(labelId: string) {
+  const it = selected.value
+  if (!it) return
+  const has = it.labels.some((l) => l.id === labelId)
+  const next = has
+    ? it.labels.filter((l) => l.id !== labelId).map((l) => l.id)
+    : [...it.labels.map((l) => l.id), labelId]
   try {
-    const r = await store.saveTag({ name })
-    tagDraft.value = ''
-    // 新建后顺手打到当前选中的 MOD 上
-    if (selected.value) {
-      const ids = [...selected.value.tags.map((t) => t.id), r.id]
-      await store.setModTags(selected.value.id, ids)
-    }
+    await store.setModLabels(it.id, next)
   } catch (e) {
     store.flash('error', String(e))
   }
 }
 
-/** 标签列头的管理入口：把左侧栏切到「标签」页并滚回顶部 */
-function openTagManager() {
-  sideTab.value = 'tags'
+/** 列头的管理入口：把左侧栏切到对应页签并滚回顶部 */
+function openTagManager(tab: 'tags' | 'groups' = 'tags') {
+  sideTab.value = tab
   void nextTick(() => {
     document.querySelector<HTMLElement>('.cat-pane')?.scrollTo({ top: 0, behavior: 'smooth' })
   })
@@ -1316,16 +1351,41 @@ async function createSidebarTag() {
   const name = sidebarTagDraft.value.trim()
   if (!name) return
   try {
-    const r = await store.saveTag({ name })
+    const r = await store.saveLabel({ name })
     sidebarTagDraft.value = ''
     const tag =
-      store.tags.find((t) => t.id === r.id) ??
-      ({ id: r.id, name, color: 0, count: 0, enabledCount: 0 } as TagRow)
+      store.labels.find((t) => t.id === r.id) ??
+      ({ id: r.id, name, color: 0, count: 0 } as LabelRow)
     if (r.existing) {
-      tagFilter.value = tag.id
+      labelFilter.value = tag.id
       store.flash('info', `标签「${name}」已存在，点行尾 ✎ 可管理成员`)
     } else {
-      openGroupDialog(tag)
+      openMemberDialog('label', tag)
+    }
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+/** 侧栏新建 MOD 组：建完直接打开成员管理弹窗 */
+async function createSidebarGroup() {
+  const name = sidebarGroupDraft.value.trim()
+  if (!name) return
+  try {
+    const r = await store.saveTag({ name })
+    sidebarGroupDraft.value = ''
+    const group =
+      store.tags.find((t) => t.id === r.id) ??
+      ({ id: r.id, name, color: 0, count: 0, enabledCount: 0 } as {
+        id: string
+        name: string
+        color: number
+      })
+    if (r.existing) {
+      tagFilter.value = group.id
+      store.flash('info', `MOD 组「${name}」已存在，点行尾 ✎ 可管理成员`)
+    } else {
+      openMemberDialog('group', group)
     }
   } catch (e) {
     store.flash('error', String(e))
@@ -1365,16 +1425,10 @@ async function move(id: string, dir: -1 | 1) {
 async function toggle(it: ModRow) {
   const next = !it.enabled
   try {
-    const r = await store.setEnabled(it.id, next)
-    if (!r.sync.synced) {
-      store.flash('error', `状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
-      return
-    }
-    const d = r.sync.detail
-    const delta = d ? `（+${d.added} / -${d.removed} 个文件）` : ''
+    await store.setEnabled(it.id, next)
     store.flash(
       'info',
-      next ? `已启用并写入游戏目录${delta}` : `已停用并从游戏目录移除${delta}`,
+      next ? `已启用「${it.name}」· 待部署，点「部署」生效` : `已停用「${it.name}」· 待部署，点「部署」生效`,
       {
         label: '撤销',
         run: async () => {
@@ -1516,11 +1570,13 @@ async function confirmInstallAll() {
     if (errors.length) {
       store.flash('error', `${errors[0]}${errors.length > 1 ? `（另有 ${errors.length - 1} 个失败）` : ''}`)
     }
-    // 每次安装完尝试部署一次；但游戏目录没配/不存在时只入库存放，不把「部署失败」当安装失败
+    // 安装只入库：不自动部署，由用户点右上角「部署」后才写入游戏目录
     if (ok) {
       if (store.settings?.gameDirExists) {
-        installingText.value = '部署到游戏目录…'
-        await runDeploy(`已安装 ${ok} 个${fail ? `（失败 ${fail}）` : ''}`)
+        store.flash(
+          'info',
+          `已安装 ${ok} 个${fail ? `（失败 ${fail}）` : ''} 到 MOD 库 · 点右上角「部署」生效`
+        )
       } else {
         store.flash(
           'info',
@@ -1582,22 +1638,17 @@ async function bulkToggle(enabled: boolean) {
   if (!picked.value.length) return
   try {
     const r = await store.bulkSetEnabled(picked.value, enabled)
-    if (!r.sync.synced) {
-      store.flash('error', `状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
-    } else {
-      const d = r.sync.detail
-      store.flash(
-        'info',
-        `已${enabled ? '启用' : '停用'} ${r.affected} 个 MOD${d ? `（+${d.added} / -${d.removed} 文件）` : ''}`,
-        {
-          label: '撤销',
-          run: async () => {
-            await store.bulkSetEnabled(picked.value, !enabled)
-            store.flash('info', `已撤销：这 ${r.affected} 个 MOD 恢复${enabled ? '停用' : '启用'}`)
-          },
-        }
-      )
-    }
+    store.flash(
+      'info',
+      `已${enabled ? '启用' : '停用'} ${r.affected} 个 MOD · 待部署，点「部署」生效`,
+      {
+        label: '撤销',
+        run: async () => {
+          await store.bulkSetEnabled(picked.value, !enabled)
+          store.flash('info', `已撤销：这 ${r.affected} 个 MOD 恢复${enabled ? '停用' : '启用'}`)
+        },
+      }
+    )
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -1810,7 +1861,7 @@ async function importManifest() {
     const miss = r.missing.length ? ` · ${r.missing.length} 个未匹配` : ''
     store.flash(
       'info',
-      `已恢复 ${r.matched} 个 MOD 的配置${miss} · 新建分类 ${r.categoriesCreated} / 组 ${r.groupsCreated}`
+      `已恢复 ${r.matched} 个 MOD 的配置${miss} · 新建分类 ${r.categoriesCreated} / 组 ${r.groupsCreated} / 标签 ${r.labelsCreated ?? 0}`
     )
   } catch (e) {
     store.flash('error', String(e))
@@ -2109,7 +2160,7 @@ async function setupDrop() {
   })
 }
 
-/** 统一部署入口：安装后自动部署与手动部署共用状态、进度、取消与失败提示 */
+/** 统一部署入口：只由用户点「部署」触发，带状态、进度、取消与失败提示 */
 async function runDeploy(prefix: string) {
   deploying.value = true
   deployIssue.value = ''
@@ -2248,7 +2299,9 @@ async function autoDownloadFrameworks(names?: string[]) {
   }
   fwBusy.value = false
   fwActiveName.value = ''
-  if (ok.length) store.flash('info', `已自动补齐 ${ok.length} 个前置框架：${ok.join('、')}`)
+  if (ok.length) {
+    store.flash('info', `已下载并安装 ${ok.length} 个前置框架：${ok.join('、')} · 点「部署」生效`)
+  }
   if (failed.length) store.flash('error', `${failed.length} 个前置框架下载失败：${failed.join('、')}`)
 }
 
@@ -2269,7 +2322,7 @@ async function applyProfile(id: string) {
   try {
     await store.profileApply(id)
     await refreshCenter()
-    store.flash('info', '已切换 Profile，记得重新部署')
+    store.flash('info', '已应用 Profile · 待部署，点「部署」生效')
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -2324,6 +2377,7 @@ function jumpToModId(id: string) {
   // 从关系图跳过去时把筛选清掉，保证目标 MOD 一定出现在列表里
   activeCat.value = 'all'
   tagFilter.value = ''
+  labelFilter.value = ''
   q.value = ''
   selectedId.value = hit.id
   treeQ.value = ''
@@ -2371,10 +2425,13 @@ async function uninstallSelected() {
   confirmUninstallOpen.value = false
   busy.value = 'uninstall'
   try {
-    await store.uninstall(it.id)
+    const r = await store.uninstall(it.id)
     selectedId.value = store.mods[0]?.id ?? ''
     driftsClear()
-    store.flash('info', '已卸载，其他 MOD 已重新接管')
+    store.flash(
+      'info',
+      r.pending ? '已卸载并清理其文件；其他 MOD 的接替改动待点「部署」后生效' : '已卸载'
+    )
   } catch (e) {
     store.flash('error', String(e))
   } finally {
@@ -2402,22 +2459,17 @@ async function setAllFiltered(enabled: boolean) {
   bulkBusy.value = true
   try {
     const r = await store.bulkSetEnabled(ids, enabled)
-    if (!r.sync.synced) {
-      store.flash('error', `状态已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
-    } else {
-      const d = r.sync.detail
-      store.flash(
-        'info',
-        `已${enabled ? '启用' : '停用'} ${r.affected} 个 MOD${d ? `（+${d.added} / -${d.removed} 文件）` : ''}`,
-        {
-          label: '撤销',
-          run: async () => {
-            await store.bulkSetEnabled(ids, !enabled)
-            store.flash('info', `已撤销：这 ${r.affected} 个 MOD 恢复${enabled ? '停用' : '启用'}`)
-          },
-        }
-      )
-    }
+    store.flash(
+      'info',
+      `已${enabled ? '启用' : '停用'} ${r.affected} 个 MOD · 待部署，点「部署」生效`,
+      {
+        label: '撤销',
+        run: async () => {
+          await store.bulkSetEnabled(ids, !enabled)
+          store.flash('info', `已撤销：这 ${r.affected} 个 MOD 恢复${enabled ? '停用' : '启用'}`)
+        },
+      }
+    )
   } catch (e) {
     store.flash('error', String(e))
   } finally {
@@ -2564,6 +2616,13 @@ function kb(n: number): string {
             </button>
           </div>
         </div>
+        <span
+          class="deploy-chip"
+          :class="deployState.tone"
+          :title="`部署状态：${deployState.text}${store.deployReason ? ' · 最近改动：' + store.deployReason : ''}`"
+        >
+          <span class="deploy-dot" aria-hidden="true" />{{ deployState.text }}
+        </span>
         <div class="deploy-wrap">
           <button class="btn primary" type="button" :disabled="deploying" @click="doDeploy">
             {{ deploying ? `部署中 ${deployPct}%` : '部署' }}
@@ -2597,7 +2656,11 @@ function kb(n: number): string {
         <span class="sep">·</span>
         <span>{{ store.sameVolume ? '同盘（可硬链接）' : '跨盘（会降级为复制）' }}</span>
         <span class="sep">·</span>
-        <span class="deploy-state" :class="deployState.tone" title="安装完 MOD 会自动部署一次">
+        <span
+          class="deploy-state"
+          :class="deployState.tone"
+          :title="store.deployReason ? `待部署原因：${store.deployReason}` : '部署只在你点击「部署」时执行'"
+        >
           部署状态：{{ deployState.text }}
         </span>
       </span>
@@ -2642,7 +2705,7 @@ function kb(n: number): string {
             </div>
           </div>
         </div>
-        <div class="side-tabs" role="tablist" aria-label="分类与标签管理">
+        <div class="side-tabs" role="tablist" aria-label="分类、标签与 MOD 组管理">
           <button
             class="side-tab"
             :class="{ on: sideTab === 'cat' }"
@@ -2661,14 +2724,26 @@ function kb(n: number): string {
             role="tab"
             type="button"
             :aria-selected="sideTab === 'tags'"
-            title="管理标签：新建、改名、勾选成员、删除"
+            title="管理标签：只是归类/展示/筛选，与 MOD 组是两套独立数据"
             @click="sideTab = 'tags'"
           >
             <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
-              <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
-              <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
-            </svg>
+                <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+                <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+              </svg>
             <span>标签</span>
+            <span class="side-tab-n">{{ store.labels.length }}</span>
+          </button>
+          <button
+            class="side-tab"
+            :class="{ on: sideTab === 'groups' }"
+            role="tab"
+            type="button"
+            :aria-selected="sideTab === 'groups'"
+            title="管理 MOD 组：整组启用 / 停用"
+            @click="sideTab = 'groups'"
+          >
+            <span>MOD组</span>
             <span class="side-tab-n">{{ store.tags.length }}</span>
           </button>
         </div>
@@ -2732,62 +2807,53 @@ function kb(n: number): string {
             @keydown.enter.prevent="createCategory"
           />
         </template>
-
-        <template v-else>
+        <template v-else-if="sideTab === 'tags'">
           <div class="tag-pane-head">
             <span class="tag-pane-hint">点标签筛选 · 行尾 ✎ 管理</span>
             <button
               class="pane-add"
               type="button"
               title="新建标签并勾选成员"
-              @click="openGroupDialog(null)"
+              @click="openMemberDialog('label', null)"
             >
               ＋ 新建
             </button>
           </div>
           <div
             class="cat-row tag-nav-row"
-            :class="{ on: !tagFilter }"
+            :class="{ on: !labelFilter }"
             role="button"
             tabindex="0"
             title="显示全部 MOD（清除标签筛选）"
-            @click="tagFilter = ''"
-            @keydown.enter.prevent="tagFilter = ''"
-            @keydown.space.prevent="tagFilter = ''"
+            @click="labelFilter = ''"
+            @keydown.enter.prevent="labelFilter = ''"
+            @keydown.space.prevent="labelFilter = ''"
           >
             <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
-              <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
-              <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
-            </svg>
+                <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+                <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+              </svg>
             <span class="cat-name">全部标签</span>
             <span class="n">{{ store.mods.length }}</span>
           </div>
-          <div v-if="!store.tags.length" class="side-empty">还没有标签，输入名称回车创建</div>
+          <div v-if="!store.labels.length" class="side-empty">还没有标签，输入名称回车创建</div>
           <div
-            v-for="t in store.tags"
+            v-for="t in store.labels"
             :key="t.id"
             class="cat-row tag-nav-row"
-            :class="{ on: tagFilter === t.id }"
+            :class="{ on: labelFilter === t.id }"
             role="button"
             tabindex="0"
-            :title="`${t.name}：启用 ${t.enabledCount} / 共 ${t.count} 个 MOD；点击按标签筛选`"
-            @click="tagFilter = tagFilter === t.id ? '' : t.id"
-            @keydown.enter.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
-            @keydown.space.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
+            :title="`${t.name}：${t.count} 个 MOD；点击按标签筛选`"
+            @click="labelFilter = labelFilter === t.id ? '' : t.id"
+            @keydown.enter.prevent="labelFilter = labelFilter === t.id ? '' : t.id"
+            @keydown.space.prevent="labelFilter = labelFilter === t.id ? '' : t.id"
           >
-            <svg
-              class="tag-ico"
-              :style="tagStyle(t)"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
-              <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
-            </svg>
+            <svg class="tag-ico"
+              :style="tagStyle(t)" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+                <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+              </svg>
             <span class="cat-name">{{ t.name }}</span>
             <span class="n">{{ t.count }}</span>
             <button
@@ -2795,11 +2861,11 @@ function kb(n: number): string {
               type="button"
               :title="`管理标签「${t.name}」：改名 / 勾选成员 / 删除`"
               :aria-label="`管理标签 ${t.name}`"
-              @click.stop="openGroupDialog(t)"
+              @click.stop="openMemberDialog('label', t)"
             >
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
-              </svg>
+                  <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
+                </svg>
             </button>
           </div>
           <input
@@ -2809,6 +2875,89 @@ function kb(n: number): string {
             placeholder="新标签名，回车创建"
             spellcheck="false"
             @keydown.enter.prevent="createSidebarTag"
+          />
+        </template>
+
+        <template v-else>
+          <div class="tag-pane-head">
+            <span class="tag-pane-hint">点组筛选 · 开关整组启停</span>
+            <button
+              class="pane-add"
+              type="button"
+              title="新建 MOD 组并勾选成员"
+              @click="openMemberDialog('group', null)"
+            >
+              ＋ 新建
+            </button>
+          </div>
+          <div
+            class="cat-row tag-nav-row"
+            :class="{ on: !tagFilter }"
+            role="button"
+            tabindex="0"
+            title="显示全部 MOD（清除 MOD 组筛选）"
+            @click="tagFilter = ''"
+            @keydown.enter.prevent="tagFilter = ''"
+            @keydown.space.prevent="tagFilter = ''"
+          >
+            <svg class="grp-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 2.2 13.8 5.4 8 8.6 2.2 5.4z" />
+                <path d="M2.2 8.2 8 11.4l5.8-3.2" />
+                <path d="M2.2 11 8 14.2l5.8-3.2" />
+              </svg>
+            <span class="cat-name">全部 MOD 组</span>
+            <span class="n">{{ store.mods.length }}</span>
+          </div>
+          <div v-if="!store.tags.length" class="side-empty">还没有 MOD 组，输入名称回车创建</div>
+          <div
+            v-for="t in store.tags"
+            :key="t.id"
+            class="cat-row tag-nav-row group-nav-row"
+            :class="{ on: tagFilter === t.id }"
+            role="button"
+            tabindex="0"
+            :title="`${t.name}：启用 ${t.enabledCount} / 共 ${t.count} 个 MOD；点击按 MOD 组筛选`"
+            @click="tagFilter = tagFilter === t.id ? '' : t.id"
+            @keydown.enter.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
+            @keydown.space.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
+          >
+            <svg class="grp-ico"
+              :style="tagStyle(t)" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 2.2 13.8 5.4 8 8.6 2.2 5.4z" />
+                <path d="M2.2 8.2 8 11.4l5.8-3.2" />
+                <path d="M2.2 11 8 14.2l5.8-3.2" />
+              </svg>
+            <span class="cat-name">{{ t.name }}</span>
+            <span class="n">{{ t.enabledCount }}/{{ t.count }}</span>
+            <span
+              class="switch sm"
+              :class="{ on: groupState(t) === 'on', mixed: groupState(t) === 'mixed' }"
+              :title="
+                groupState(t) === 'on'
+                  ? `全部停用「${t.name}」里的 ${t.count} 个 MOD`
+                  : `全部启用「${t.name}」里的 ${t.count} 个 MOD`
+              "
+              @click.stop="switchGroup(t)"
+            />
+            <button
+              class="cat-x cat-edit"
+              type="button"
+              :title="`管理 MOD 组「${t.name}」：改名 / 勾选成员 / 删除`"
+              :aria-label="`管理 MOD 组 ${t.name}`"
+              @click.stop="openMemberDialog('group', t)"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
+                </svg>
+            </button>
+          </div>
+          <input
+            v-model="sidebarGroupDraft"
+            class="cat-input tag-input-side"
+            type="text"
+            placeholder="新 MOD 组名，回车创建"
+            spellcheck="false"
+            @keydown.enter.prevent="createSidebarGroup"
           />
         </template>
       </aside>
@@ -2919,7 +3068,7 @@ function kb(n: number): string {
               type="button"
               :title="`管理「${t.name}」成员：勾选批量加入/移出`"
               :aria-label="`管理 MOD 组 ${t.name}`"
-              @click.stop="openGroupDialog(t)"
+              @click.stop="openMemberDialog('group', t)"
             >
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
@@ -2940,7 +3089,7 @@ function kb(n: number): string {
             class="tag-add"
             type="button"
             title="新建 MOD 组并勾选成员"
-            @click="openGroupDialog(null)"
+            @click="openMemberDialog('group', null)"
           >
             ＋ 组
           </button>
@@ -2980,7 +3129,7 @@ function kb(n: number): string {
           <span class="col-cover" aria-hidden="true" />
           <span class="col-name">MOD</span>
           <span class="col-cat" title="MOD 分类（左侧可新建/重命名）">分类</span>
-          <span class="col-tags" title="MOD 组标签：一个 MOD 可属于多个组">
+          <span class="col-tags" title="标签：用于归类与筛选（与 MOD 组是两套独立数据）">
             <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
               <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
               <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
@@ -2991,7 +3140,27 @@ function kb(n: number): string {
               type="button"
               title="管理标签：左侧栏切到「标签」页"
               aria-label="管理标签"
-              @click.stop="openTagManager()"
+              @click.stop="openTagManager('tags')"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4z" />
+                <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" />
+              </svg>
+            </button>
+          </span>
+          <span class="col-group" title="MOD 组：整组启用 / 停用；一个 MOD 可属于多个组">
+            <svg class="grp-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 2.2 13.8 5.4 8 8.6 2.2 5.4z" />
+              <path d="M2.2 8.2 8 11.4l5.8-3.2" />
+              <path d="M2.2 11 8 14.2l5.8-3.2" />
+            </svg>
+            MOD组
+            <button
+              class="th-manage"
+              type="button"
+              title="管理 MOD 组：左侧栏切到「MOD组」页"
+              aria-label="管理 MOD 组"
+              @click.stop="openTagManager('groups')"
             >
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4z" />
@@ -3011,7 +3180,7 @@ function kb(n: number): string {
             还没有 MOD。
             <p class="empty-sub">
               点右上角「安装 MOD」一次导入多个压缩包（zip / 7z，也可以直接拖进窗口），
-              或从 N 网链接安装。装完会自动部署，省一步。
+              或从 N 网链接安装。装完点右上角「部署」后才会生效。
             </p>
           </template>
           <template v-else-if="q.trim()">
@@ -3021,10 +3190,16 @@ function kb(n: number): string {
               <button class="link" type="button" @click="q = ''">清空搜索</button>
             </p>
           </template>
+          <template v-else-if="labelFilter">
+            这个标签下还没有 MOD
+            <p class="empty-sub">
+              在详情里点标签可以把 MOD 打上标签，或在左侧栏「标签」里勾选成员。
+            </p>
+          </template>
           <template v-else-if="tagFilter">
             这个 MOD 组里还没有 MOD
             <p class="empty-sub">
-              在详情里点组标签可以把 MOD 加进组，或用「多选 → 加入组」批量加。
+              在详情里点 MOD 组可以把 MOD 加进组，或在左侧栏「MOD组」里勾选成员。
             </p>
           </template>
           <template v-else>
@@ -3142,6 +3317,27 @@ function kb(n: number): string {
             </span>
             <span
               class="col-tags"
+              :title="it.labels.length ? `标签：${it.labels.map((l) => l.name).join(' / ')}` : '还没有标签'"
+            >
+              <span v-if="!it.labels.length" class="tag-none">—</span>
+              <template v-else>
+                <span
+                  v-for="l in it.labels.slice(0, 2)"
+                  :key="l.id"
+                  class="tag-chip tg"
+                  :style="tagStyle(l)"
+                >
+                  <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+                    <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+                  </svg>
+                  <span class="tag-chip-name">{{ l.name }}</span>
+                </span>
+                <span v-if="it.labels.length > 2" class="tag-more">+{{ it.labels.length - 2 }}</span>
+              </template>
+            </span>
+            <span
+              class="col-group"
               :title="it.tags.length ? `MOD 组：${it.tags.map((t) => t.name).join(' / ')}` : '还没有加入 MOD 组'"
             >
               <span v-if="!it.tags.length" class="tag-none">—</span>
@@ -3152,9 +3348,10 @@ function kb(n: number): string {
                   class="tag-chip tg"
                   :style="tagStyle(t)"
                 >
-                  <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
-                    <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+                  <svg class="grp-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M8 2.2 13.8 5.4 8 8.6 2.2 5.4z" />
+                    <path d="M2.2 8.2 8 11.4l5.8-3.2" />
+                    <path d="M2.2 11 8 14.2l5.8-3.2" />
                   </svg>
                   <span class="tag-chip-name">{{ t.name }}</span>
                 </span>
@@ -3440,8 +3637,25 @@ function kb(n: number): string {
             </select>
           </div>
           <div class="d-row vtop">
+            <span class="k">标签</span>
+            <span class="v wrap">
+              <span v-if="!store.labels.length" class="muted nowrap">在左侧栏「标签」里新建</span>
+              <button
+                v-for="l in store.labels"
+                :key="l.id"
+                class="tag-pick"
+                :class="{ on: selected.labels.some((x) => x.id === l.id) }"
+                type="button"
+                @click="toggleModLabel(l.id)"
+              >
+                {{ l.name }}
+              </button>
+            </span>
+          </div>
+          <div class="d-row vtop">
             <span class="k">MOD组</span>
             <span class="v wrap">
+              <span v-if="!store.tags.length" class="muted nowrap">在左侧栏「MOD组」里新建</span>
               <button
                 v-for="t in store.tags"
                 :key="t.id"
@@ -3452,14 +3666,6 @@ function kb(n: number): string {
               >
                 {{ t.name }}
               </button>
-              <input
-                v-model="tagDraft"
-                class="tag-input"
-                type="text"
-                placeholder="新建组，回车"
-                spellcheck="false"
-                @keydown.enter.prevent="createTag"
-              />
             </span>
           </div>
           </div>
@@ -3626,52 +3832,56 @@ function kb(n: number): string {
       </template>
     </Modal>
 
-    <!-- MOD 组管理：勾选一批 MOD 批量加入/移出 -->
+    <!-- MOD 组 / 标签 管理：勾选一批 MOD 批量加入/移出 -->
     <Modal
-      :open="groupOpen"
+      :open="memberOpen"
       wide
       :layer="60"
-      :title="groupEdit ? `MOD 组 · ${groupEdit.name}` : '新建 MOD 组'"
-      @close="groupOpen = false"
+      :title="memberEdit ? `${memberNoun} · ${memberEdit.name}` : `新建${memberNoun}`"
+      @close="memberOpen = false"
     >
       <p class="dlg-hint">
-        勾选要加入这个组的 MOD（可搜索；已勾选的是当前成员，取消勾选即移出）。
+        {{
+          memberKind === 'group'
+            ? '勾选要加入这个 MOD 组的 MOD（可搜索；已勾选的是当前成员，取消勾选即移出）。'
+            : '勾选要打上这个标签的 MOD（可搜索；已勾选的是当前成员，取消勾选即移出）。标签只用于归类与筛选。'
+        }}
       </p>
       <div class="edit-form">
         <label class="fld">
-          <span>组名</span>
+          <span>{{ memberKind === 'group' ? '组名' : '标签名' }}</span>
           <input
-            v-model="groupName"
+            v-model="memberName"
             type="text"
-            placeholder="例如：基础前置 / 画质 / 正在测试"
+            :placeholder="memberKind === 'group' ? '例如：基础前置 / 画质 / 正在测试' : '例如：画面 / 玩法 / 待测试'"
             spellcheck="false"
           />
         </label>
       </div>
       <div class="grp-tools">
         <input
-          v-model="groupQ"
+          v-model="memberQ"
           class="grp-search"
           type="search"
           placeholder="搜索 MOD 名字 / 作者 / 备注"
           spellcheck="false"
         />
-        <span class="grp-count">已选 {{ groupPick.length }} / {{ store.mods.length }}</span>
-        <button class="mini" type="button" @click="groupPickAll">全选当前</button>
-        <button class="mini" type="button" @click="groupPick = []">清空</button>
+        <span class="grp-count">已选 {{ memberPick.length }} / {{ store.mods.length }}</span>
+        <button class="mini" type="button" @click="memberPickAll">全选当前</button>
+        <button class="mini" type="button" @click="memberPick = []">清空</button>
       </div>
       <div class="grp-list">
-        <div v-if="!groupCandidates.length" class="tree-more">没有匹配的 MOD</div>
+        <div v-if="!memberCandidates.length" class="tree-more">没有匹配的 MOD</div>
         <button
-          v-for="m in groupCandidates"
+          v-for="m in memberCandidates"
           :key="m.id"
           class="grp-row"
-          :class="{ on: groupPick.includes(m.id) }"
+          :class="{ on: memberPick.includes(m.id) }"
           type="button"
-          @click="toggleGroupPick(m.id)"
+          @click="toggleMemberPick(m.id)"
         >
-          <span class="pick" :class="{ on: groupPick.includes(m.id) }">{{
-            groupPick.includes(m.id) ? '✓' : ''
+          <span class="pick" :class="{ on: memberPick.includes(m.id) }">{{
+            memberPick.includes(m.id) ? '✓' : ''
           }}</span>
           <span class="grp-name">{{ m.name }}</span>
           <span class="grp-cat">{{ categoryNameOf(m) }}</span>
@@ -3679,17 +3889,17 @@ function kb(n: number): string {
         </button>
       </div>
       <template #foot>
-        <button v-if="groupEdit" class="btn ghost grp-del" type="button" @click="deleteGroupDialog">
-          删除该组
+        <button v-if="memberEdit" class="btn ghost grp-del" type="button" @click="deleteMemberDialog">
+          删除该{{ memberKind === 'group' ? '组' : '标签' }}
         </button>
-        <button class="btn ghost" type="button" @click="groupOpen = false">取消</button>
+        <button class="btn ghost" type="button" @click="memberOpen = false">取消</button>
         <button
           class="btn primary"
           type="button"
-          :disabled="groupSaving || !groupName.trim()"
-          @click="saveGroupDialog"
+          :disabled="memberSaving || !memberName.trim()"
+          @click="saveMemberDialog"
         >
-          {{ groupSaving ? '保存中…' : `保存（${groupPick.length} 个）` }}
+          {{ memberSaving ? '保存中…' : `保存（${memberPick.length} 个）` }}
         </button>
       </template>
     </Modal>
@@ -4480,7 +4690,7 @@ function kb(n: number): string {
             <option v-for="c in store.categories" :key="c.id" :value="c.id">{{ c.name }}</option>
           </select>
         </label>
-        <span class="opt-hint">装完后自动部署一次</span>
+        <span class="opt-hint">安装只入库，点右上角「部署」才生效</span>
       </div>
       
       
@@ -6621,8 +6831,8 @@ function kb(n: number): string {
 .list-head,
 .row {
   display: grid;
-  /* 拖动 34 | 封面 64 | MOD 1fr | 分类 96 | 标签 118 | 覆盖 64 | 冲突 108 | 上移 34 | 下移 34 | 启用 40 */
-  grid-template-columns: 34px 64px minmax(0, 1fr) 96px 118px 64px 108px 34px 34px 40px;
+  /* 拖动 34 | 封面 64 | MOD 1fr | 分类 96 | 标签 118 | MOD组 118 | 覆盖 64 | 冲突 108 | 上移 34 | 下移 34 | 启用 40 */
+  grid-template-columns: 34px 64px minmax(0, 1fr) 96px 118px 118px 64px 108px 34px 34px 40px;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;
@@ -7069,6 +7279,50 @@ function kb(n: number): string {
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: 7px;
+}
+.mods-page .deploy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--m-line);
+  background: rgba(14, 12, 8, 0.55);
+  color: var(--m-text-2);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mods-page .deploy-chip .deploy-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.mods-page .deploy-chip.ok {
+  color: #7ee8c0;
+  border-color: rgba(61, 240, 165, 0.35);
+  background: rgba(61, 240, 165, 0.08);
+}
+.mods-page .deploy-chip.busy {
+  color: var(--m-gold);
+  border-color: rgba(255, 215, 94, 0.4);
+  background: rgba(255, 215, 94, 0.1);
+}
+.mods-page .deploy-chip.warn {
+  color: #ffd166;
+  border-color: rgba(255, 209, 102, 0.38);
+  background: rgba(255, 209, 102, 0.09);
+}
+.mods-page .deploy-chip.err {
+  color: #ff8aac;
+  border-color: rgba(255, 107, 149, 0.4);
+  background: rgba(255, 107, 149, 0.12);
 }
 .mods-page .mh-actions .btn {
   height: 31px;
@@ -7535,7 +7789,7 @@ function kb(n: number): string {
 .mods-page .list-head,
 .mods-page .row {
   display: grid;
-  grid-template-columns: 24px 42px minmax(0, 1fr) 76px 104px 54px 96px 24px 24px 40px;
+  grid-template-columns: 24px 42px minmax(0, 1fr) 76px 104px 104px 54px 96px 24px 24px 40px;
   align-items: center;
   column-gap: 8px;
 }
@@ -8908,14 +9162,16 @@ function kb(n: number): string {
 }
 
 /* ---- 标签列（独立一列，带清晰标签图标） ---- */
-.mods-page .list-head .col-tags {
+.mods-page .list-head .col-tags,
+.mods-page .list-head .col-group {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
   color: var(--m-text-2);
 }
-.mods-page .list-head .col-tags .tag-ico {
+.mods-page .list-head .col-tags .tag-ico,
+.mods-page .list-head .col-group .grp-ico {
   width: 11px;
   height: 11px;
   color: var(--m-gold);
@@ -8945,7 +9201,8 @@ function kb(n: number): string {
   background: rgba(255, 215, 94, 0.12);
   border-color: rgba(255, 215, 94, 0.38);
 }
-.mods-page .col-tags {
+.mods-page .col-tags,
+.mods-page .col-group {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -8955,6 +9212,12 @@ function kb(n: number): string {
   white-space: nowrap;
 }
 .tag-ico {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  display: block;
+}
+.grp-ico {
   flex: none;
   width: 10px;
   height: 10px;
@@ -8976,7 +9239,8 @@ function kb(n: number): string {
   line-height: 1;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
 }
-.tag-chip.tg .tag-ico {
+.tag-chip.tg .tag-ico,
+.tag-chip.tg .grp-ico {
   width: 10px;
   height: 10px;
   stroke-width: 1.8;
@@ -9363,11 +9627,11 @@ function kb(n: number): string {
   color: var(--m-gold);
 }
 
-/* ---- 侧栏：分类 / 标签 页签 ---- */
+/* ---- 侧栏：分类 / 标签 / MOD组 页签 ---- */
 .mods-page .side-tabs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
+  grid-template-columns: 1fr 1fr 1.15fr;
+  gap: 3px;
   padding: 3px;
   margin: 2px 0 8px;
   border-radius: 9px;
@@ -9378,15 +9642,17 @@ function kb(n: number): string {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 2px;
   height: 26px;
-  padding: 0 4px;
+  min-width: 0;
+  padding: 0 2px;
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--m-text-3);
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
 }
@@ -9405,8 +9671,8 @@ function kb(n: number): string {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 .mods-page .side-tab-n {
-  font: 600 8.5px/1 var(--m-mono);
-  padding: 1px 4px;
+  font: 600 8px/1 var(--m-mono);
+  padding: 1px 3px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.07);
   color: var(--m-text-3);
@@ -9450,14 +9716,22 @@ function kb(n: number): string {
 .mods-page .tag-nav-row {
   gap: 5px;
 }
-.mods-page .tag-nav-row .tag-ico {
+.mods-page .tag-nav-row .tag-ico,
+.mods-page .tag-nav-row .grp-ico {
   width: 11px;
   height: 11px;
   color: hsl(var(--tg, 42) 88% 68%);
   transition: color 140ms ease;
 }
-.mods-page .tag-nav-row.on .tag-ico {
+.mods-page .tag-nav-row.on .tag-ico,
+.mods-page .tag-nav-row.on .grp-ico {
   color: var(--m-gold);
+}
+.mods-page .group-nav-row {
+  gap: 4px;
+}
+.mods-page .group-nav-row .switch {
+  flex: none;
 }
 .mods-page .tag-nav-row .cat-name {
   font-size: 12px;
@@ -9490,7 +9764,7 @@ function kb(n: number): string {
   }
   .mods-page .list-head,
   .mods-page .row {
-    grid-template-columns: 22px 38px minmax(0, 1fr) 64px 86px 46px 80px 22px 22px 36px;
+    grid-template-columns: 22px 38px minmax(0, 1fr) 64px 84px 84px 46px 80px 22px 22px 36px;
     column-gap: 6px;
   }
   .mods-page .mh-count {
@@ -9505,7 +9779,12 @@ function kb(n: number): string {
   .mods-page .list-head .col-conf,
   .mods-page .row .col-conf,
   .mods-page .list-head .col-tags,
-  .mods-page .row .col-tags {
+  .mods-page .row .col-tags,
+  .mods-page .list-head .col-group,
+  .mods-page .row .col-group {
+    display: none;
+  }
+  .mods-page .deploy-chip {
     display: none;
   }
 }

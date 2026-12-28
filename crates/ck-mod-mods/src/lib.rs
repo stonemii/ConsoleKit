@@ -219,6 +219,32 @@ const MIGRATIONS: &[(i64, &str)] = &[(
          ALTER TABLE mods_item ADD COLUMN kind TEXT NOT NULL DEFAULT 'mod';
          CREATE INDEX IF NOT EXISTS idx_mods_item_kind ON mods_item(game_id, kind);",
     ),
+    (
+        16,
+        // 标签与 MOD 组彻底分开：
+        //   - mods_tag / mods_item_tag 继续表示 MOD 组（整组启停语义）
+        //   - 新增 mods_label / mods_item_label 表示普通标签（只做归类/展示/筛选，不影响启停）
+        // 另外记录「部署计划有改动、待用户点部署」的脏标记，部署成功后清除。
+        "CREATE TABLE IF NOT EXISTS mods_label (
+            id      TEXT PRIMARY KEY,
+            game_id TEXT NOT NULL,
+            name    TEXT NOT NULL,
+            color   INTEGER NOT NULL DEFAULT 0,
+            sort    INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS idx_mods_label_game ON mods_label(game_id);
+         CREATE TABLE IF NOT EXISTS mods_item_label (
+            mod_id   TEXT NOT NULL,
+            label_id TEXT NOT NULL,
+            PRIMARY KEY (mod_id, label_id)
+         );
+         CREATE TABLE IF NOT EXISTS mods_deploy_dirty (
+            game_id TEXT PRIMARY KEY,
+            dirty   INTEGER NOT NULL DEFAULT 0,
+            reason  TEXT NOT NULL DEFAULT '',
+            at      INTEGER NOT NULL DEFAULT 0
+         );",
+    ),
 ];
 
 /// 标准 base64 编码（封面只有一张，够用，不为此引依赖）
@@ -475,6 +501,39 @@ impl ModsHandle {
             .publish("mods.changed", &json!({ "what": what, "at": now_millis() }));
     }
 
+    /// 标记当前游戏的「部署计划有改动，等用户点部署」。
+    fn mark_deploy_dirty(&self, reason: &str) {
+        let gid = self.active_game().id;
+        let _ = self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mods_deploy_dirty (game_id, dirty, reason, at) VALUES (?1, 1, ?2, ?3)
+                 ON CONFLICT(game_id) DO UPDATE SET dirty=1, reason=excluded.reason, at=excluded.at",
+                params![gid, reason, now_millis()],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))
+        });
+    }
+
+    fn clear_deploy_dirty(&self, gid: &str) {
+        let _ = self.db.with_conn(|conn| {
+            conn.execute("DELETE FROM mods_deploy_dirty WHERE game_id=?1", params![gid])
+                .map_err(|e| KernelError::Db(e.to_string()))
+        });
+    }
+
+    fn deploy_dirty_of(&self, gid: &str) -> (bool, String) {
+        self.db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT dirty, reason FROM mods_deploy_dirty WHERE game_id=?1",
+                    params![gid],
+                    |r| Ok((r.get::<_, i64>(0)? == 1, r.get::<_, String>(1)?)),
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+            })
+            .unwrap_or((false, String::new()))
+    }
+
     // ---------------- 设置 ----------------
 
     /// 当前游戏（默认赛博朋克 2077）
@@ -685,8 +744,12 @@ impl ModsHandle {
             )
             .map_err(|e| KernelError::Db(e.to_string()))
         })?;
+        // 部署只由用户点「部署」触发：库里有改动时 deployPending=true，直到部署成功才清掉。
+        let (deploy_pending, deploy_reason) = self.deploy_dirty_of(gid);
         let deploy_status = if deploy_files == 0 && deployed_files == 0 {
             "none"
+        } else if deploy_pending {
+            if deployed_files == 0 { "undeployed" } else { "partial" }
         } else if deployed_files == 0 {
             "undeployed"
         } else if deployed_files != deploy_files {
@@ -700,6 +763,9 @@ impl ModsHandle {
             // 跨盘是硬链接的硬门槛，这里先给出判断，UI 用来说明"为何会降级"
             "sameVolume": same_volume(&s),
             "deployStatus": deploy_status,
+            // 库里有改动、还没点部署：区别于「已全部部署」
+            "deployPending": deploy_pending,
+            "deployReason": deploy_reason,
             "deployFiles": deploy_files,
             "deployedFiles": deployed_files,
         }))
@@ -923,6 +989,39 @@ impl ModsHandle {
                 acc.entry(mid).or_insert_with(Vec::new).push(tag);
                 acc
             });
+        // 每个 MOD 的标签（与 MOD 组是两套独立数据，互不混用）
+        let mod_labels: std::collections::HashMap<String, Vec<Value>> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT il.mod_id, l.id, l.name, l.color
+                         FROM mods_item_label il JOIN mods_label l ON l.id = il.label_id
+                         ORDER BY l.sort, l.name",
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            json!({
+                                "id": r.get::<_, String>(1)?,
+                                "name": r.get::<_, String>(2)?,
+                                "color": r.get::<_, i64>(3)?,
+                            }),
+                        ))
+                    })
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .fold(std::collections::HashMap::new(), |mut acc, (mid, label)| {
+                acc.entry(mid).or_insert_with(Vec::new).push(label);
+                acc
+            });
         let deployed: std::collections::HashMap<String, i64> = self
             .db
             .with_conn(|conn| {
@@ -1012,6 +1111,7 @@ impl ModsHandle {
                     }
                     it["deployedFiles"] = json!(deployed.get(&id).copied().unwrap_or(0));
                     it["tags"] = json!(mod_tags.get(&id).cloned().unwrap_or_default());
+                    it["labels"] = json!(mod_labels.get(&id).cloned().unwrap_or_default());
                     it["overrideOut"] = json!(ov_out.get(&id).copied().unwrap_or(0));
                     it["overrideIn"] = json!(ov_in.get(&id).copied().unwrap_or(0));
                     it["requires"] = json!(mod_requires.get(&id).cloned().unwrap_or_default());
@@ -1114,6 +1214,7 @@ impl ModsHandle {
         let id = str_arg(args, "id")?;
         let mut assign: Vec<String> = Vec::new();
         let mut vals: Vec<String> = Vec::new();
+        let mut name_changed = false;
 
         if let Some(name) = opt_str(args, "name") {
             let name = name.trim().to_string();
@@ -1122,6 +1223,7 @@ impl ModsHandle {
             }
             vals.push(name);
             assign.push(format!("name=?{}", vals.len()));
+            name_changed = true;
         }
         if let Some(cat) = opt_str(args, "categoryId") {
             let cat = cat.trim().to_string();
@@ -1165,14 +1267,18 @@ impl ModsHandle {
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(())
         })?;
+        if name_changed {
+            // 名称参与冲突兜底顺序（字典序），改名可能改变赢家
+            self.mark_deploy_dirty("改名 MOD");
+        }
         self.changed("mod");
         Ok(json!({ "ok": true, "updated": assign.len() - 1 }))
     }
 
-    /// 开关：改状态 **并立刻增量同步部署**。
+    /// 开关：只改库里的启用状态，**不直接写游戏目录**。
     ///
-    /// 只改数据库的话，用户拨了开关游戏里毫无变化——「生效」必须落到文件上。
-    /// 没设游戏目录时只改状态（还没法部署），并在返回里说明。
+    /// 部署统一由用户点「部署」触发（返回 pending=true 表示有改动待部署）；
+    /// 这样安装、启停、改规则的行为一致，也不会出现「拨一下开关把别的待部署包一起带上」。
     fn mod_set_enabled(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
         let kind: String = self
@@ -1202,17 +1308,13 @@ impl ModsHandle {
             Ok(())
         })?;
         self.changed("mod");
-
-        let sync = match self.sync_deploy(if enabled { "enable" } else { "disable" }) {
-            Ok(v) => json!({ "synced": true, "detail": v }),
-            Err(e) => json!({ "synced": false, "error": e.to_string() }),
-        };
-        Ok(json!({ "id": id, "enabled": enabled, "sync": sync }))
+        self.mark_deploy_dirty(if enabled { "启用 MOD" } else { "停用 MOD" });
+        Ok(json!({ "id": id, "enabled": enabled, "pending": true }))
     }
 
     // ---------------- 批量操作 ----------------
 
-    /// 批量启用/停用。**只同步一次**部署——逐条开关在 50 个 MOD 时会同步 50 次。
+    /// 批量启用/停用：只改库状态并标记待部署（真正写入游戏目录要用户点「部署」）。
     fn mod_bulk_set_enabled(&self, args: &Value) -> Result<Value, KernelError> {
         let ids: Vec<String> = args
             .get("ids")
@@ -1245,11 +1347,8 @@ impl ModsHandle {
             Ok(n)
         })?;
         self.changed("mod");
-        let sync = match self.sync_deploy(if enabled { "bulk-on" } else { "bulk-off" }) {
-            Ok(v) => json!({ "synced": true, "detail": v }),
-            Err(e) => json!({ "synced": false, "error": e.to_string() }),
-        };
-        Ok(json!({ "affected": n, "enabled": enabled, "sync": sync }))
+        self.mark_deploy_dirty(if enabled { "批量启用 MOD" } else { "批量停用 MOD" });
+        Ok(json!({ "affected": n, "enabled": enabled, "pending": true }))
     }
 
     /// 批量归类（categoryId 空 = 未分类）
@@ -1387,6 +1486,7 @@ impl ModsHandle {
             }
             if adopted > 0 {
                 self.changed("mod");
+                self.mark_deploy_dirty("收编目录");
             }
         }
 
@@ -1434,7 +1534,7 @@ impl ModsHandle {
     /// 导出清单：按**名字**引用（跨机器迁移不该依赖本机 id）
     fn manifest_export(&self) -> Result<Value, KernelError> {
         let gid = self.active_game().id;
-        let (mods, cats, groups, overrides) = self.db.with_conn(|conn| {
+        let (mods, cats, groups, labels, overrides) = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT m.name, m.version, m.author, m.source_url, m.notes, m.enabled, m.sort_order,
@@ -1474,6 +1574,17 @@ impl ModsHandle {
 
             let mut stmt = conn
                 .prepare(
+                    "SELECT il.mod_id, l.name FROM mods_item_label il JOIN mods_label l ON l.id = il.label_id",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let labels = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+
+            let mut stmt = conn
+                .prepare(
                     "SELECT w.name, l.name FROM mods_override o
                        JOIN mods_item w ON w.id = o.winner_id
                        JOIN mods_item l ON l.id = o.loser_id
@@ -1485,7 +1596,7 @@ impl ModsHandle {
                 .map_err(|e| KernelError::Db(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| KernelError::Db(e.to_string()))?;
-            Ok((mods, Vec::<String>::new(), groups, overrides))
+            Ok((mods, Vec::<String>::new(), groups, labels, overrides))
         })?;
         let _ = cats;
 
@@ -1497,10 +1608,15 @@ impl ModsHandle {
                     .filter(|(mid, _)| mid == id)
                     .map(|(_, n)| n.clone())
                     .collect();
+                let ls: Vec<String> = labels
+                    .iter()
+                    .filter(|(mid, _)| mid == id)
+                    .map(|(_, n)| n.clone())
+                    .collect();
                 json!({
                     "name": name, "version": version, "author": author, "sourceUrl": src,
                     "notes": notes, "enabled": enabled, "sortOrder": order,
-                    "category": cat, "groups": gs,
+                    "category": cat, "groups": gs, "labels": ls,
                 })
             })
             .collect();
@@ -1557,6 +1673,7 @@ impl ModsHandle {
         let mut missing: Vec<String> = Vec::new();
         let mut cats_created = 0usize;
         let mut groups_created = 0usize;
+        let mut labels_created = 0usize;
 
         for m in doc.get("mods").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
             let name = m.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -1616,6 +1733,24 @@ impl ModsHandle {
                     .map_err(|e| KernelError::Db(e.to_string()))
                 });
             }
+            // 标签（与 MOD 组分开存）
+            for l in m.get("labels").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                let lname = l.as_str().unwrap_or_default();
+                if lname.is_empty() {
+                    continue;
+                }
+                let (lid, created) = self.find_or_create_label(lname, gid)?;
+                if created {
+                    labels_created += 1;
+                }
+                let _ = self.db.with_conn(|conn| {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO mods_item_label (mod_id, label_id) VALUES (?1, ?2)",
+                        params![id, lid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))
+                });
+            }
             matched += 1;
         }
 
@@ -1639,9 +1774,13 @@ impl ModsHandle {
         }
 
         self.changed("mod");
+        if matched > 0 {
+            self.mark_deploy_dirty("导入清单");
+        }
         Ok(json!({
             "matched": matched, "missing": missing,
             "categoriesCreated": cats_created, "groupsCreated": groups_created,
+            "labelsCreated": labels_created,
             "overrides": overrides,
         }))
     }
@@ -1665,6 +1804,39 @@ impl ModsHandle {
             conn.execute(
                 "INSERT INTO mods_category (id, name, sort, color, game_id) VALUES (?1,?2,?3,?4,?5)",
                 params![id, name, 0i64, 0i64, gid],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        Ok((id, true))
+    }
+
+    fn find_or_create_label(&self, name: &str, gid: &str) -> Result<(String, bool), KernelError> {
+        let existing: Option<String> = self.db.with_conn(|conn| {
+            let found = conn
+                .query_row(
+                    "SELECT id FROM mods_label WHERE name=?1 AND game_id=?2",
+                    params![name, gid],
+                    |r| r.get(0),
+                )
+                .ok();
+            Ok(found)
+        })?;
+        if let Some(id) = existing {
+            return Ok((id, false));
+        }
+        let id = new_id("lbl");
+        self.db.with_conn(|conn| {
+            let sort: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(sort), 0) + 1 FROM mods_label WHERE game_id=?1",
+                    [gid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            conn.execute(
+                "INSERT INTO mods_label (id, game_id, name, color, sort) VALUES (?1,?2,?3,?4,?5)",
+                params![id, gid, name, sort, sort],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(())
@@ -2897,23 +3069,14 @@ impl ModsHandle {
                     return Ok(json!({ "name": fw.name, "status": "present", "skipped": true }));
                 }
             }
-            // 库里已有同名条目（可能被停用/未部署）：先尝试启用并同步部署，不重复下载
+            // 库里已有同名条目（可能被停用/未部署）：先启用，不重复下载；部署由用户点「部署」触发
             if let Some(id) = self.framework_library_row(fw.name) {
                 let _ = self.mod_set_enabled(&json!({ "id": id, "enabled": true }));
-                if let Some(g) = &game_dir {
-                    if g.join(fw.path).exists() {
-                        self.changed("framework");
-                        return Ok(json!({
-                            "name": fw.name, "status": "enabled", "modId": id, "skipped": true
-                        }));
-                    }
-                } else {
-                    self.changed("framework");
-                    return Ok(json!({
-                        "name": fw.name, "status": "enabled", "modId": id, "skipped": true,
-                        "deployed": { "synced": false, "error": "还没配置游戏目录，已入库存放，配置后部署即可生效" }
-                    }));
-                }
+                self.changed("framework");
+                return Ok(json!({
+                    "name": fw.name, "status": "enabled", "modId": id, "skipped": true,
+                    "pending": true
+                }));
             }
             let repo = fw.repo.ok_or_else(|| {
                 KernelError::Module(format!(
@@ -2955,8 +3118,8 @@ impl ModsHandle {
                 "sourceUrl": rel.html_url,
                 "notes": format!("部署中心自动下载的前置框架（{repo} {}）", rel.tag),
             }));
-            // 显式启用：既保证开关是开着的，也触发一次增量部署把文件落到游戏目录
-            let enabled = self.mod_set_enabled(&json!({ "id": mod_id, "enabled": true }))?;
+            // 显式启用；不自动部署（留给用户点「部署」）
+            self.mod_set_enabled(&json!({ "id": mod_id, "enabled": true }))?;
             self.changed("framework");
             self.framework_progress(fw.name, "done", 1, 1);
             Ok(json!({
@@ -2970,7 +3133,7 @@ impl ModsHandle {
                 "path": path.to_string_lossy(),
                 "repo": repo,
                 "pageUrl": rel.html_url,
-                "deployed": enabled.get("sync").cloned().unwrap_or(Value::Null),
+                "pending": true,
             }))
         })();
         self.framework_busy.store(false, Ordering::SeqCst);
@@ -3072,7 +3235,8 @@ impl ModsHandle {
             Ok(n)
         })?;
         self.changed("profile");
-        Ok(json!({ "applied": n }))
+        self.mark_deploy_dirty("应用 Profile");
+        Ok(json!({ "applied": n, "pending": true }))
     }
 
     fn profile_remove(&self, args: &Value) -> Result<Value, KernelError> {
@@ -3296,12 +3460,208 @@ impl ModsHandle {
             Ok(n)
         })?;
         self.changed("mod");
-        // 组成员状态变了，整组文件增减要立刻落盘（一次同步，不是每个成员一次）
-        let sync = match self.sync_deploy(if enabled { "group-on" } else { "group-off" }) {
-            Ok(v) => json!({ "synced": true, "detail": v }),
-            Err(e) => json!({ "synced": false, "error": e.to_string() }),
+        self.mark_deploy_dirty(if enabled { "MOD 组全部启用" } else { "MOD 组全部停用" });
+        Ok(json!({ "affected": n, "enabled": enabled, "pending": true }))
+    }
+
+    // ---------------- 标签（与 MOD 组是两套独立数据） ----------------
+    // mods_label / mods_item_label：只是归类/展示/筛选，没有开关语义，也不参与部署。
+
+    fn label_list(&self) -> Result<Value, KernelError> {
+        let gid = self.active_game().id;
+        let rows = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT l.id, l.name, l.color,
+                            (SELECT COUNT(*) FROM mods_item_label il
+                               JOIN mods_item m ON m.id = il.mod_id
+                              WHERE il.label_id = l.id AND m.game_id = ?1 AND m.kind = 'mod') AS n
+                     FROM mods_label l WHERE l.game_id = ?1 ORDER BY l.sort, l.name",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([gid], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "color": r.get::<_, i64>(2)?,
+                        "count": r.get::<_, i64>(3)?,
+                    }))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows)
+        })?;
+        Ok(json!({ "items": rows }))
+    }
+
+    fn label_save(&self, args: &Value) -> Result<Value, KernelError> {
+        let gid = self.active_game().id;
+        let name = str_arg(args, "name")?.trim().to_string();
+        if name.is_empty() {
+            return Err(KernelError::Module("标签名不能为空".into()));
+        }
+        let color = args.get("color").and_then(|v| v.as_i64());
+        let id = opt_str(args, "id").filter(|s| !s.is_empty());
+        let id = match id {
+            Some(id) => {
+                self.db.with_conn(|conn| {
+                    let dup: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM mods_label
+                              WHERE game_id=?1 AND id<>?2 AND lower(name)=lower(?3)",
+                            params![gid, id, name],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| KernelError::Db(e.to_string()))?;
+                    if dup > 0 {
+                        return Err(KernelError::Module("已经有同名标签了".into()));
+                    }
+                    match color {
+                        Some(c) => conn.execute(
+                            "UPDATE mods_label SET name=?1, color=?2 WHERE id=?3 AND game_id=?4",
+                            params![name, c, id, gid],
+                        ),
+                        None => conn.execute(
+                            "UPDATE mods_label SET name=?1 WHERE id=?2 AND game_id=?3",
+                            params![name, id, gid],
+                        ),
+                    }
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                    Ok(())
+                })?;
+                id
+            }
+            None => {
+                // 同名不重复建（大小写不敏感），直接把已有的还回去
+                let existing = self
+                    .db
+                    .with_conn(|conn| {
+                        let hit = conn
+                            .query_row(
+                                "SELECT id FROM mods_label WHERE game_id=?1 AND lower(name)=lower(?2)",
+                                params![gid, name],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok();
+                        Ok(hit)
+                    })
+                    .unwrap_or(None);
+                if let Some(id) = existing {
+                    return Ok(json!({ "id": id, "existing": true }));
+                }
+                let id = new_id("lbl");
+                self.db.with_conn(|conn| {
+                    let sort: i64 = conn
+                        .query_row(
+                            "SELECT COALESCE(MAX(sort), 0) + 1 FROM mods_label WHERE game_id=?1",
+                            [gid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(1);
+                    conn.execute(
+                        "INSERT INTO mods_label (id, game_id, name, color, sort) VALUES (?1,?2,?3,?4,?5)",
+                        params![id, gid, name, color.unwrap_or(sort), sort],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                    Ok(())
+                })?;
+                id
+            }
         };
-        Ok(json!({ "affected": n, "enabled": enabled, "sync": sync }))
+        self.changed("label");
+        Ok(json!({ "id": id }))
+    }
+
+    fn label_remove(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let gid = self.active_game().id;
+        self.db.with_conn(|conn| {
+            conn.execute("DELETE FROM mods_item_label WHERE label_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_label WHERE id=?1 AND game_id=?2", params![id, gid])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        self.changed("label");
+        Ok(json!({ "ok": true }))
+    }
+
+    /// 设置一个 MOD 的标签集合（整体覆盖）
+    fn mod_set_labels(&self, args: &Value) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let gid = self.active_game().id;
+        let labels: Vec<String> = args
+            .get("labelIds")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        self.db.with_conn(|conn| {
+            conn.execute("DELETE FROM mods_item_label WHERE mod_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            for l in &labels {
+                conn.execute(
+                    "INSERT OR IGNORE INTO mods_item_label (mod_id, label_id)
+                     SELECT ?1, id FROM mods_label WHERE id=?2 AND game_id=?3",
+                    params![id, l, gid],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            Ok(())
+        })?;
+        self.changed("label");
+        Ok(json!({ "id": id, "count": labels.len() }))
+    }
+
+    /// 覆盖某个标签的成员（整体替换）：标签管理弹窗里勾选多个 MOD 后一次保存
+    fn label_set_members(&self, args: &Value) -> Result<Value, KernelError> {
+        let label = opt_str(args, "labelId")
+            .or_else(|| opt_str(args, "id"))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| KernelError::Module("missing labelId".into()))?;
+        let gid = self.active_game().id;
+        let ids: Vec<String> = args
+            .get("modIds")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        let exists: i64 = self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM mods_label WHERE id=?1 AND game_id=?2",
+                params![label, gid],
+                |r| r.get(0),
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))
+        })?;
+        if exists == 0 {
+            return Err(KernelError::Module("这个标签不属于当前游戏".into()));
+        }
+        let n = self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM mods_item_label WHERE label_id=?1
+                   AND mod_id IN (SELECT id FROM mods_item WHERE game_id=?2)",
+                params![label, gid],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mut n = 0usize;
+            for id in &ids {
+                n += conn
+                    .execute(
+                        "INSERT OR IGNORE INTO mods_item_label (mod_id, label_id)
+                         SELECT id, ?1 FROM mods_item WHERE id=?2 AND game_id=?3 AND kind='mod'",
+                        params![label, id, gid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            conn.execute("COMMIT", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(n)
+        })?;
+        self.changed("label");
+        Ok(json!({ "labelId": label, "count": n }))
     }
 
     // ---------------- 两两覆盖规则 ----------------
@@ -3502,11 +3862,8 @@ impl ModsHandle {
             ));
         }
         self.changed("override");
-        let sync = match self.sync_deploy("override") {
-            Ok(v) => json!({ "synced": true, "detail": v }),
-            Err(e) => json!({ "synced": false, "error": e.to_string() }),
-        };
-        Ok(json!({ "id": id, "count": losers.len(), "sync": sync }))
+        self.mark_deploy_dirty("覆盖规则变更");
+        Ok(json!({ "id": id, "count": losers.len(), "pending": true }))
     }
 
     // ---------------- 安装 / 部署 / 卸载 ----------------
@@ -3690,6 +4047,8 @@ impl ModsHandle {
             Ok(())
         })?;
         self.changed("install");
+        // 安装只入库，不自动部署；用户点「部署」后才写入游戏目录
+        self.mark_deploy_dirty("安装 MOD");
         Ok(json!({
             "id": id, "name": name, "files": extracted.len(), "bytes": bytes,
             "archives": archives, "resources": resources, "wrapper": wrapper,
@@ -3756,122 +4115,6 @@ impl ModsHandle {
             cands.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.mod_id.cmp(&b.mod_id)));
         }
         Ok(plan)
-    }
-
-    /// 增量同步部署：只处理「该有的和现有的」差异。
-    ///
-    /// 与 `deploy()` 的区别：`deploy()` 是全量重建（先清后写），这里只动变化的文件——
-    /// 单条 MOD 开关一次只影响它自己那几十个文件，不必把整个游戏目录重写一遍。
-    fn sync_deploy(&self, reason: &str) -> Result<Value, KernelError> {
-        let (game, _mods) = self.dirs()?;
-        let gid = self.active_game().id;
-        let plan = self.plan()?;
-
-        // 现状：我们部署过哪些路径、归属谁
-        let current = self.db.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare("SELECT rel_path, mod_id FROM mods_deployed WHERE game_id=?1")
-                .map_err(|e| KernelError::Db(e.to_string()))?;
-            let rows = stmt
-                .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| KernelError::Db(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| KernelError::Db(e.to_string()))?;
-            Ok(rows)
-        })?;
-        let current: std::collections::HashMap<String, String> = current.into_iter().collect();
-
-        // 期望：每个路径的胜者
-        let desired: Vec<(String, engine::Candidate)> =
-            plan.winners().map(|(rel, w)| (rel.clone(), w.clone())).collect();
-
-        let mut removed = 0u32;
-        let mut added = 0u32;
-        let mut copied = 0u32;
-        let mut failed = 0u32;
-
-        // 1) 先删：不再需要，或换了主人（换主人要重新落盘）
-        for (rel, owner) in &current {
-            let keep = desired
-                .iter()
-                .find(|(r, _)| r == rel)
-                .map(|(_, w)| &w.mod_id == owner)
-                .unwrap_or(false);
-            if keep {
-                continue;
-            }
-            let target = game.join(rel);
-            if target.is_file() && std::fs::remove_file(&target).is_ok() {
-                removed += 1;
-            }
-            let mut dir = target.parent().map(|p| p.to_path_buf());
-            while let Some(d) = dir {
-                if d == game || std::fs::remove_dir(&d).is_err() {
-                    break;
-                }
-                dir = d.parent().map(|p| p.to_path_buf());
-            }
-            let _ = self.db.with_conn(|conn| {
-                conn.execute(
-                    "DELETE FROM mods_deployed WHERE rel_path=?1 AND game_id=?2",
-                    params![rel, gid],
-                )
-                .map_err(|e| KernelError::Db(e.to_string()))
-            });
-        }
-
-        // 2) 再补：期望里有、现状没有的
-        for (rel, w) in &desired {
-            if current.get(rel) == Some(&w.mod_id) {
-                continue;
-            }
-            let target = game.join(rel);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| KernelError::Module(format!("创建目录失败：{e}")))?;
-            }
-            if target.exists() {
-                // 游戏原文件（第一次被覆盖）→ 备份
-                let backup = self.backup_root().join(rel);
-                if !backup.exists() {
-                    if let Some(parent) = backup.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::copy(&target, &backup);
-                }
-                let _ = std::fs::remove_file(&target);
-            }
-            let kind = match std::fs::hard_link(&w.src, &target) {
-                Ok(_) => "hardlink",
-                Err(_) => {
-                    if std::fs::copy(&w.src, &target).is_ok() {
-                        copied += 1;
-                        "copy"
-                    } else {
-                        failed += 1;
-                        continue;
-                    }
-                }
-            };
-            added += 1;
-            let _ = self.db.with_conn(|conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO mods_deployed (rel_path, mod_id, kind, at, game_id)
-                     VALUES (?1,?2,?3,?4,?5)",
-                    params![rel, w.mod_id, kind, now_millis(), gid],
-                )
-                .map_err(|e| KernelError::Db(e.to_string()))
-            });
-        }
-
-        let load_order = self.write_load_order(&game, &plan)?;
-        let detail = format!("{reason}: +{added} -{removed} copy={copied} failed={failed}");
-        self.log_deploy("sync", failed == 0, &detail);
-        self.changed("deploy");
-        Ok(json!({
-            "added": added, "removed": removed, "copied": copied,
-            "failed": failed, "loadOrder": load_order, "reason": reason,
-        }))
     }
 
     /// 清除部署：删掉清单里所有文件 + 还原被覆盖的原文件
@@ -4062,6 +4305,9 @@ impl ModsHandle {
         // 记一条带状态快照的部署记录：出问题能回到这一次
         let snap = self.snapshot_state().unwrap_or_else(|_| "[]".into());
         self.log_deploy_snapshot("deploy", failed == 0, &detail, &snap);
+        if failed == 0 {
+            self.clear_deploy_dirty(&self.active_game().id);
+        }
         self.changed("deploy");
         Ok(json!({
             "linked": linked, "copied": copied, "downgraded": downgraded,
@@ -4084,31 +4330,90 @@ impl ModsHandle {
         Ok(out)
     }
 
-    /// 卸载：删文件 → 删清单 → 删 staging → 重新部署（让别的 MOD 接回它覆盖的路径）
+    /// 卸载：删掉这个 MOD 已落到游戏目录的文件（只清理它自己）→ 删记录/清单/staging。
+    /// 不自动重部署：其它 MOD 的接替与剩余差异留到用户点「部署」时再应用。
     fn uninstall(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
-        // 没有可用游戏目录时只做「库内卸载」：不阻断删除，跳过 purge / 重新部署
-        let can_deploy = self.dirs().is_ok();
-        let staging: Option<String> = self.db.with_conn(|conn| {
-            let s = conn
-                .query_row("SELECT staging_dir FROM mods_item WHERE id=?1", params![id], |r| {
-                    r.get::<_, Option<String>>(0)
-                })
-                .map_err(|e| KernelError::Db(e.to_string()))?;
-            Ok(s)
-        })?;
+        let gid = self.active_game().id;
+        let (staging, file_count, was_enabled, deployed): (Option<String>, i64, bool, Vec<String>) =
+            self.db.with_conn(|conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT staging_dir, file_count, enabled FROM mods_item WHERE id=?1",
+                        params![id],
+                        |r| {
+                            Ok((
+                                r.get::<_, Option<String>>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)? == 1,
+                            ))
+                        },
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let mut stmt = conn
+                    .prepare("SELECT rel_path FROM mods_deployed WHERE game_id=?1 AND mod_id=?2")
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let paths = stmt
+                    .query_map(params![gid, id], |r| r.get::<_, String>(0))
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok((row.0, row.1, row.2, paths))
+            })?;
 
-        // 先把整个部署清掉（保证不留残渣），再删这一条的记录，最后重部署剩下的
-        let purged = if can_deploy {
-            self.purge()?
-        } else {
-            json!({ "removed": 0, "restored": 0, "modlistRestored": 0, "skipped": true })
-        };
+        // 没有可用游戏目录时只做「库内卸载」：跳过磁盘清理
+        let can_deploy = self.dirs().is_ok();
+        let mut removed = 0u32;
+        let mut restored = 0u32;
+        if can_deploy {
+            let (game, _mods) = self.dirs()?;
+            for rel in &deployed {
+                let target = game.join(rel);
+                if target.is_file() && std::fs::remove_file(&target).is_ok() {
+                    removed += 1;
+                    // 顺手清掉可能留下的空目录（遇到非空即停）
+                    let mut dir = target.parent().map(|p| p.to_path_buf());
+                    while let Some(d) = dir {
+                        if d == game || std::fs::remove_dir(&d).is_err() {
+                            break;
+                        }
+                        dir = d.parent().map(|p| p.to_path_buf());
+                    }
+                }
+                // 被覆盖的原游戏文件：有备份就当场还原
+                let backup = self.backup_root().join(rel);
+                if backup.is_file() {
+                    if let Some(parent) = target.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::copy(&backup, &target).is_ok() {
+                        let _ = std::fs::remove_file(&backup);
+                        restored += 1;
+                    }
+                }
+            }
+        }
         self.db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM mods_deployed WHERE game_id=?1 AND mod_id=?2",
+                params![gid, id],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
             conn.execute("DELETE FROM mods_file WHERE mod_id=?1", params![id])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             conn.execute("DELETE FROM mods_archive_entry WHERE mod_id=?1", params![id])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_item_tag WHERE mod_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_item_label WHERE mod_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_require WHERE mod_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM mods_override WHERE game_id=?1 AND (winner_id=?2 OR loser_id=?2)",
+                params![gid, id],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
             conn.execute("DELETE FROM mods_item WHERE id=?1", params![id])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(())
@@ -4120,13 +4425,17 @@ impl ModsHandle {
                 let _ = std::fs::remove_dir_all(&p);
             }
         }
-        let redeploy = if can_deploy {
-            Some(self.deploy()?)
-        } else {
-            None
-        };
+        let pending = !deployed.is_empty() || (was_enabled && file_count > 0);
+        if pending {
+            self.mark_deploy_dirty("卸载 MOD");
+        }
         self.changed("uninstall");
-        Ok(json!({ "purged": purged, "redeploy": redeploy, "deploySkipped": !can_deploy }))
+        Ok(json!({
+            "purged": { "removed": removed, "restored": restored, "skipped": !can_deploy },
+            "redeploy": null,
+            "deploySkipped": !can_deploy,
+            "pending": pending,
+        }))
     }
 
     /// 漂移：清单里应该是我们的文件，现在还在不在、内容对不对
@@ -4324,6 +4633,8 @@ impl ModsHandle {
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             conn.execute("DELETE FROM mods_item_tag WHERE mod_id=?1", params![id])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_item_label WHERE mod_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
             conn.execute("DELETE FROM mods_require WHERE mod_id=?1", params![id])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             conn.execute(
@@ -4479,6 +4790,26 @@ impl DomainModule for ModsModule {
             wrap("tag_set_members", {
                 let h = self.handle.clone();
                 move |args| h.tag_set_members(&args)
+            }),
+            wrap("label_list", {
+                let h = self.handle.clone();
+                move |_| h.label_list()
+            }),
+            wrap("label_save", {
+                let h = self.handle.clone();
+                move |args| h.label_save(&args)
+            }),
+            wrap("label_remove", {
+                let h = self.handle.clone();
+                move |args| h.label_remove(&args)
+            }),
+            wrap("mod_set_labels", {
+                let h = self.handle.clone();
+                move |args| h.mod_set_labels(&args)
+            }),
+            wrap("label_set_members", {
+                let h = self.handle.clone();
+                move |args| h.label_set_members(&args)
             }),
             wrap("mod_bulk_set_enabled", {
                 let h = self.handle.clone();
@@ -4935,22 +5266,28 @@ mod tests {
         assert!(c["pathLevel"]["total"].as_u64().unwrap() >= 1);
         assert!(c["resourceLevel"]["items"].is_array());
 
-        // 卸载 A（胜者）→ B 接管 shared.reds，vanilla.reds 还原成 ORIGINAL
+        // 卸载 A（胜者）：立即清掉它自己落盘的文件并还原被覆盖的原文件；
+        // 次优 B 的接替不自动部署，要等用户点部署
         let ida = a["id"].as_str().unwrap().to_string();
-        call(&db, &reg, "uninstall", json!({ "id": ida })).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
-            "FROM-B",
-            "胜者卸载后应由次优接回"
-        );
+        let un = call(&db, &reg, "uninstall", json!({ "id": ida })).unwrap();
+        assert_eq!(un["pending"], true, "{un}");
         assert_eq!(
             std::fs::read_to_string(game.join("r6/scripts/vanilla.reds")).unwrap(),
             "ORIGINAL",
             "被覆盖的原文件必须还原"
         );
         assert!(!game.join("r6/tweaks/a.yaml").exists(), "A 独有的文件应被清掉");
+        assert!(!game.join("r6/scripts/shared.reds").exists(), "A 落盘的文件先清掉，不自动重部署");
 
-        // 全部卸载 → 部署清空，游戏目录回到原样
+        // 点部署：B 接管 shared.reds
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
+            "FROM-B",
+            "部署后应由次优接回"
+        );
+
+        // 全部卸载 → 游戏目录回到原样
         let idb = b["id"].as_str().unwrap().to_string();
         call(&db, &reg, "uninstall", json!({ "id": idb })).unwrap();
         assert!(!game.join("r6/scripts/shared.reds").exists());
@@ -5192,8 +5529,7 @@ mod tests {
             .unwrap();
         assert_eq!(out["status"], "enabled");
         assert_eq!(out["skipped"], true);
-        assert_eq!(out["deployed"]["synced"], false);
-        assert!(out["deployed"]["error"].as_str().unwrap().contains("游戏目录"));
+        assert_eq!(out["pending"], true, "{out}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5289,13 +5625,22 @@ mod tests {
         assert_eq!(out["version"], "1.39.2");
         assert_eq!(out["asset"], "red4ext-1.39.2.zip");
         let mod_id = out["modId"].as_str().unwrap().to_string();
-        assert!(game.join("red4ext/RED4ext.dll").is_file(), "应自动部署到游戏目录");
-        assert_eq!(std::fs::read(game.join("red4ext/RED4ext.dll")).unwrap(), b"RED4EXT-DLL");
+        assert_eq!(out["pending"], true, "{out}");
+        assert!(!game.join("red4ext/RED4ext.dll").exists(), "安装后不自动部署，点部署才落盘");
         // 下载缓存留在库目录 downloads/frameworks 下
         assert!(out["path"].as_str().unwrap().ends_with("red4ext-1.39.2.zip"));
         assert!(out["path"].as_str().unwrap().contains("frameworks"));
 
-        // 体检已变为已安装；MOD 列表里有一条启用且带版本/作者的记录，并归入「基础前置」
+        // 未部署前体检仍显示缺失
+        let before_deploy = call(&db, &reg, "frameworks", json!({})).unwrap();
+        let red0 = before_deploy["items"].as_array().unwrap().iter()
+            .find(|i| i["name"] == "RED4ext").unwrap();
+        assert_eq!(red0["present"], false, "未部署前游戏目录里还没有这个前置");
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        assert!(game.join("red4ext/RED4ext.dll").is_file(), "点部署后才落到游戏目录");
+        assert_eq!(std::fs::read(game.join("red4ext/RED4ext.dll")).unwrap(), b"RED4EXT-DLL");
+
+        // 部署后体检变为已安装；MOD 列表里有一条启用且带版本/作者的记录，并归入「基础前置」
         let after = call(&db, &reg, "frameworks", json!({})).unwrap();
         let red = after["items"]
             .as_array()
@@ -5548,9 +5893,17 @@ mod tests {
         let row_b = list["items"].as_array().unwrap().iter().find(|i| i["id"] == idb.as_str()).unwrap();
         assert_eq!(row_b["deployedFiles"], 0, "B 的 shared 被 A 压住，没有落盘文件");
 
-        // 停用 A → 它的文件全部消失，B 接管 shared
+        // 停用 A：只改库状态（不自动写游戏目录），返回 pending=true；游戏目录此时不变
         let r = call(&db, &reg, "mod_set_enabled", json!({ "id": ida, "enabled": false })).unwrap();
-        assert_eq!(r["sync"]["synced"], true, "{r}");
+        assert_eq!(r["pending"], true, "{r}");
+        assert!(r.get("sync").is_none(), "开关不再自动同步部署：{r}");
+        assert!(game.join("r6/scripts/only_a.reds").exists(), "未点部署前游戏目录不该变");
+        let st = call(&db, &reg, "status", json!({})).unwrap();
+        assert_eq!(st["deployPending"], true, "{st}");
+        assert_eq!(st["deployStatus"], "partial", "{st}");
+
+        // 点部署后才生效：A 的文件全部消失，B 接管 shared
+        call(&db, &reg, "deploy", json!({})).unwrap();
         assert!(!game.join("r6/scripts/only_a.reds").exists(), "A 独有的文件应被移除");
         assert_eq!(
             std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
@@ -5558,13 +5911,15 @@ mod tests {
             "停用 A 后应由 B 接管"
         );
 
-        // 再启用 A → 文件回来
+        // 再启用 A → 同样要部署后文件才回来
         call(&db, &reg, "mod_set_enabled", json!({ "id": ida, "enabled": true })).unwrap();
+        assert!(!game.join("r6/scripts/only_a.reds").exists(), "未点部署前仍不落盘");
+        call(&db, &reg, "deploy", json!({})).unwrap();
         assert!(game.join("r6/scripts/only_a.reds").exists());
         assert_eq!(std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(), "FROM-A");
 
         let d = call(&db, &reg, "drift", json!({})).unwrap();
-        assert_eq!(d["drifted"], 0, "开关来回拨之后不该有漂移：{d}");
+        assert_eq!(d["drifted"], 0, "部署后不该有漂移：{d}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -5582,7 +5937,8 @@ mod tests {
         let e = call(&db, &reg, "mod_create_empty", json!({ "name": "占位" })).unwrap();
         let id = e["id"].as_str().unwrap().to_string();
         let r = call(&db, &reg, "mod_set_enabled", json!({ "id": id, "enabled": false })).unwrap();
-        assert_eq!(r["sync"]["synced"], true);
+        assert_eq!(r["pending"], true, "{r}");
+        call(&db, &reg, "deploy", json!({})).unwrap();
         assert!(game.join("r6/scripts/x.reds").exists(), "别人的文件不该被动");
 
         let _ = std::fs::remove_dir_all(&base);
@@ -5654,6 +6010,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// 标签与 MOD 组是两套独立数据：互不串表，标签没有启停语义
+    #[test]
+    fn labels_are_separate_from_mod_groups() {
+        let (db, reg, _game, base) = setup_with_game("labels");
+        let p = base.join("a.zip");
+        make_zip(&p, &[("r6/scripts/a.reds", b"A")]);
+        let m = call(&db, &reg, "install_zip", json!({ "path": p.to_string_lossy(), "name": "A" }))
+            .unwrap();
+        let id = m["id"].as_str().unwrap().to_string();
+
+        let l = call(&db, &reg, "label_save", json!({ "name": "画面" })).unwrap();
+        let lid = l["id"].as_str().unwrap().to_string();
+        let again = call(&db, &reg, "label_save", json!({ "name": "画面" })).unwrap();
+        assert_eq!(again["id"], lid, "同名标签不重复建");
+        assert_eq!(again["existing"], true);
+        call(&db, &reg, "mod_set_labels", json!({ "id": id, "labelIds": [lid] })).unwrap();
+
+        let g = call(&db, &reg, "tag_save", json!({ "name": "整合包" })).unwrap();
+        let gid = g["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "mod_set_tags", json!({ "id": id, "tagIds": [gid] })).unwrap();
+
+        let labels = call(&db, &reg, "label_list", json!({})).unwrap();
+        assert_eq!(labels["items"].as_array().unwrap().len(), 1);
+        assert_eq!(labels["items"][0]["name"], "画面");
+        assert_eq!(labels["items"][0]["count"], 1);
+        let tags = call(&db, &reg, "tag_list", json!({})).unwrap();
+        assert_eq!(tags["items"].as_array().unwrap().len(), 1);
+        assert_eq!(tags["items"][0]["name"], "整合包");
+
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let row = list["items"].as_array().unwrap().iter().find(|i| i["id"] == id.as_str()).unwrap();
+        assert_eq!(row["labels"][0]["name"], "画面");
+        assert_eq!(row["tags"][0]["name"], "整合包");
+
+        // 删标签不影响 MOD 组
+        call(&db, &reg, "label_remove", json!({ "id": lid })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let row = list["items"].as_array().unwrap().iter().find(|i| i["id"] == id.as_str()).unwrap();
+        assert_eq!(row["labels"].as_array().unwrap().len(), 0);
+        assert_eq!(row["tags"].as_array().unwrap().len(), 1);
+
+        // 标签管理弹窗整体替换成员
+        let l2 = call(&db, &reg, "label_save", json!({ "name": "待试" })).unwrap();
+        let lid2 = l2["id"].as_str().unwrap().to_string();
+        let set = call(&db, &reg, "label_set_members", json!({ "labelId": lid2, "modIds": [id] })).unwrap();
+        assert_eq!(set["count"], 1);
+        let labels = call(&db, &reg, "label_list", json!({})).unwrap();
+        assert_eq!(labels["items"][0]["count"], 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 枚举：同名标记不重复建；删标记只解绑不删 MOD；一键开关会真的改 enabled 并同步
     #[test]
     fn tags_lifecycle_and_batch_toggle() {
@@ -5695,15 +6103,18 @@ mod tests {
             .unwrap();
         assert_eq!(row["tags"][0]["name"], "画质");
 
-        // 停用组：组员各自变成停用
+        // 停用组：组员各自变成停用（库状态），点部署后才从游戏目录移除
         let off = call(&db, &reg, "group_set_enabled", json!({ "id": tid, "enabled": false })).unwrap();
         assert_eq!(off["affected"], 2, "组内两个 MOD 都该被停用");
-        assert_eq!(off["sync"]["synced"], true);
+        assert_eq!(off["pending"], true, "{off}");
+        assert!(game.join("r6/scripts/a.reds").exists(), "未点部署前不自动动文件");
+        call(&db, &reg, "deploy", json!({})).unwrap();
         assert!(!game.join("r6/scripts/a.reds").exists());
         assert!(!game.join("r6/scripts/b.reds").exists());
 
-        // 启用组：回来
+        // 启用组 + 部署：回来
         call(&db, &reg, "group_set_enabled", json!({ "id": tid, "enabled": true })).unwrap();
+        call(&db, &reg, "deploy", json!({})).unwrap();
         assert!(game.join("r6/scripts/a.reds").exists());
 
         // 删标记：MOD 还在，只是没标记了
@@ -5777,10 +6188,12 @@ mod tests {
         call(&db, &reg, "mod_set_tags", json!({ "id": ida, "tagIds": [tid] })).unwrap();
         call(&db, &reg, "mod_set_tags", json!({ "id": idb, "tagIds": [tid] })).unwrap();
 
-        // 停用组：组员各自变成停用，文件消失，组外 C 不受影响
+        // 停用组：组员各自变成停用；点部署后文件消失，组外 C 不受影响
         let off = call(&db, &reg, "group_set_enabled", json!({ "id": tid, "enabled": false })).unwrap();
         assert_eq!(off["affected"], 2, "应改到两个组员");
-        assert_eq!(off["sync"]["synced"], true, "{off}");
+        assert_eq!(off["pending"], true, "{off}");
+        assert!(game.join("r6/scripts/a.reds").exists(), "未点部署前文件不动");
+        call(&db, &reg, "deploy", json!({})).unwrap();
         assert!(!game.join("r6/scripts/a.reds").exists(), "组内文件应移除");
         assert!(!game.join("r6/scripts/b.reds").exists());
         assert!(game.join("r6/scripts/c.reds").exists(), "组外的 MOD 不该被动");
@@ -5801,8 +6214,9 @@ mod tests {
         assert_eq!(tags["items"][0]["enabledCount"], 0);
         assert_eq!(tags["items"][0]["count"], 2);
 
-        // 重新启用组：组员各自恢复启用，文件回来
+        // 重新启用组 + 部署：组员各自恢复启用，文件回来
         call(&db, &reg, "group_set_enabled", json!({ "id": tid, "enabled": true })).unwrap();
+        call(&db, &reg, "deploy", json!({})).unwrap();
         assert!(game.join("r6/scripts/a.reds").exists());
         let list = call(&db, &reg, "mod_list", json!({})).unwrap();
         let row_a = list["items"]
@@ -5818,9 +6232,10 @@ mod tests {
         call(&db, &reg, "mod_set_enabled", json!({ "id": ida, "enabled": false })).unwrap();
         let tags = call(&db, &reg, "tag_list", json!({})).unwrap();
         assert_eq!(tags["items"][0]["enabledCount"], 1);
+        call(&db, &reg, "deploy", json!({})).unwrap();
 
         let d = call(&db, &reg, "drift", json!({})).unwrap();
-        assert_eq!(d["drifted"], 0, "组开关来回拨不该留漂移：{d}");
+        assert_eq!(d["drifted"], 0, "部署后不该留漂移：{d}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -5858,10 +6273,16 @@ mod tests {
             "列表排序不能决定覆盖胜负"
         );
 
-        // 用覆盖规则让 B 覆盖 A → 部署后 B 赢，冲突标记 byRule
+        // 用覆盖规则让 B 覆盖 A → 规则不自动落盘，点部署后 B 赢，冲突标记 byRule
         call(&db, &reg, "override_set", json!({ "id": idb, "loserIds": [ida] })).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
+            "FROM-A",
+            "改规则不自动部署"
+        );
         let c = call(&db, &reg, "conflicts", json!({})).unwrap();
         assert_eq!(c["pathLevel"]["items"][0]["byRule"], true, "{c}");
+        call(&db, &reg, "deploy", json!({})).unwrap();
         assert_eq!(
             std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
             "FROM-B"
@@ -6093,7 +6514,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(off["affected"], 2);
-        assert_eq!(off["sync"]["synced"], true, "{off}");
+        assert_eq!(off["pending"], true, "{off}");
+        assert!(game.join("r6/scripts/A.reds").exists(), "未点部署前文件不动");
+        call(&db, &reg, "deploy", json!({})).unwrap();
         assert!(!game.join("r6/scripts/A.reds").exists());
         assert!(!game.join("r6/scripts/B.reds").exists());
         assert!(game.join("r6/scripts/C.reds").exists(), "没选中的不该动");
@@ -6461,6 +6884,10 @@ mod tests {
         call(&db, &reg, "mod_bulk_add_group", json!({
             "ids": [ids[0]], "groupId": g["id"].as_str().unwrap()
         })).unwrap();
+        let l = call(&db, &reg, "label_save", json!({ "name": "画面标签" })).unwrap();
+        call(&db, &reg, "mod_set_labels", json!({
+            "id": ids[0], "labelIds": [l["id"].as_str().unwrap()]
+        })).unwrap();
         call(&db, &reg, "override_set", json!({ "id": ids[0], "loserIds": [ids[1]] })).unwrap();
 
         let doc = call(&db, &reg, "manifest_export", json!({})).unwrap();
@@ -6475,6 +6902,7 @@ mod tests {
         assert_eq!(list0["items"][0]["name"], "A", "改乱后默认 A 在前");
         call(&db, &reg, "category_remove", json!({ "id": cat["id"] })).unwrap();
         call(&db, &reg, "tag_remove", json!({ "id": g["id"] })).unwrap();
+        call(&db, &reg, "label_remove", json!({ "id": l["id"] })).unwrap();
         call(&db, &reg, "override_set", json!({ "id": ids[0], "loserIds": [] })).unwrap();
 
         let r = call(&db, &reg, "manifest_import", json!({ "path": file.to_string_lossy() })).unwrap();
@@ -6482,6 +6910,7 @@ mod tests {
         assert_eq!(r["missing"].as_array().unwrap().len(), 0);
         assert_eq!(r["categoriesCreated"], 1, "分类被删过，导入时应重建：{r}");
         assert_eq!(r["groupsCreated"], 1, "组被删过，导入时应重建：{r}");
+        assert_eq!(r["labelsCreated"], 1, "标签被删过，导入时应重建：{r}");
         assert_eq!(r["overrides"], 1);
 
         let list = call(&db, &reg, "mod_list", json!({})).unwrap();
@@ -6505,6 +6934,10 @@ mod tests {
         let tags = call(&db, &reg, "tag_list", json!({})).unwrap();
         assert_eq!(tags["items"][0]["name"], "画质组");
         assert_eq!(tags["items"][0]["count"], 1);
+        let labels = call(&db, &reg, "label_list", json!({})).unwrap();
+        assert_eq!(labels["items"][0]["name"], "画面标签");
+        assert_eq!(labels["items"][0]["count"], 1);
+        assert_eq!(a["labels"][0]["name"], "画面标签", "标签与 MOD 组分开恢复");
 
         // 不是我们的清单要拒绝
         let bad = base.join("bad.json");

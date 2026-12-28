@@ -57,8 +57,10 @@ export interface ModRow {
   overwrittenBy: number
   /** 真正落到游戏目录的文件数（开关生效的可见结果） */
   deployedFiles: number
-  /** 所属 MOD 组（一个 MOD 可以属于多个组） */
+  /** 所属 MOD 组（一个 MOD 可以属于多个组；整组启停语义） */
   tags: Array<{ id: string; name: string; color: number }>
+  /** 标签（纯归类/展示/筛选，与 MOD 组是两套数据，没有启停语义） */
+  labels: Array<{ id: string; name: string; color: number }>
   /** 安装时间（视图排序用，与加载顺序无关） */
   createdAt: number
   /** MOD 在库目录里的真实文件夹路径（空占位为空串） */
@@ -109,6 +111,14 @@ export interface TagRow {
   count: number
   /** 其中已启用的数量 */
   enabledCount: number
+}
+
+export interface LabelRow {
+  id: string
+  name: string
+  color: number
+  /** 打了这个标签的 MOD 数 */
+  count: number
 }
 
 export interface CategoryRow {
@@ -245,6 +255,10 @@ export interface ModsStatus {
   sameVolume: boolean
   /** 依据部署计划文件数与实际部署清单比对得出的部署状态 */
   deployStatus: DeployStatus
+  /** 库里有改动、还没点「部署」：true 时界面提示待部署 */
+  deployPending: boolean
+  /** 最近一次导致待部署的改动（安装 MOD / 启用 MOD / 覆盖规则变更 …） */
+  deployReason: string
   /** 启用 MOD 计划部署的文件数 */
   deployFiles: number
   /** mods_deployed 清单中实际记录的文件数 */
@@ -259,10 +273,13 @@ export const useModsStore = defineStore('mods', {
     counts: { mods: 0, enabled: 0, categories: 0, empty: 0 },
     sameVolume: true,
     deployStatus: 'none' as DeployStatus,
+    deployPending: false,
+    deployReason: '',
     deployFiles: 0,
     deployedFiles: 0,
     games: [] as GameRow[],
     tags: [] as TagRow[],
+    labels: [] as LabelRow[],
     /** N 网 key 状态（只有有没有 + 尾号，绝不回明文） */
     nexus: { hasKey: false, keyHint: '' } as { hasKey: boolean; keyHint: string },
     /** MOD 缩略图 data URL（key = mods_item.id）。命中后端磁盘缓存则不耗 N 网 API 配额 */
@@ -345,8 +362,12 @@ export const useModsStore = defineStore('mods', {
         this.counts = status.counts
         this.sameVolume = status.sameVolume
         this.deployStatus = status.deployStatus
+        this.deployPending = !!status.deployPending
+        this.deployReason = status.deployReason ?? ''
         this.deployFiles = status.deployFiles
         this.deployedFiles = status.deployedFiles
+        const l = await ipc<{ items: LabelRow[] }>('mods', 'label_list')
+        this.labels = l.items ?? []
         this.items = mods.items ?? []
         this.categories = cats.items ?? []
       } catch (e) {
@@ -513,17 +534,13 @@ export const useModsStore = defineStore('mods', {
       return r
     },
 
-    /** 开关：后端会顺手做增量部署，所以这里必须重新 load 才能看到 deployedFiles 变化 */
+    /** 开关：只改库状态并标记待部署，游戏目录要等用户点「部署」才变化 */
     async setEnabled(id: string, enabled: boolean) {
-      const r = await ipc<{
-        id: string
-        enabled: boolean
-        sync: {
-          synced: boolean
-          error?: string
-          detail?: { added: number; removed: number; copied: number }
-        }
-      }>('mods', 'mod_set_enabled', { id, enabled })
+      const r = await ipc<{ id: string; enabled: boolean; pending?: boolean }>(
+        'mods',
+        'mod_set_enabled',
+        { id, enabled }
+      )
       await this.load()
       return r
     },
@@ -560,6 +577,38 @@ export const useModsStore = defineStore('mods', {
       return r
     },
 
+    /** 新建/改名标签（同名不重复建） */
+    async saveLabel(payload: { id?: string; name: string; color?: number }) {
+      const r = await ipc<{ id: string; existing?: boolean }>(
+        'mods',
+        'label_save',
+        payload as Record<string, unknown>
+      )
+      await this.load()
+      return r
+    },
+
+    async removeLabel(id: string) {
+      await ipc('mods', 'label_remove', { id })
+      await this.load()
+    },
+
+    /** 设置某个 MOD 的标签集合（整体覆盖） */
+    async setModLabels(modId: string, labelIds: string[]) {
+      await ipc('mods', 'mod_set_labels', { id: modId, labelIds })
+      await this.load()
+    },
+
+    /** 整体设置某个标签的成员（标签管理弹窗里勾选一批后保存） */
+    async setLabelMembers(labelId: string, modIds: string[]) {
+      const r = await ipc<{ labelId: string; count: number }>('mods', 'label_set_members', {
+        labelId,
+        modIds,
+      })
+      await this.load()
+      return r
+    },
+
     /** 新增列表分割线（标题必填；afterId 给出时插在它后面） */
     async addDivider(title: string, afterId?: string | null) {
       const r = await ipc<{ id: string }>('mods', 'divider_add', {
@@ -570,13 +619,13 @@ export const useModsStore = defineStore('mods', {
       return r
     },
 
-    /** 停用/启用一个 MOD 组 = 把组员各自设成停用/启用，后端只同步一次部署 */
+    /** 停用/启用一个 MOD 组 = 把组员各自设成停用/启用（只改库状态，部署需点「部署」） */
     async groupSetEnabled(id: string, enabled: boolean) {
-      const r = await ipc<{
-        affected: number
-        enabled: boolean
-        sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
-      }>('mods', 'group_set_enabled', { id, enabled })
+      const r = await ipc<{ affected: number; enabled: boolean; pending?: boolean }>(
+        'mods',
+        'group_set_enabled',
+        { id, enabled }
+      )
       await this.load()
       return r
     },
@@ -604,6 +653,7 @@ export const useModsStore = defineStore('mods', {
         missing: string[]
         categoriesCreated: number
         groupsCreated: number
+        labelsCreated?: number
         overrides: number
       }>('mods', 'manifest_import', { path })
       await this.load()
@@ -615,12 +665,13 @@ export const useModsStore = defineStore('mods', {
       await ipc('mods', 'deploy_cancel', {})
     },
 
-    /** 批量启用/停用：只同步一次部署 */
+    /** 批量启用/停用：只改库状态并标记待部署 */
     async bulkSetEnabled(ids: string[], enabled: boolean) {
-      const r = await ipc<{
-        affected: number
-        sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
-      }>('mods', 'mod_bulk_set_enabled', { ids, enabled })
+      const r = await ipc<{ affected: number; enabled: boolean; pending?: boolean }>(
+        'mods',
+        'mod_bulk_set_enabled',
+        { ids, enabled }
+      )
       await this.load()
       return r
     },
@@ -720,10 +771,10 @@ export const useModsStore = defineStore('mods', {
 
     /** 设置「我覆盖谁」（整体覆盖出边；成环会被拒绝） */
     async overrideSet(id: string, loserIds: string[]) {
-      const r = await ipc<{
-        count: number
-        sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
-      }>('mods', 'override_set', { id, loserIds })
+      const r = await ipc<{ count: number; pending?: boolean }>('mods', 'override_set', {
+        id,
+        loserIds,
+      })
       await this.load()
       return r
     },
@@ -771,11 +822,12 @@ export const useModsStore = defineStore('mods', {
     },
 
     async uninstall(id: string) {
-      const r = await ipc<{ purged: { removed: number; restored: number }; redeploy: DeployResult }>(
-        'mods',
-        'uninstall',
-        { id }
-      )
+      const r = await ipc<{
+        purged: { removed: number; restored: number; skipped?: boolean }
+        redeploy: DeployResult | null
+        deploySkipped?: boolean
+        pending?: boolean
+      }>('mods', 'uninstall', { id })
       await this.load()
       return r
     },
