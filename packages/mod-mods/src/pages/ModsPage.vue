@@ -50,6 +50,8 @@ const form = ref({ gameDir: '', modsDir: '', installKind: 'hardlink' as 'hardlin
 const newEmptyName = ref('')
 const emptyOpen = ref(false)
 const catDraft = ref('')
+/** 侧栏「标签管理」的新建输入框 */
+const sidebarTagDraft = ref('')
 /** 分类行内重命名（双击或点 ✎） */
 const renamingCat = ref('')
 const renameDraft = ref('')
@@ -1283,6 +1285,27 @@ async function createTag() {
     if (selected.value) {
       const ids = [...selected.value.tags.map((t) => t.id), r.id]
       await store.setModTags(selected.value.id, ids)
+    }
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+/** 侧栏新建标签：建完直接打开成员管理弹窗，可顺手勾选成员 / 改名 / 删除 */
+async function createSidebarTag() {
+  const name = sidebarTagDraft.value.trim()
+  if (!name) return
+  try {
+    const r = await store.saveTag({ name })
+    sidebarTagDraft.value = ''
+    const tag =
+      store.tags.find((t) => t.id === r.id) ??
+      ({ id: r.id, name, color: 0, count: 0, enabledCount: 0 } as TagRow)
+    if (r.existing) {
+      tagFilter.value = tag.id
+      store.flash('info', `标签「${name}」已存在，点行尾 ✎ 可管理成员`)
+    } else {
+      openGroupDialog(tag)
     }
   } catch (e) {
     store.flash('error', String(e))
@@ -2631,6 +2654,83 @@ function kb(n: number): string {
           placeholder="新分类名，回车创建"
           spellcheck="false"
           @keydown.enter.prevent="createCategory"
+        />
+
+        <div class="pane-title tags-title">
+          <span>TAGS · 标签</span>
+          <button
+            class="pane-add"
+            type="button"
+            title="新建标签并勾选成员"
+            @click="openGroupDialog(null)"
+          >
+            ＋ 新建
+          </button>
+        </div>
+        <div
+          class="cat-row tag-nav-row"
+          :class="{ on: !tagFilter }"
+          role="button"
+          tabindex="0"
+          title="显示全部 MOD（清除标签筛选）"
+          @click="tagFilter = ''"
+          @keydown.enter.prevent="tagFilter = ''"
+          @keydown.space.prevent="tagFilter = ''"
+        >
+          <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+            <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+          </svg>
+          <span class="cat-name">全部标签</span>
+          <span class="n">{{ store.mods.length }}</span>
+        </div>
+        <div v-if="!store.tags.length" class="side-empty">还没有标签，输入名称回车创建</div>
+        <div
+          v-for="t in store.tags"
+          :key="t.id"
+          class="cat-row tag-nav-row"
+          :class="{ on: tagFilter === t.id }"
+          role="button"
+          tabindex="0"
+          :title="`${t.name}：启用 ${t.enabledCount} / 共 ${t.count} 个 MOD；点击按标签筛选`"
+          @click="tagFilter = tagFilter === t.id ? '' : t.id"
+          @keydown.enter.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
+          @keydown.space.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
+        >
+          <svg
+            class="tag-ico"
+            :style="tagStyle(t)"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+            <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+          </svg>
+          <span class="cat-name">{{ t.name }}</span>
+          <span class="n">{{ t.count }}</span>
+          <button
+            class="cat-x cat-edit"
+            type="button"
+            :title="`管理标签「${t.name}」：改名 / 勾选成员 / 删除`"
+            :aria-label="`管理标签 ${t.name}`"
+            @click.stop="openGroupDialog(t)"
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
+            </svg>
+          </button>
+        </div>
+        <input
+          v-model="sidebarTagDraft"
+          class="cat-input tag-input-side"
+          type="text"
+          placeholder="新标签名，回车创建"
+          spellcheck="false"
+          @keydown.enter.prevent="createSidebarTag"
         />
       </aside>
 
@@ -9120,6 +9220,64 @@ function kb(n: number): string {
   height: 9px;
   color: var(--m-gold);
   opacity: 0.9;
+}
+
+/* ---- 侧栏：标签管理 ---- */
+.mods-page .tags-title {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--m-line);
+  justify-content: space-between;
+}
+.mods-page .pane-add {
+  margin-left: auto;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 215, 94, 0.32);
+  background: rgba(255, 215, 94, 0.07);
+  color: var(--m-gold);
+  font-family: var(--ck-font);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.mods-page .pane-add:hover {
+  background: rgba(255, 215, 94, 0.16);
+  border-color: rgba(255, 215, 94, 0.65);
+  color: #fff3c9;
+}
+.mods-page .tag-nav-row {
+  gap: 5px;
+}
+.mods-page .tag-nav-row .tag-ico {
+  width: 11px;
+  height: 11px;
+  color: hsl(var(--tg, 42) 88% 68%);
+  transition: color 140ms ease;
+}
+.mods-page .tag-nav-row.on .tag-ico {
+  color: var(--m-gold);
+}
+.mods-page .tag-nav-row .cat-name {
+  font-size: 12px;
+}
+.mods-page .tag-nav-row .cat-x {
+  margin-left: 0;
+}
+.mods-page .side-empty {
+  margin: 2px 6px 4px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px dashed var(--m-line-2);
+  color: var(--m-text-3);
+  font-size: 10px;
+  line-height: 1.5;
+}
+.mods-page .tag-input-side {
+  margin-top: 4px;
 }
 
 /* 窄窗口收敛列宽，保证列表主列仍有空间 */
