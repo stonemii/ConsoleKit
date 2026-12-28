@@ -19,6 +19,8 @@ pub struct Framework {
     pub name: &'static str,
     /// 标志路径（相对游戏根）
     pub path: &'static str,
+    /// 其它可接受的存在标志（同一框架不同版本/新旧布局）
+    pub alts: &'static [&'static str],
     /// 缺失时是否算硬错误（UI 会标红）
     pub required: bool,
     /// 依赖链说明：缺失时谁会跟着失效
@@ -48,6 +50,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
     Framework {
         name: "RED4ext",
         path: "red4ext/RED4ext.dll",
+        alts: &[],
         required: true,
         feeds: &["ArchiveXL", "TweakXL", "Codeware"],
         repo: Some("WopsS/RED4ext"),
@@ -55,6 +58,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
     Framework {
         name: "redscript",
         path: "engine/tools/scc.exe",
+        alts: &[],
         required: true,
         feeds: &[],
         repo: Some("jac3km4/redscript"),
@@ -62,6 +66,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
     Framework {
         name: "ArchiveXL",
         path: "red4ext/plugins/ArchiveXL/ArchiveXL.dll",
+        alts: &[],
         required: false,
         feeds: &[],
         repo: Some("psiberx/cp2077-archive-xl"),
@@ -69,6 +74,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
     Framework {
         name: "TweakXL",
         path: "red4ext/plugins/TweakXL/TweakXL.dll",
+        alts: &[],
         required: false,
         feeds: &[],
         repo: Some("psiberx/cp2077-tweak-xl"),
@@ -76,6 +82,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
     Framework {
         name: "Codeware",
         path: "red4ext/plugins/Codeware/Codeware.dll",
+        alts: &[],
         required: false,
         feeds: &[],
         repo: Some("psiberx/cp2077-codeware"),
@@ -83,13 +90,15 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
     Framework {
         name: "CET",
         path: "bin/x64/plugins/cyber_engine_tweaks.asi",
+        alts: &[],
         required: false,
         feeds: &[],
         repo: Some("maximegmd/CyberEngineTweaks"),
     },
     Framework {
         name: "Input Loader",
-        path: "r6/input",
+        path: "red4ext/plugins/input_loader/input_loader.dll",
+        alts: &["r6/input", "r6/cache/inputContexts.xml"],
         required: false,
         feeds: &[],
         repo: Some("jackhumbert/cyberpunk2077-input-loader"),
@@ -97,6 +106,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
     Framework {
         name: "REDmod",
         path: "tools/redmod/bin/redMod.exe",
+        alts: &[],
         required: false,
         feeds: &[],
         repo: None,

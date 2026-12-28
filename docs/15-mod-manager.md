@@ -508,6 +508,8 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
     TweakXL `psiberx/cp2077-tweak-xl`、Codeware `psiberx/cp2077-codeware`、CET `maximegmd/CyberEngineTweaks`、
     Input Loader `jackhumbert/cyberpunk2077-input-loader`
   - REDmod 随游戏附带（`repo: None`），不自动下载，UI 提示用游戏启动器校验文件完整性
+- Input Loader 体检标志路径修正为 `red4ext/plugins/input_loader/input_loader.dll`（v0.2.x 新布局），
+  同时把旧版 `r6/input` 与 `r6/cache/inputContexts.xml` 列为备用标志（`Framework.alts`）
 - **选包规则**（`crates/ck-mod-mods/src/github.rs`）：读 `releases/latest`，只选 `.zip`，
   排除 `pdb / symbols / debug / macos / darwin / linux / arm64 / requirements`，名字带 `windows` 优先
 - **命令 `framework_download { name }`**：`下载缓存到 <MOD库>/downloads/frameworks/`（流式、带进度事件

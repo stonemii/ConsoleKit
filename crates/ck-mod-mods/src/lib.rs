@@ -2525,7 +2525,9 @@ impl ModsHandle {
         let game = PathBuf::from(self.settings_get()["gameDir"].as_str().unwrap_or(""));
         let mut items = Vec::new();
         for f in profile.frameworks {
-            let present = !game.as_os_str().is_empty() && game.join(f.path).exists();
+            let present = !game.as_os_str().is_empty()
+                && (game.join(f.path).exists()
+                    || f.alts.iter().any(|alt| game.join(alt).exists()));
             items.push(json!({
                 "name": f.name, "path": f.path, "present": present, "required": f.required,
                 "repo": f.repo,
@@ -4920,6 +4922,17 @@ mod tests {
             .find(|i| i["name"] == "RED4ext")
             .unwrap();
         assert_eq!(red4ext["present"], true);
+
+        // Input Loader：新版标志是 red4ext 插件 dll；旧版 r6/input 目录仍视为已安装
+        std::fs::create_dir_all(game.join("r6/input")).unwrap();
+        let f3 = call(&db, &reg, "frameworks", json!({})).unwrap();
+        let il = f3["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "Input Loader")
+            .unwrap();
+        assert_eq!(il["present"], true, "旧版 r6/input 布局应视为 Input Loader 已安装");
 
         let _ = std::fs::remove_dir_all(&base);
     }
