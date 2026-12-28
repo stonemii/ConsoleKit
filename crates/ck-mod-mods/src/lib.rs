@@ -1169,7 +1169,7 @@ impl ModsHandle {
 
     /// 扫描 mods/<id>/ 目录与数据库对账：找出"磁盘有库里没有"（孤儿）与"库里有磁盘没了"（失效）
     fn mods_rescan(&self, args: &Value) -> Result<Value, KernelError> {
-        let (_game, mods_dir) = self.dirs()?;
+        let mods_dir = self.mods_dir()?;
         let root = mods_dir.join("mods");
         let gid = self.active_game().id;
 
@@ -2128,7 +2128,8 @@ impl ModsHandle {
         let url = str_arg(args, "url")?;
         let link = nexus::parse_nxm(&url)?;
         let key = self.setting("nexusApiKey").unwrap_or_default();
-        let (_game, mods_dir) = self.dirs()?;
+        // 下载只依赖 MOD 库目录：游戏目录没配也能先下载，配置后再部署
+        let mods_dir = self.mods_dir()?;
         let downloads = mods_dir.join("downloads");
         match nexus::download(&link, &key, "https://api.nexusmods.com", &downloads) {
             Ok(got) => {
@@ -2645,19 +2646,42 @@ impl ModsHandle {
                 .ok_or_else(|| {
                     KernelError::Module(format!("{} 没有名为「{want}」的前置框架", profile.name))
                 })?;
-            let (game_dir, mods_dir) = self.dirs()?;
+            // 下载/入库只需要 MOD 库；游戏目录没配就只入库不部署
+            let mods_dir = self.mods_dir()?;
+            let game_dir = {
+                let raw = self.settings_get()["gameDir"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if raw.is_empty() || !Path::new(&raw).is_dir() {
+                    None
+                } else {
+                    Some(PathBuf::from(raw))
+                }
+            };
 
             // 已经在游戏目录里：不用下载
-            if game_dir.join(fw.path).exists() {
-                return Ok(json!({ "name": fw.name, "status": "present", "skipped": true }));
+            if let Some(g) = &game_dir {
+                if g.join(fw.path).exists() {
+                    return Ok(json!({ "name": fw.name, "status": "present", "skipped": true }));
+                }
             }
-            // 库里已有同名条目（可能被停用/未部署）：先尝试启用并同步部署
+            // 库里已有同名条目（可能被停用/未部署）：先尝试启用并同步部署，不重复下载
             if let Some(id) = self.framework_library_row(fw.name) {
                 let _ = self.mod_set_enabled(&json!({ "id": id, "enabled": true }));
-                if game_dir.join(fw.path).exists() {
+                if let Some(g) = &game_dir {
+                    if g.join(fw.path).exists() {
+                        self.changed("framework");
+                        return Ok(json!({
+                            "name": fw.name, "status": "enabled", "modId": id, "skipped": true
+                        }));
+                    }
+                } else {
                     self.changed("framework");
                     return Ok(json!({
-                        "name": fw.name, "status": "enabled", "modId": id, "skipped": true
+                        "name": fw.name, "status": "enabled", "modId": id, "skipped": true,
+                        "deployed": { "synced": false, "error": "还没配置游戏目录，已入库存放，配置后部署即可生效" }
                     }));
                 }
             }
@@ -3217,12 +3241,28 @@ impl ModsHandle {
 
     // ---------------- 安装 / 部署 / 卸载 ----------------
 
+    /// MOD 库目录：下载 / 安装 / 解压 / 管理只需要它，不要求先配置游戏目录。
+    /// 游戏目录只影响「部署到游戏目录」，两步是分开的。
+    fn mods_dir(&self) -> Result<PathBuf, KernelError> {
+        let s = self.settings_get();
+        let raw = s["modsDir"].as_str().unwrap_or("").trim().to_string();
+        let mods = if raw.is_empty() {
+            self.data_dir.join("modstore").join(self.active_game().id)
+        } else {
+            PathBuf::from(raw)
+        };
+        std::fs::create_dir_all(&mods)
+            .map_err(|e| KernelError::Module(format!("创建 MOD 库失败：{e}")))?;
+        Ok(mods)
+    }
+
+    /// 部署相关操作需要游戏目录：未配置或目录不存在时明确报错（只拦「部署」这一段）
     fn dirs(&self) -> Result<(PathBuf, PathBuf), KernelError> {
         let s = self.settings_get();
-        let game = s["gameDir"].as_str().unwrap_or("").to_string();
+        let game = s["gameDir"].as_str().unwrap_or("").trim().to_string();
         if game.is_empty() {
             return Err(KernelError::Module(format!(
-                "还没设置「{}」的游戏目录：到 MOD 设置里选一下",
+                "还没设置「{}」的游戏目录：到 MOD 设置里选一下（下载与安装不受影响）",
                 self.active_game().name
             )));
         }
@@ -3230,9 +3270,7 @@ impl ModsHandle {
         if !game.exists() {
             return Err(KernelError::Module(format!("游戏目录不存在：{}", game.display())));
         }
-        let mods = PathBuf::from(s["modsDir"].as_str().unwrap_or(""));
-        std::fs::create_dir_all(&mods)
-            .map_err(|e| KernelError::Module(format!("创建 MOD 库失败：{e}")))?;
+        let mods = self.mods_dir()?;
         Ok((game, mods))
     }
 
@@ -3269,8 +3307,8 @@ impl ModsHandle {
 
     fn install_zip(&self, args: &Value) -> Result<Value, KernelError> {
         let path = str_arg(args, "path")?;
-        let (game, mods_dir) = self.dirs()?;
-        let _ = game;
+        // 安装=解压进 MOD 库；不要求先配置游戏目录（部署是下一步独立操作）
+        let mods_dir = self.mods_dir()?;
         let profile = self.active_game();
         let (files, wrapper) = engine::inspect_archive(Path::new(&path), profile.roots)?;
         if files.is_empty() {
@@ -3386,7 +3424,8 @@ impl ModsHandle {
 
     /// 部署计划（不落盘）：UI 的「覆盖 / 被覆盖」与冲突中心都基于它
     fn plan(&self) -> Result<engine::Plan, KernelError> {
-        let (_game, mods_dir) = self.dirs()?;
+        // 计划只在库里算「谁覆盖谁」，不碰游戏目录；没有游戏目录也能看冲突/覆盖
+        let mods_dir = self.mods_dir()?;
         // ⚠ 先在锁外取好游戏 id：active_game() 会读设置（同一把锁），放进 with_conn 里必死锁
         let gid = self.active_game().id;
         let rows = self.db.with_conn(|conn| {
@@ -3777,7 +3816,8 @@ impl ModsHandle {
     /// 卸载：删文件 → 删清单 → 删 staging → 重新部署（让别的 MOD 接回它覆盖的路径）
     fn uninstall(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
-        let (_game, _mods) = self.dirs()?;
+        // 没有可用游戏目录时只做「库内卸载」：不阻断删除，跳过 purge / 重新部署
+        let can_deploy = self.dirs().is_ok();
         let staging: Option<String> = self.db.with_conn(|conn| {
             let s = conn
                 .query_row("SELECT staging_dir FROM mods_item WHERE id=?1", params![id], |r| {
@@ -3788,7 +3828,11 @@ impl ModsHandle {
         })?;
 
         // 先把整个部署清掉（保证不留残渣），再删这一条的记录，最后重部署剩下的
-        let purged = self.purge()?;
+        let purged = if can_deploy {
+            self.purge()?
+        } else {
+            json!({ "removed": 0, "restored": 0, "modlistRestored": 0, "skipped": true })
+        };
         self.db.with_conn(|conn| {
             conn.execute("DELETE FROM mods_file WHERE mod_id=?1", params![id])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -3805,9 +3849,13 @@ impl ModsHandle {
                 let _ = std::fs::remove_dir_all(&p);
             }
         }
-        let redeploy = self.deploy()?;
+        let redeploy = if can_deploy {
+            Some(self.deploy()?)
+        } else {
+            None
+        };
         self.changed("uninstall");
-        Ok(json!({ "purged": purged, "redeploy": redeploy }))
+        Ok(json!({ "purged": purged, "redeploy": redeploy, "deploySkipped": !can_deploy }))
     }
 
     /// 漂移：清单里应该是我们的文件，现在还在不在、内容对不对
@@ -4748,6 +4796,78 @@ mod tests {
         let dep = call(&db, &reg, "deploy", json!({})).unwrap();
         assert_eq!(dep["loadOrder"]["written"], false);
         assert!(!game.join("archive/pc/mod/modlist.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 不配置游戏目录也能安装/卸载 MOD（只拦部署）；下载与部署是分开的两步
+    #[test]
+    fn install_and_uninstall_without_game_dir() {
+        let (db, reg, _game, base) = setup_with_game("nogame");
+        // 用户还没配置游戏目录
+        let set = call(&db, &reg, "settings_set", json!({ "gameDir": "" })).unwrap();
+        assert_eq!(set["gameDir"], "");
+        assert_eq!(set["gameDirExists"], false);
+
+        // 安装只解压进 MOD 库，不应被游戏目录拦住
+        let a = base.join("a.zip");
+        make_zip(&a, &[("r6/scripts/x.reds", b"REDS")]);
+        let ins = call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({ "path": a.to_string_lossy(), "name": "无目录安装" }),
+        )
+        .unwrap();
+        let id = ins["id"].as_str().unwrap().to_string();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["name"], "无目录安装");
+        let st = call(&db, &reg, "status", json!({})).unwrap();
+        assert_eq!(st["counts"]["mods"], 1);
+        assert_eq!(st["deployStatus"], "undeployed");
+
+        // 部署那一步才要求游戏目录，且提示清楚（下载/安装不受影响）
+        let err = call(&db, &reg, "deploy", json!({})).unwrap_err();
+        assert!(err.to_string().contains("游戏目录"), "{err}");
+        assert!(err.to_string().contains("下载与安装不受影响"), "{err}");
+
+        // 卸载也不该被拦住：只清库，跳过部署
+        let un = call(&db, &reg, "uninstall", json!({ "id": id })).unwrap();
+        assert_eq!(un["deploySkipped"], true);
+        assert_eq!(call(&db, &reg, "mod_list", json!({})).unwrap()["items"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 没有游戏目录时自动下载前置：库里已有同名框架 → 直接启用并跳过重复下载，不报错
+    #[test]
+    fn framework_download_without_game_dir_reuses_library() {
+        let (db, reg, _game, base) = setup_with_game("fw-nogame");
+        let z = base.join("r4.zip");
+        make_zip(&z, &[("red4ext/RED4ext.dll", b"DLL")]);
+        call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({ "path": z.to_string_lossy(), "name": "RED4ext" }),
+        )
+        .unwrap();
+        call(&db, &reg, "settings_set", json!({ "gameDir": "" })).unwrap();
+        let handle = ModsHandle {
+            db: db.clone(),
+            bus: Arc::new(EventBus::new()),
+            data_dir: base.join("data"),
+            deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
+        };
+        // 指向不可达地址：如果它尝试联网就会失败；应走「库内已有」分支直接返回
+        let out = handle
+            .framework_download_from(&json!({ "name": "RED4ext" }), "http://127.0.0.1:9")
+            .unwrap();
+        assert_eq!(out["status"], "enabled");
+        assert_eq!(out["skipped"], true);
+        assert_eq!(out["deployed"]["synced"], false);
+        assert!(out["deployed"]["error"].as_str().unwrap().contains("游戏目录"));
         let _ = std::fs::remove_dir_all(&base);
     }
 

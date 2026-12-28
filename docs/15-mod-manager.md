@@ -522,6 +522,24 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
   不再占 Tauri 主线程，进度事件可实时送达前端
 - 并发保护：`ModsHandle.framework_busy` 保证同一时刻只有一个自动补齐任务
 
+### 下载/安装与部署解耦（v0.3.98）
+
+此前 `nxm_download`、`install_zip`、`mods_rescan`、`plan` 等库侧操作都走 `dirs()`，而 `dirs()` 会先要求游戏目录已设置，
+导致「还没配游戏目录就不能下载/安装」。现在把两段拆开：
+
+- `mods_dir()` 只要求 MOD 库目录（未设置时回落 `data/modstore/<gameId>` 并自动创建）：
+  - `install_zip`（手动安装 / 拖入 / N 网下载后的安装队列 / 前置框架自动安装）
+  - `nxm_download`（N 网 nxm 下载）
+  - `mods_rescan`（重扫磁盘）、`plan()`（覆盖与冲突计算，`mod_list` / `load_order` 也受益）
+  - `framework_download` 的游戏目录检测改为可选：没有游戏目录时仍下载入库并启用，`sync` 返回「未配置游戏目录」的说明而不是报错
+- `dirs()` 仍只服务部署相关：`deploy` / `sync_deploy` / `purge` / `undeploy` / `drift`；提示文案补充「下载与安装不受影响」
+- `uninstall` 在没有可用游戏目录时跳过 purge/redeploy（返回 `deploySkipped: true`），只清理库内文件与记录
+- 前端：
+  - 安装入口（`pickZips`、拖拽 `addPaths`、下载列表「安装」）不再要求先填游戏目录
+  - 安装完成后若 `gameDirExists` 为假，不调用部署、不报「部署失败」，改为提示「已入 MOD 库，配置游戏目录后点部署生效」
+  - 只有点「部署」时才校验游戏目录并引导到设置页；部署中心无游戏目录时跳过漂移检查，避免误报
+  - 状态条未配置游戏目录不再标红为「目录不存在」，改为说明「仅部署生效需要；下载 / 安装可正常使用」
+
 ### 合规边界（不碰）
 
 - 不逆向站点、不模拟点击、不绕过 Premium 下载门槛

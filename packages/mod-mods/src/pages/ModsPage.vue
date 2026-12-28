@@ -954,11 +954,7 @@ async function remove(it: ModRow | null) {
  * 每个包先做只读预览，坏包只标记自己、不影响别的包；确认后统一落盘。
  */
 async function pickZips() {
-  if (!store.settings?.gameDir) {
-    store.flash('error', '先到「设置」里填游戏目录')
-    openSettings()
-    return
-  }
+  // 安装只是解压进 MOD 库，不要求先配置游戏目录（部署才需要）
   try {
     const paths = await shellPickFiles('MOD 压缩包（可多选）', 'zip,7z')
     if (!paths?.length) return
@@ -975,10 +971,7 @@ function baseName(path: string): string {
 
 /** 把一批路径加入队列并逐个预览 */
 async function addPaths(paths: string[]) {
-  if (!store.settings?.gameDir) {
-    store.flash('error', '先到「设置」里填游戏目录')
-    return
-  }
+  // 不要求先配置游戏目录：拖入/导入只进入预览队列，部署阶段才校验游戏目录
   // 不按扩展名预判：统一交给后端按魔数识别（N 网下载的文件名可能不带后缀，或后缀与内容不符）
   const added: PendItem[] = paths.map((path) => ({
     path,
@@ -1060,10 +1053,17 @@ async function confirmInstallAll() {
     if (errors.length) {
       store.flash('error', `${errors[0]}${errors.length > 1 ? `（另有 ${errors.length - 1} 个失败）` : ''}`)
     }
-    // 每次安装完必定部署一次，并走统一的部署状态与进度展示
+    // 每次安装完尝试部署一次；但游戏目录没配/不存在时只入库存放，不把「部署失败」当安装失败
     if (ok) {
-      installingText.value = '部署到游戏目录…'
-      await runDeploy(`已安装 ${ok} 个${fail ? `（失败 ${fail}）` : ''}`)
+      if (store.settings?.gameDirExists) {
+        installingText.value = '部署到游戏目录…'
+        await runDeploy(`已安装 ${ok} 个${fail ? `（失败 ${fail}）` : ''}`)
+      } else {
+        store.flash(
+          'info',
+          `已安装 ${ok} 个${fail ? `（失败 ${fail}）` : ''} 到 MOD 库；配置游戏目录后点「部署」即可生效`
+        )
+      }
     } else if (!errors.length) {
       store.flash('error', '没有可安装的 MOD')
     }
@@ -1648,6 +1648,14 @@ async function runDeploy(prefix: string) {
 }
 
 async function doDeploy() {
+  if (!store.settings?.gameDir || !store.settings.gameDirExists) {
+    store.flash(
+      'error',
+      store.settings?.gameDir ? '游戏目录不存在，先到设置里改' : '先到设置里填游戏目录，再部署生效'
+    )
+    openSettings()
+    return
+  }
   await runDeploy('已部署')
 }
 
@@ -1663,6 +1671,10 @@ async function doUndeploy() {
 }
 
 async function checkDrift() {
+  if (!store.settings?.gameDirExists) {
+    drift.value = null
+    return
+  }
   try {
     drift.value = await store.drift()
     if (!drift.value.drifted) store.flash('info', '部署状态正常，没有漂移')
@@ -1674,7 +1686,7 @@ async function checkDrift() {
 async function openCenter() {
   centerOpen.value = true
   if (!fwBusy.value) fwTasks.value = {}
-  await Promise.all([refreshCenter(), checkDrift()])
+  await Promise.all([refreshCenter(), store.settings?.gameDirExists ? checkDrift() : Promise.resolve()])
 }
 
 async function refreshCenter() {
@@ -2022,14 +2034,18 @@ function kb(n: number): string {
     </header>
 
     <!-- 状态条：路径与同盘判定（跨盘是硬链接的硬门槛） -->
-    <div class="mods-bar" :class="{ warn: store.settings && !store.settings.gameDirExists }">
+    <div class="mods-bar" :class="{ warn: store.settings?.gameDir && !store.settings.gameDirExists }">
       <span class="bar-tag">SYSTEM</span>
       <span class="dot" />
       <span class="bar-main">
         <b>{{ store.settings?.gameDir || '未设置游戏目录' }}</b>
-        <template v-if="store.settings && !store.settings.gameDirExists">
+        <template v-if="store.settings?.gameDir && !store.settings.gameDirExists">
           <span class="sep">·</span>
           <span class="warn-text">目录不存在，先到「设置」里改</span>
+        </template>
+        <template v-else-if="store.settings && !store.settings.gameDir">
+          <span class="sep">·</span>
+          <span>仅部署生效需要；下载 / 安装可正常使用</span>
         </template>
         <span class="sep">·</span>
         <span>库 {{ store.settings?.modsDir || '—' }}</span>
@@ -3166,6 +3182,9 @@ function kb(n: number): string {
         <p class="dlg-hint">
           自动下载走各前置的官方 GitHub 发布（不需要 N 网 key / Premium）：下载后自动入库、启用并部署到游戏目录；
           REDmod 随游戏附带，若缺失请用游戏启动器校验文件完整性。
+        </p>
+        <p v-if="store.settings && !store.settings.gameDirExists" class="dlg-hint">
+          还没配置游戏目录：自动下载仍会先入库并启用，部署到游戏目录要等配置后再点「部署」才生效。
         </p>
       </div>
       
