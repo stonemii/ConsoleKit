@@ -737,4 +737,4 @@ pub struct GameProfile {
   - `系统代理 · 127.0.0.1:7890`（Windows HKCU `ProxyEnable=1` + `ProxyServer`，与浏览器同源）
   - `环境变量代理（HTTPS_PROXY）· …`
   - `直连（未检测到系统代理）`
-- `agent_for` 统一按该检测结果配置 ureq：环境变量代理优先，其次 Windows 系统代理，本地回环永远直连；不再出现两套判断不一致。
+- `agent_for` 统一按该检测结果配置 ureq：Windows 系统代理优先（与浏览器 / MO2 一致），其次环境变量代理，本地回环永远直连；不再出现两套判断不一致。

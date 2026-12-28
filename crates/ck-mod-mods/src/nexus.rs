@@ -234,19 +234,21 @@ pub fn proxy_info(url: &str) -> ProxyInfo {
             env_var: None,
         };
     }
-    if let Some((var, value)) = env_proxy_value(url) {
-        return ProxyInfo {
-            source: "env",
-            proxy: Some(value),
-            env_var: Some(var),
-        };
-    }
+    // Windows：浏览器与 MO2/Vortex 都走 WinINET「系统代理」（HKCU 注册表），
+    // 优先于环境变量——避免机器上有旧的 HTTP(S)_PROXY 残留时把下载带偏。
     #[cfg(windows)]
     if let Some(server) = system_proxy_server_windows() {
         return ProxyInfo {
             source: "windows-system",
             proxy: Some(server),
             env_var: None,
+        };
+    }
+    if let Some((var, value)) = env_proxy_value(url) {
+        return ProxyInfo {
+            source: "env",
+            proxy: Some(value),
+            env_var: Some(var),
         };
     }
     ProxyInfo {
@@ -268,7 +270,7 @@ pub(crate) fn agent_for(url: &str) -> ureq::Agent {
         .timeout_read(Duration::from_secs(120))
         .timeout_write(Duration::from_secs(60))
         .redirects(10);
-    // 统一以 proxy_info 为准：环境变量优先，其次 Windows 系统代理；本地地址永远直连
+    // 统一以 proxy_info 为准：Windows 系统代理优先、其次环境变量；本地地址永远直连
     let info = proxy_info(url);
     match info.source {
         "env" => {
