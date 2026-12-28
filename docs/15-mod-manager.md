@@ -711,3 +711,30 @@ pub struct GameProfile {
   - 分类页签保留全部 / 未分类 / 新增 / 行内重命名 / 删除与拖放归类。
   - 标签页签保留全部标签 / 标签筛选 / ＋ 新建 / 行尾 ✎ 管理（改名、成员勾选、删除）/ 回车新建。
 - 列表表头「标签」列新增齿轮按钮作为**管理入口**：点击后左侧栏自动切到「标签」页并滚回顶部，不必再猜标签在哪管理。
+
+---
+
+## 10.15 N 网下载稳定性与代理诊断（v0.4.4）
+
+### 下载中断重试 + 断点续传
+- 症状：CDN / 代理链路中途断开时 ureq 报 `unexpected end of file`，旧实现直接失败并残留损坏文件。
+- 现在下载写入 `downloads/<name>.part`：
+  - 读循环遇 `UnexpectedEof` / 网络错误 / 连接失败 / 429 / 5xx 时最多重试 **5 次**（300ms、600ms、900ms、1200ms 退避）。
+  - 保留 `.part`，下一轮带 `Range: bytes=<已下载>-`；服务器回 `206 Partial Content` 则续写（校验 `Content-Range` 起点），回 `200` 则清空重下；`416` 删除残留从头下。
+  - 读完用 `Content-Length` / `Content-Range` 校验总长度，`have < total` 视为未完成继续续传；`have > total` 或空文件重下。
+  - 完整写入后才原子改名成最终文件，再从磁盘统一算 MD5（续传路径也一致）。
+  - 最终失败时保留 `.part`，下次重试可继续断点续传；错误信息写明已重试次数与已保存字节。
+  - 请求带 `Accept-Encoding: identity`，避免中间层改写字节日志 / 压缩导致长度对不上；read timeout 放宽到 120s。
+
+### 并发入队：一条失败不再挡后面的链接
+- 深链/路由 `query.nxm` 支持数组；App 侧把同一批深链合并进 query，`consumeDeepLink` 一次消费全部，且读取 query 后立刻释放锁、**不 await 下载本身**。
+- `startNxmDownload` 独立启动并发下载；队列条目用不可变替换更新状态（修复直接改 raw 对象导致 Vue 不重渲染、状态卡住的问题），同链接正在下载时不重复触发。
+- 下载成功但 `addPaths` 入安装队列失败时不再把已成功的下载标成失败。
+
+### 网络出口诊断（是否为系统代理）
+- 新增后端命令 `nexus_network_info`，返回 `source: windows-system | env | direct | local`、实际代理地址与可读 `label`。
+- 「从 N 网下载」弹窗与 MOD 设置页显示 **下载网络**，可点「重新检测」：
+  - `系统代理 · 127.0.0.1:7890`（Windows HKCU `ProxyEnable=1` + `ProxyServer`，与浏览器同源）
+  - `环境变量代理（HTTPS_PROXY）· …`
+  - `直连（未检测到系统代理）`
+- `agent_for` 统一按该检测结果配置 ureq：环境变量代理优先，其次 Windows 系统代理，本地回环永远直连；不再出现两套判断不一致。

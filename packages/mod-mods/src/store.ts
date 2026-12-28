@@ -666,6 +666,16 @@ export const useModsStore = defineStore('mods', {
       this.nexus = await ipc<{ hasKey: boolean; keyHint: string }>('mods', 'nexus_set_key', { key })
     },
 
+    /** 当前 N 网/下载走的网络出口（系统代理 / 环境变量 / 直连） */
+    async nexusNetworkInfo() {
+      return await ipc<{
+        source: 'windows-system' | 'env' | 'direct' | 'local'
+        proxy: string | null
+        envVar: string | null
+        label: string
+      }>('mods', 'nexus_network_info')
+    },
+
     /**
      * 取 MOD 缩略图（按 MOD 行 id）。
      * 后端：命中本地缓存直接回；否则用 N 网 API key 取 `thumbnail_url`/`picture_url` 落盘再回。

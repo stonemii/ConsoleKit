@@ -12,6 +12,7 @@
 use ck_kernel::KernelError;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// `nxm://<game>/mods/<modId>/files/<fileId>?key=..&expires=..&user_id=..`
 #[derive(Debug, Clone, PartialEq)]
@@ -168,7 +169,7 @@ fn pick_win_proxy_server(server: &str) -> Option<&str> {
 
 /// 读取 Windows「系统代理」：Clash / v2rayN 等只写 HKCU 注册表，不会设置环境变量
 #[cfg(windows)]
-fn system_proxy_windows() -> Option<ureq::Proxy> {
+fn system_proxy_server_windows() -> Option<String> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -180,36 +181,108 @@ fn system_proxy_windows() -> Option<ureq::Proxy> {
         return None;
     }
     let server: String = key.get_value("ProxyServer").unwrap_or_default();
-    let picked = pick_win_proxy_server(&server)?;
-    ureq::Proxy::new(picked).ok()
+    pick_win_proxy_server(&server).map(str::to_string)
+}
+
+/// 检测下载实际会走的网络出口：本地直连 / 环境变量代理 / Windows 系统代理 / 直连。
+///
+/// 暴露给 UI 做诊断：MO2/Vortex 走系统网络栈，如果这里显示「直连」而浏览器开了系统代理，
+/// 说明系统代理配置没被读到（例如 PAC / 未启用的注册表项），排查时一眼能看出来。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProxyInfo {
+    /// "local" | "env" | "windows-system" | "direct"
+    pub source: &'static str,
+    pub proxy: Option<String>,
+    /// 环境变量来源（source == "env" 时）
+    pub env_var: Option<String>,
+}
+
+fn env_proxy_value(url: &str) -> Option<(String, String)> {
+    let https = url.starts_with("https://");
+    let keys: &[&str] = if https {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    for k in keys {
+        if let Ok(v) = std::env::var(k) {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(((*k).to_string(), v.to_string()));
+            }
+        }
+    }
+    // 与 ureq / 浏览器习惯一致：https 目标也可能只配了 HTTP_PROXY
+    if https {
+        for k in ["HTTP_PROXY", "http_proxy"] {
+            if let Ok(v) = std::env::var(k) {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some((k.to_string(), v.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn proxy_info(url: &str) -> ProxyInfo {
+    if is_local_target(url) {
+        return ProxyInfo {
+            source: "local",
+            proxy: None,
+            env_var: None,
+        };
+    }
+    if let Some((var, value)) = env_proxy_value(url) {
+        return ProxyInfo {
+            source: "env",
+            proxy: Some(value),
+            env_var: Some(var),
+        };
+    }
+    #[cfg(windows)]
+    if let Some(server) = system_proxy_server_windows() {
+        return ProxyInfo {
+            source: "windows-system",
+            proxy: Some(server),
+            env_var: None,
+        };
+    }
+    ProxyInfo {
+        source: "direct",
+        proxy: None,
+        env_var: None,
+    }
 }
 
 /// 构造 Nexus HTTP 客户端：跟随系统代理（环境变量 + Windows 注册表）并信任系统根证书。
 ///
 /// 免费账号的 nxm 换直链必须走浏览器所在的网络出口；MO2/Vortex 用系统网络栈，
 /// ureq 2 默认既不读 Windows 系统代理也不认系统证书库，这里显式补齐。
+///
+/// 下载大文件会读很久，read timeout 放宽到 120s（仍在单次读写层面生效）。
 pub(crate) fn agent_for(url: &str) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(60));
-    if !is_local_target(url) {
-        // 显式环境变量代理优先；没设时再回落 Windows 系统代理（.proxy() 会禁用 try_proxy_from_env）
-        #[cfg(windows)]
-        let env_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-            .iter()
-            .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
-        #[cfg(windows)]
-        if !env_proxy {
-            if let Some(proxy) = system_proxy_windows() {
-                b = b.proxy(proxy);
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(60))
+        .redirects(10);
+    // 统一以 proxy_info 为准：环境变量优先，其次 Windows 系统代理；本地地址永远直连
+    let info = proxy_info(url);
+    match info.source {
+        "env" => {
+            // 交给 ureq 解析 HTTP(S)_PROXY / ALL_PROXY（含 NO_PROXY）
+            b = b.try_proxy_from_env(true);
+        }
+        "windows-system" => {
+            if let Some(server) = info.proxy.as_deref() {
+                if let Ok(proxy) = ureq::Proxy::new(server) {
+                    b = b.proxy(proxy);
+                }
             }
-        } else {
-            b = b.try_proxy_from_env(true);
         }
-        #[cfg(not(windows))]
-        {
-            b = b.try_proxy_from_env(true);
-        }
+        _ => {}
     }
     b.build()
 }
@@ -243,6 +316,32 @@ fn archive_ext_from_magic(head: &[u8]) -> Option<&'static str> {
         Some("7z")
     } else {
         None
+    }
+}
+
+/// 解析 `Content-Range: bytes 100-199/200`（total 为 `*` 时返回 None）。
+fn parse_content_range(h: &str) -> Option<(u64, Option<u64>)> {
+    let rest = h.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, _end) = range.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse::<u64>().ok()?),
+    };
+    Some((start, total))
+}
+
+fn retry_pause(attempt: usize) {
+    // 第 1 次失败等 300ms、第 2 次 600ms……避免 CDN 抖动时立刻重撞
+    std::thread::sleep(Duration::from_millis(300 * attempt as u64));
+}
+
+fn read_error_text(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+        "连接提前断开（unexpected end of file）".to_string()
+    } else {
+        format!("下载中断：{e}")
     }
 }
 
@@ -294,32 +393,182 @@ pub fn download(
         .ok()
         .and_then(|v| v.get("md5").and_then(|m| m.as_str()).map(|s| s.to_lowercase()));
 
-    // ③ 下载到临时文件（边下边算 MD5，不重复读盘）
-    std::fs::create_dir_all(dest_dir)
-        .map_err(|e| bad(format!("建下载目录失败：{e}")))?;
+    // ③ 下载到 .part 临时文件：断点续传 + 长度校验 + 重试
+    //
+    // Nexus CDN / 代理链路偶尔会在中途关闭连接：ureq 2 的 LimitedRead 会直接抛出
+    // `unexpected end of file`。不能把它当致命错误——保留已写入的 .part，下一轮带
+    // `Range: bytes=<已下载>-` 接着下；服务器不支持续传（回 200）就清空重来。
+    std::fs::create_dir_all(dest_dir).map_err(|e| bad(format!("建下载目录失败：{e}")))?;
     let mut safe_name = file_name
         .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
     let mut path = dest_dir.join(&safe_name);
+    let part_path = dest_dir.join(format!("{safe_name}.part"));
+    const MAX_ATTEMPTS: usize = 5;
+    let mut last_err = String::new();
+    let mut finished = false;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let existing = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let mut req = api
+            .get(uri)
+            .set("User-Agent", &ua())
+            .set("Accept", "*/*")
+            // 二进制包不要被中间层压缩/改写，避免 Content-Length 与解压后的长度对不上
+            .set("Accept-Encoding", "identity");
+        if existing > 0 {
+            req = req.set("Range", &format!("bytes={existing}-"));
+        }
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(403, _)) => {
+                return Err(bad(
+                    "下载 CDN 拒绝（403）：链接可能已过期，回网页重新点一次「Mod Manager Download」",
+                ))
+            }
+            Err(ureq::Error::Status(code, _)) if code == 416 && existing > 0 => {
+                // 服务器认为续传范围无效：删掉残留分片，下一轮从头下
+                let _ = std::fs::remove_file(&part_path);
+                last_err = "服务器拒绝续传范围".to_string();
+                if attempt < MAX_ATTEMPTS {
+                    retry_pause(attempt);
+                }
+                continue;
+            }
+            Err(ureq::Error::Status(code, _)) if code == 429 || code >= 500 => {
+                last_err = format!("服务器暂时不可用（HTTP {code}）");
+                if attempt < MAX_ATTEMPTS {
+                    retry_pause(attempt);
+                }
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("连接失败：{e}");
+                if attempt < MAX_ATTEMPTS {
+                    retry_pause(attempt);
+                }
+                continue;
+            }
+        };
 
-    let resp = api
-        .get(uri)
-        .set("User-Agent", &ua())
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(403, _) => bad("下载 CDN 拒绝（403）：链接可能已过期，回网页重新点一次「Mod Manager Download」"),
-            other => bad(format!("下载失败：{other}")),
-        })?;
-    let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(&path)
-        .map_err(|e| bad(format!("写文件失败（{}）：{e}", path.display())))?;
+        let status = resp.status();
+        let content_len = resp
+            .header("Content-Length")
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let range_info = resp.header("Content-Range").and_then(parse_content_range);
+        let (append, total_expected) = if status == 206 {
+            match range_info {
+                Some((start, total)) if start == existing => (
+                    existing > 0,
+                    total.or_else(|| content_len.map(|l| l + existing)),
+                ),
+                _ => {
+                    // 206 但起始位置不对（代理缓存/服务器实现异常）：清空重来
+                    let _ = std::fs::remove_file(&part_path);
+                    last_err = "续传范围与本地文件对不上".to_string();
+                    if attempt < MAX_ATTEMPTS {
+                        retry_pause(attempt);
+                    }
+                    continue;
+                }
+            }
+        } else {
+            // 200：要么首次下载，要么服务器忽略了 Range（必须从 0 覆盖重写）
+            (
+                false,
+                content_len.or_else(|| range_info.and_then(|(_, t)| t)),
+            )
+        };
+
+        let mut file = match if append {
+            std::fs::OpenOptions::new().append(true).open(&part_path)
+        } else {
+            std::fs::File::create(&part_path)
+        } {
+            Ok(f) => f,
+            Err(e) => {
+                return Err(bad(format!("写文件失败（{}）：{e}", part_path.display())));
+            }
+        };
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 64 * 1024];
+        let mut have = if append { existing } else { 0 };
+        let mut read_err: Option<std::io::Error> = None;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = file.write_all(&buf[..n]) {
+                        return Err(bad(format!("写文件失败：{e}")));
+                    }
+                    have += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    read_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let _ = file.flush();
+        drop(file);
+
+        if let Some(e) = read_err {
+            // 保留 .part，下一轮从 have 处续传
+            last_err = format!("{}（已保存 {have} 字节）", read_error_text(&e));
+            if attempt < MAX_ATTEMPTS {
+                retry_pause(attempt);
+            }
+            continue;
+        }
+        if let Some(total) = total_expected {
+            if have < total {
+                last_err = format!("文件没下完：{have}/{total} 字节");
+                if attempt < MAX_ATTEMPTS {
+                    retry_pause(attempt);
+                }
+                continue;
+            }
+            if have > total {
+                let _ = std::fs::remove_file(&part_path);
+                last_err = format!("文件长度异常：收到 {have} 字节，应为 {total}");
+                if attempt < MAX_ATTEMPTS {
+                    retry_pause(attempt);
+                }
+                continue;
+            }
+        }
+        if have == 0 {
+            let _ = std::fs::remove_file(&part_path);
+            last_err = "服务器返回了空文件".to_string();
+            if attempt < MAX_ATTEMPTS {
+                retry_pause(attempt);
+            }
+            continue;
+        }
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        std::fs::rename(&part_path, &path).map_err(|e| bad(format!("落盘失败：{e}")))?;
+        finished = true;
+        last_err.clear();
+        break;
+    }
+    if !finished {
+        return Err(bad(format!(
+            "下载失败（已重试 {MAX_ATTEMPTS} 次）：{last_err}。已下载的部分保留在 .part 文件里，稍后重试会从断点续传"
+        )));
+    }
+
+    // ④ 从磁盘统一计算 MD5 并读取文件头（续传/重下都按最终落盘内容算）
+    let mut file = std::fs::File::open(&path)
+        .map_err(|e| bad(format!("读取下载文件失败（{}）：{e}", path.display())))?;
     let mut ctx = md5::Context::new();
-    let mut buf = [0u8; 64 * 1024];
     let mut head: Vec<u8> = Vec::with_capacity(8);
     let mut total: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = reader
+        let n = file
             .read(&mut buf)
-            .map_err(|e| bad(format!("下载中断：{e}")))?;
+            .map_err(|e| bad(format!("读取下载文件失败：{e}")))?;
         if n == 0 {
             break;
         }
@@ -328,11 +577,8 @@ pub fn download(
             head.extend_from_slice(&buf[..take]);
         }
         ctx.consume(&buf[..n]);
-        file.write_all(&buf[..n])
-            .map_err(|e| bad(format!("写文件失败：{e}")))?;
         total += n as u64;
     }
-    file.flush().map_err(|e| bad(format!("落盘失败：{e}")))?;
     drop(file);
 
     // N 网 API 返回的 name 有时不带扩展名（或与真实内容不符）。
@@ -968,6 +1214,114 @@ mod tests {
         assert_eq!(std::fs::read(&got.path).unwrap(), body);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// 下载中途被 CDN / 代理截断（unexpected end of file）时：保留 .part，带 Range 续传，
+    /// 最终文件内容与 MD5 必须完整。
+    #[test]
+    fn download_resumes_after_unexpected_eof() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let body: Vec<u8> = {
+            let mut v = b"PK\x03\x04".to_vec();
+            v.extend((0..1996u32).map(|i| (i % 251) as u8));
+            v
+        };
+        let full_len = body.len();
+        let half = full_len / 2;
+        let md5_hex = format!("{:x}", md5::compute(&body));
+        let body_srv = body.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let base_json = base.clone();
+        let md5_json = md5_hex.clone();
+        let range_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let range_flag = range_seen.clone();
+
+        // 共 4 个连接：换直链、文件元数据、第一次下载（截断）、续传（206）
+        let server = std::thread::spawn(move || {
+            for n in 0..4 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut headers = String::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                    headers.push_str(&h);
+                }
+                if line.contains("download_link.json") {
+                    let payload = format!(
+                        r#"[{{"name":"Truncated-1.0.zip","URI":"{base_json}/file"}}]"#
+                    )
+                    .into_bytes();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    sock.write_all(head.as_bytes()).unwrap();
+                    sock.write_all(&payload).unwrap();
+                } else if line.contains("files/2.json") {
+                    let payload = format!(r#"{{"md5":"{md5_json}"}}"#).into_bytes();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    sock.write_all(head.as_bytes()).unwrap();
+                    sock.write_all(&payload).unwrap();
+                } else if n == 2 {
+                    // 第一次下载：声明完整 Content-Length，但只发一半就断
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {full_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    sock.write_all(head.as_bytes()).unwrap();
+                    sock.write_all(&body_srv[..half]).unwrap();
+                    let _ = sock.flush();
+                    // drop socket -> 客户端读到 UnexpectedEof
+                } else {
+                    // 续传：必须带 Range: bytes=<half>-
+                    if headers.to_lowercase().contains(&format!("range: bytes={half}-")) {
+                        range_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let rest = &body_srv[half..];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\nContent-Range: bytes {half}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        full_len - 1,
+                        full_len,
+                        rest.len()
+                    );
+                    sock.write_all(head.as_bytes()).unwrap();
+                    sock.write_all(rest).unwrap();
+                    let _ = sock.flush();
+                }
+            }
+        });
+
+        let dest = std::env::temp_dir().join(format!("ck-nxm-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        let link = parse_nxm("nxm://cyberpunk2077/mods/1/files/2?key=k&expires=1").unwrap();
+        let got = download(&link, "dummy", &base, &dest).unwrap();
+        assert!(range_seen.load(std::sync::atomic::Ordering::SeqCst), "续传必须带 Range 头");
+        assert_eq!(got.bytes, full_len as u64);
+        assert_eq!(got.md5_ok(), Some(true));
+        assert_eq!(std::fs::read(&got.path).unwrap(), body);
+        assert!(!dest.join("Truncated-1.0.zip.part").exists(), ".part 成功后应被改名清理");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn content_range_and_local_proxy_info() {
+        assert_eq!(parse_content_range("bytes 100-199/200"), Some((100, Some(200))));
+        assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, None)));
+        assert_eq!(parse_content_range("garbage"), None);
+        assert_eq!(proxy_info("http://127.0.0.1:9/cdn").source, "local");
     }
 
 }

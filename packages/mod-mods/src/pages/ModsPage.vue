@@ -308,6 +308,15 @@ interface NxmDownloadItem {
 const nxmOpen = ref(false)
 const nxmUrl = ref('')
 const nxmError = ref('')
+/** N 网/下载当前实际走的网络出口（系统代理 / 环境变量 / 直连） */
+const nxmNet = ref<Awaited<ReturnType<typeof store.nexusNetworkInfo>> | null>(null)
+async function refreshNexusNetwork() {
+  try {
+    nxmNet.value = await store.nexusNetworkInfo()
+  } catch {
+    nxmNet.value = null
+  }
+}
 const nxmDownloads = ref<NxmDownloadItem[]>([])
 const nxmDownloading = computed(() => nxmDownloads.value.filter((d) => d.status === 'downloading').length)
 /** 设置里的 N 网 key 草稿 */
@@ -752,6 +761,7 @@ function openSettings() {
   syncForm()
   settingsOpen.value = true
   void refreshNxmStatus()
+  void refreshNexusNetwork()
 }
 
 async function refreshNxmStatus() {
@@ -1867,6 +1877,7 @@ function openNxm(url = '') {
   nxmUrl.value = url
   nxmError.value = ''
   nxmOpen.value = true
+  void refreshNexusNetwork()
   void store.loadDownloads().catch(() => {})
   // 刚从网页复制了链接的话直接读剪贴板填上（读不到就算了，不打扰）
   if (!url) {
@@ -1895,12 +1906,18 @@ async function startNxmDownload(rawUrl: string) {
   nxmUrl.value = url
   nxmError.value = ''
   nxmOpen.value = true
+  void refreshNexusNetwork()
   // 弹窗里已有「还没填 API key —— 去设置里填」提示
   if (!store.nexus.hasKey) return
 
-  // 同一链接已在下载或已完成就不重复入队；失败的复用条目重试
-  let item = nxmDownloads.value.find((d) => d.url === url && d.status !== 'error')
-  if (!item) {
+  // 同一链接已在下载就不重复触发；失败/完成的重试复用并置顶原条目
+  const existing = nxmDownloads.value.find((d) => d.url === url)
+  if (existing?.status === 'downloading') return
+  let item: NxmDownloadItem
+  if (existing) {
+    item = { ...existing, status: 'downloading', error: undefined }
+    nxmDownloads.value = [item, ...nxmDownloads.value.filter((d) => d.id !== existing.id)]
+  } else {
     const label = /^nxm:\/\/([^/?#]+)\/mods\/(\d+)\/files\/(\d+)/.exec(url)?.slice(1, 4).join('/')
     item = {
       id: `nxm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1911,24 +1928,29 @@ async function startNxmDownload(rawUrl: string) {
     }
     nxmDownloads.value = [item, ...nxmDownloads.value]
   }
-  item.status = 'downloading'
-  item.error = undefined
+  const id = item.id
+  /** 通过替换数组元素更新状态，保证 Vue 一定看见变化（直接改旧对象可能不触发重渲染） */
+  const patchItem = (patch: Partial<NxmDownloadItem>) => {
+    nxmDownloads.value = nxmDownloads.value.map((d) => (d.id === id ? { ...d, ...patch } : d))
+  }
   try {
     const r = await store.nxmDownload(url)
-    item.status = 'done'
-    item.name = r.name
-    item.bytes = r.bytes
-    item.md5Ok = r.md5Ok
+    patchItem({ status: 'done', name: r.name, bytes: r.bytes, md5Ok: r.md5Ok, error: undefined })
     nexusByPath.set(r.path, { game: r.game, modId: r.modId, fileId: r.fileId })
-    nxmUrl.value = ''
+    // 用户可能已经粘贴/下拉了下一条链接，只清掉同一条的输入框
+    if (nxmUrl.value.trim() === url) nxmUrl.value = ''
     void store.loadDownloads().catch(() => {})
     if (r.md5Ok === false) store.flash('error', 'MD5 对不上：文件可能损坏，建议重新下载')
-    await addPaths([r.path])
+    try {
+      await addPaths([r.path])
+    } catch (e) {
+      store.flash('error', `下载完成，但加入安装队列失败：${String(e)}`)
+    }
     if (r.md5Ok === true) store.flash('info', `已下载并校验通过：${r.name}`)
   } catch (e) {
-    item.status = 'error'
-    item.error = String(e).replace(/^module error:\s*/, '')
-    nxmError.value = item.error
+    const msg = String(e).replace(/^module error:\s*/, '')
+    patchItem({ status: 'error', error: msg })
+    if (nxmUrl.value.trim() === url) nxmError.value = msg
     void store.loadDownloads().catch(() => {})
   }
 }
@@ -1982,30 +2004,43 @@ function dlTime(ts: number): string {
 
 /**
  * 深链 / 路由带入的 nxm 链接：自动开始下载（不再只是把链接填进弹窗等用户点）。
- * 处理完立刻清掉 query，刷新或返回不会重复下载。
+ * 支持一次带入多条（query.nxm 可能是数组）；每条独立启动，不 await 下载本身——
+ * 某一条卡住或失败不会挡住后面的链接入队。处理完立刻清掉 query，刷新不会重复下载。
  */
-let deepLinkBusy = false
+let deepLinkReading = false
 async function consumeDeepLink() {
-  if (deepLinkBusy) return
+  if (deepLinkReading) return
   const raw = route.query.nxm
-  const url = (Array.isArray(raw) ? raw[0] : raw) ?? ''
-  if (typeof url !== 'string' || !url.startsWith('nxm://')) return
-  deepLinkBusy = true
+  if (!raw) return
+  const urls = (Array.isArray(raw) ? raw : [raw])
+    .map((u) => String(u ?? ''))
+    .filter((u) => u.startsWith('nxm://'))
+  if (!urls.length) return
+  deepLinkReading = true
   try {
     const q = { ...route.query }
     delete q.nxm
     await router.replace({ path: route.path, query: q })
-    // 链接属于别的游戏：别装进当前游戏库，给一句清楚的原因
-    const linkGame = /^nxm:\/\/([^/?#]+)\//.exec(url)?.[1] ?? ''
-    if (linkGame && store.games.length && !store.games.some((g) => g.id === linkGame)) {
-      nxmUrl.value = url
-      nxmError.value = `这个链接属于「${linkGame}」，当前没有管理这款游戏（先在设置里切换游戏）`
-      nxmOpen.value = true
-      return
+    for (const url of urls) {
+      // 链接属于别的游戏：别装进当前游戏库，给一句清楚的原因
+      const linkGame = /^nxm:\/\/([^/?#]+)\//.exec(url)?.[1] ?? ''
+      if (linkGame && store.games.length && !store.games.some((g) => g.id === linkGame)) {
+        nxmUrl.value = url
+        nxmError.value = `这个链接属于「${linkGame}」，当前没有管理这款游戏（先在设置里切换游戏）`
+        nxmOpen.value = true
+        continue
+      }
+      // 同一条已完成/正在下的不重复触发（合并 query 时可能把旧链接也带回来）
+      const seen = nxmDownloads.value.find(
+        (d) => d.url === url && (d.status === 'downloading' || d.status === 'done')
+      )
+      if (seen) continue
+      void startNxmDownload(url)
     }
-    await startNxmDownload(url)
   } finally {
-    deepLinkBusy = false
+    deepLinkReading = false
+    // replace 期间若又来了新的深链，watcher 可能被吞掉，这里补一次检查
+    if (route.query.nxm) void consumeDeepLink()
   }
 }
 
@@ -4265,6 +4300,10 @@ function kb(n: number): string {
       <p class="dlg-hint">
         只有链接自带 key/expires 才能下（这是免费账号的合法路径）；应用内直接搜下载需要 Premium。
       </p>
+      <p class="dlg-hint nxm-net-line">
+        下载网络：<b>{{ nxmNet?.label ?? '检测中…' }}</b>
+        <button class="link" type="button" @click="refreshNexusNetwork">重新检测</button>
+      </p>
 
       <div v-if="nxmDownloads.length" class="nxm-queue">
         <div class="nxm-q-head">
@@ -4758,6 +4797,10 @@ function kb(n: number): string {
       </div>
       <p class="d-hint">
         免费账号也有 key：N 网 → 设置 → API Access。只用于换下载直链与读取 MOD 缩略图（只在本地缓存），不会上传到别处。
+      </p>
+      <p class="d-hint nxm-net-line">
+        下载网络出口：<b>{{ nxmNet?.label ?? '检测中…' }}</b>
+        <button class="link" type="button" @click="refreshNexusNetwork">重新检测</button>
       </p>
       <div class="d-row vtop">
         <span class="k">下载协议</span>
@@ -9301,6 +9344,23 @@ function kb(n: number): string {
   height: 9px;
   color: var(--m-gold);
   opacity: 0.9;
+}
+
+/* ---- N 网下载网络出口提示 ---- */
+.nxm-net-line {
+  margin: 2px 0 6px;
+  color: var(--m-text-3);
+}
+.nxm-net-line b {
+  color: var(--m-text-2);
+  font-weight: 600;
+  font-family: var(--m-mono);
+  font-size: 10px;
+}
+.nxm-net-line .link {
+  margin-left: 4px;
+  font-size: 10px;
+  color: var(--m-gold);
 }
 
 /* ---- 侧栏：分类 / 标签 页签 ---- */

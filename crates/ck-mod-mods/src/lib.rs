@@ -2052,6 +2052,30 @@ impl ModsHandle {
         Ok(self.nexus_status())
     }
 
+    /// 当前 N 网/下载实际走的网络出口（系统代理 / 环境变量 / 直连），用于界面诊断
+    fn nexus_network_info(&self) -> Result<Value, KernelError> {
+        let info = nexus::proxy_info("https://api.nexusmods.com");
+        let label = match info.source {
+            "windows-system" => format!(
+                "系统代理 · {}",
+                info.proxy.clone().unwrap_or_default()
+            ),
+            "env" => format!(
+                "环境变量代理（{}）· {}",
+                info.env_var.clone().unwrap_or_default(),
+                info.proxy.clone().unwrap_or_default()
+            ),
+            "local" => "本地直连".to_string(),
+            _ => "直连（未检测到系统代理）".to_string(),
+        };
+        Ok(json!({
+            "source": info.source,
+            "proxy": info.proxy,
+            "envVar": info.env_var,
+            "label": label,
+        }))
+    }
+
     /// 从 N 网读取一个 MOD 的依赖列表（Requirements）：公开 GraphQL v2，不需要 API key
     fn nexus_requirements(&self, args: &Value) -> Result<Value, KernelError> {
         self.nexus_requirements_with(args, "https://api.nexusmods.com")
@@ -4499,6 +4523,10 @@ impl DomainModule for ModsModule {
             wrap("nexus_set_key", {
                 let h = self.handle.clone();
                 move |args| h.nexus_set_key(&args)
+            }),
+            wrap("nexus_network_info", {
+                let h = self.handle.clone();
+                move |_| h.nexus_network_info()
             }),
             wrap("nexus_check_updates", {
                 let h = self.handle.clone();

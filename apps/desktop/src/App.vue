@@ -108,23 +108,46 @@ function onKey(e: KeyboardEvent) {
   }
 }
 
-/** 把 nxm:// 链接转成 MOD 模块路由（带 query.nxm，ModsPage 挂载/监听后自动下载） */
-function routeDeepLink(url: string) {
-  if (!url.startsWith('nxm://')) return
-  const m = /^nxm:\/\/([^/?#]+)\//.exec(url)
+/**
+ * 把一批 nxm:// 深链合并进 MOD 模块路由的 query.nxm（数组），由 ModsPage 消费。
+ * 合并而不是逐条 push：短时间内点好几个「Mod Manager Download」不会互相覆盖丢链接。
+ */
+function routeDeepLinks(urls: string[]) {
+  const valid = urls.filter((u) => u.startsWith('nxm://'))
+  if (!valid.length) return Promise.resolve()
+  const m = /^nxm:\/\/([^/?#]+)\//.exec(valid[0])
   const game = m ? m[1] : ''
   // 路由用 Nexus 的游戏 slug（与本地 gameId 一致，如 cyberpunk2077）
   const path = game ? `/mods/games/${encodeURIComponent(game)}` : '/mods'
-  void router.push({ path, query: { nxm: url } })
+  const cur = router.currentRoute.value
+  const prev = cur.query.nxm
+  const prevList = Array.isArray(prev) ? prev.map(String) : prev ? [String(prev)] : []
+  const merged = [...prevList, ...valid]
+  const uniq = merged.filter((u, i) => merged.indexOf(u) === i)
+  return router.push({
+    path,
+    query: {
+      ...(cur.path === path ? cur.query : {}),
+      nxm: uniq.length === 1 ? uniq[0] : uniq,
+    },
+  })
 }
 
+let drainingDeepLinks = false
 /** 取出 Rust 侧暂存的深链（原子取走；事件只是「来活了」的信号，避免重复处理） */
 async function drainDeepLinks() {
+  if (drainingDeepLinks) return
+  drainingDeepLinks = true
   try {
-    const urls = await deepLinkTake()
-    for (const url of urls) routeDeepLink(url)
+    for (;;) {
+      const urls = await deepLinkTake()
+      if (!urls?.length) break
+      await routeDeepLinks(urls)
+    }
   } catch {
     /* 浏览器预览没有该命令，忽略 */
+  } finally {
+    drainingDeepLinks = false
   }
 }
 
