@@ -11,6 +11,7 @@
 pub mod archive;
 pub mod engine;
 pub mod game;
+pub mod github;
 pub mod nexus;
 
 use std::collections::{BTreeMap, HashMap};
@@ -421,6 +422,8 @@ pub struct ModsHandle {
     data_dir: PathBuf,
     /// 部署可中断：置位后部署循环在下一个文件处停下（已落盘的不回滚，但会如实报告进度）
     deploy_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// 同一时间只允许一个自动下载前置框架的任务（命令在后台线程执行，防止并发重复安装）
+    framework_busy: Arc<std::sync::atomic::AtomicBool>,
     /// 仅测试用：每个文件之间的延时（微秒），用来制造"部署进行中"的窗口
     #[cfg(test)]
     deploy_delay_us: std::sync::atomic::AtomicU64,
@@ -2524,7 +2527,10 @@ impl ModsHandle {
         for f in profile.frameworks {
             let present = !game.as_os_str().is_empty() && game.join(f.path).exists();
             items.push(json!({
-                "name": f.name, "path": f.path, "present": present, "required": f.required
+                "name": f.name, "path": f.path, "present": present, "required": f.required,
+                "repo": f.repo,
+                "canDownload": f.repo.is_some(),
+                "pageUrl": f.repo.map(|r| format!("https://github.com/{r}/releases/latest")),
             }));
         }
         // 依赖链：某个框架缺失时，依赖它的那些会静默失效
@@ -2552,6 +2558,167 @@ impl ModsHandle {
             "warnings": warnings,
             "notes": profile.notes,
         }))
+    }
+
+    fn framework_progress(&self, name: &str, phase: &str, done: u64, total: u64) {
+        self.bus.publish(
+            "mods.framework.progress",
+            &json!({ "name": name, "phase": phase, "done": done, "total": total }),
+        );
+    }
+
+    /// 自动安装的前置框架归到「基础前置」分类；没有就顺手建一个（按游戏隔离）。
+    fn ensure_prereq_category(&self) -> Option<String> {
+        let gid = self.active_game().id;
+        self.db
+            .with_conn(|conn| {
+                if let Ok(id) = conn.query_row(
+                    "SELECT id FROM mods_category WHERE game_id=?1 AND name IN ('基础前置','前置框架') ORDER BY sort LIMIT 1",
+                    [gid],
+                    |r| r.get::<_, String>(0),
+                ) {
+                    return Ok(Some(id));
+                }
+                let id = new_id("cat");
+                let sort: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MIN(sort), 10) - 1 FROM mods_category WHERE game_id=?1",
+                        [gid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                conn.execute(
+                    "INSERT INTO mods_category (id, name, sort, color, game_id) VALUES (?1,'基础前置',?2,0,?3)",
+                    params![id, sort, gid],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(Some(id))
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// 库里是否已有同名 MOD（用户之前装过/停用了框架时，直接启用并同步部署，不再重复下载）
+    fn framework_library_row(&self, name: &str) -> Option<String> {
+        let gid = self.active_game().id;
+        self.db
+            .with_conn(|conn| {
+                let row: rusqlite::Result<String> = conn.query_row(
+                    "SELECT id FROM mods_item WHERE game_id=?1 AND empty=0 AND lower(name)=lower(?2)
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![gid, name],
+                    |r| r.get(0),
+                );
+                Ok(row.ok())
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// 自动下载并安装一个缺失的前置框架（官方 GitHub Release → 入库 → 启用 → 部署）
+    fn framework_download(&self, args: &Value) -> Result<Value, KernelError> {
+        self.framework_download_from(args, "https://api.github.com")
+    }
+
+    /// 内部实现；`api_base` 仅为测试可替换（默认 `https://api.github.com`）
+    fn framework_download_from(&self, args: &Value, api_base: &str) -> Result<Value, KernelError> {
+        use std::sync::atomic::Ordering;
+        if self
+            .framework_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(KernelError::Module(
+                "已有前置下载任务在进行中，请稍候".into(),
+            ));
+        }
+        let result = (|| -> Result<Value, KernelError> {
+            let raw_name = str_arg(args, "name")?;
+            let want = raw_name.trim();
+            let profile = self.active_game();
+            let fw = profile
+                .frameworks
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(want))
+                .ok_or_else(|| {
+                    KernelError::Module(format!("{} 没有名为「{want}」的前置框架", profile.name))
+                })?;
+            let (game_dir, mods_dir) = self.dirs()?;
+
+            // 已经在游戏目录里：不用下载
+            if game_dir.join(fw.path).exists() {
+                return Ok(json!({ "name": fw.name, "status": "present", "skipped": true }));
+            }
+            // 库里已有同名条目（可能被停用/未部署）：先尝试启用并同步部署
+            if let Some(id) = self.framework_library_row(fw.name) {
+                let _ = self.mod_set_enabled(&json!({ "id": id, "enabled": true }));
+                if game_dir.join(fw.path).exists() {
+                    self.changed("framework");
+                    return Ok(json!({
+                        "name": fw.name, "status": "enabled", "modId": id, "skipped": true
+                    }));
+                }
+            }
+            let repo = fw.repo.ok_or_else(|| {
+                KernelError::Module(format!(
+                    "「{}」随游戏附带（或没有可自动下载的发布包），请用游戏启动器校验文件完整性",
+                    fw.name
+                ))
+            })?;
+
+            self.framework_progress(fw.name, "release", 0, 0);
+            let rel = github::latest_release_from(repo, api_base)?;
+            let dest = mods_dir.join("downloads").join("frameworks");
+            let bus = self.bus.clone();
+            let fw_name = fw.name.to_string();
+            let path = github::download_asset(&rel.asset, &dest, &mut |done, total| {
+                bus.publish(
+                    "mods.framework.progress",
+                    &json!({
+                        "name": fw_name, "phase": "downloading", "done": done, "total": total
+                    }),
+                );
+            })?;
+
+            self.framework_progress(fw.name, "installing", 0, 0);
+            let mut install_args = json!({
+                "path": path.to_string_lossy(),
+                "name": fw.name,
+            });
+            if let Some(cat) = self.ensure_prereq_category() {
+                install_args["categoryId"] = json!(cat);
+            }
+            let installed = self.install_zip(&install_args)?;
+            let mod_id = installed["id"].as_str().unwrap_or("").to_string();
+            let version = rel.tag.trim_start_matches('v').to_string();
+            let author = repo.split('/').next().unwrap_or("");
+            let _ = self.mod_update(&json!({
+                "id": mod_id,
+                "version": version,
+                "author": author,
+                "sourceUrl": rel.html_url,
+                "notes": format!("部署中心自动下载的前置框架（{repo} {}）", rel.tag),
+            }));
+            // 显式启用：既保证开关是开着的，也触发一次增量部署把文件落到游戏目录
+            let enabled = self.mod_set_enabled(&json!({ "id": mod_id, "enabled": true }))?;
+            self.changed("framework");
+            self.framework_progress(fw.name, "done", 1, 1);
+            Ok(json!({
+                "name": fw.name,
+                "status": "installed",
+                "modId": mod_id,
+                "version": version,
+                "tag": rel.tag,
+                "asset": rel.asset.name,
+                "bytes": rel.asset.size,
+                "path": path.to_string_lossy(),
+                "repo": repo,
+                "pageUrl": rel.html_url,
+                "deployed": enabled.get("sync").cloned().unwrap_or(Value::Null),
+            }))
+        })();
+        self.framework_busy.store(false, Ordering::SeqCst);
+        result
     }
 
     // ---------------- Profile（M5） ----------------
@@ -3891,6 +4058,7 @@ impl ModsModule {
                 bus,
                 data_dir,
                 deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 #[cfg(test)]
                 deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
             }),
@@ -4144,6 +4312,10 @@ impl DomainModule for ModsModule {
             wrap("frameworks", {
                 let h = self.handle.clone();
                 move |_| h.frameworks()
+            }),
+            wrap("framework_download", {
+                let h = self.handle.clone();
+                move |args| h.framework_download(&args)
             }),
             wrap("profile_list", {
                 let h = self.handle.clone();
@@ -4574,6 +4746,155 @@ mod tests {
         let dep = call(&db, &reg, "deploy", json!({})).unwrap();
         assert_eq!(dep["loadOrder"]["written"], false);
         assert!(!game.join("archive/pc/mod/modlist.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 自动下载前置框架：走 GitHub 发布页 → 下载 zip → 入库 → 启用 → 部署；
+    /// 已在游戏目录时跳过；随游戏附带的 REDmod 明确报错不联网。
+    #[test]
+    fn framework_download_auto_installs_and_deploys() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let (db, reg, game, base) = setup_with_game("fw-auto");
+        let src_zip = base.join("red4ext-src.zip");
+        make_zip(
+            &src_zip,
+            &[
+                ("red4ext/RED4ext.dll", b"RED4EXT-DLL"),
+                ("bin/x64/winmm.dll", b"LOADER"),
+            ],
+        );
+        let zip_bytes = std::fs::read(&src_zip).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let release = json!({
+            "tag_name": "v1.39.2",
+            "html_url": "https://github.com/WopsS/RED4ext/releases/tag/v1.39.2",
+            "assets": [
+                { "name": "red4ext-symbols-1.39.2.zip", "browser_download_url": format!("{api}/symbols.zip"), "size": 1 },
+                { "name": "red4ext-1.39.2.zip", "browser_download_url": format!("{api}/red4ext.zip"), "size": zip_bytes.len() },
+            ],
+        });
+        let release_body = release.to_string().into_bytes();
+        let zip_srv = zip_bytes.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let (ctype, body) = if line.contains("/releases/latest") {
+                    ("application/json", release_body.clone())
+                } else {
+                    ("application/zip", zip_srv.clone())
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(&body).unwrap();
+                sock.flush().unwrap();
+            }
+        });
+
+        let handle = ModsHandle {
+            db: db.clone(),
+            bus: Arc::new(EventBus::new()),
+            data_dir: base.join("data"),
+            deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
+        };
+
+        // 初始体检：RED4ext 缺失，且带可自动下载信息
+        let before = call(&db, &reg, "frameworks", json!({})).unwrap();
+        let red = before["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "RED4ext")
+            .unwrap();
+        assert_eq!(red["present"], false);
+        assert_eq!(red["canDownload"], true);
+        assert_eq!(red["repo"], "WopsS/RED4ext");
+        let redmod = before["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "REDmod")
+            .unwrap();
+        assert_eq!(redmod["canDownload"], false);
+
+        let out = handle
+            .framework_download_from(&json!({ "name": "RED4ext" }), &api)
+            .unwrap();
+        assert_eq!(out["status"], "installed");
+        assert_eq!(out["version"], "1.39.2");
+        assert_eq!(out["asset"], "red4ext-1.39.2.zip");
+        let mod_id = out["modId"].as_str().unwrap().to_string();
+        assert!(game.join("red4ext/RED4ext.dll").is_file(), "应自动部署到游戏目录");
+        assert_eq!(std::fs::read(game.join("red4ext/RED4ext.dll")).unwrap(), b"RED4EXT-DLL");
+        // 下载缓存留在库目录 downloads/frameworks 下
+        assert!(out["path"].as_str().unwrap().ends_with("red4ext-1.39.2.zip"));
+        assert!(out["path"].as_str().unwrap().contains("frameworks"));
+
+        // 体检已变为已安装；MOD 列表里有一条启用且带版本/作者的记录，并归入「基础前置」
+        let after = call(&db, &reg, "frameworks", json!({})).unwrap();
+        let red = after["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "RED4ext")
+            .unwrap();
+        assert_eq!(red["present"], true);
+        let mods = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let row = mods["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == mod_id)
+            .unwrap();
+        assert_eq!(row["name"], "RED4ext");
+        assert_eq!(row["version"], "1.39.2");
+        assert_eq!(row["author"], "WopsS");
+        assert_eq!(row["enabled"], true);
+        assert!(row["sourceUrl"].as_str().unwrap().contains("github.com/WopsS/RED4ext"));
+        let cats = call(&db, &reg, "category_list", json!({})).unwrap();
+        let base_cat = cats["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "基础前置")
+            .expect("应自动创建基础前置分类");
+        assert_eq!(row["categoryId"], base_cat["id"]);
+
+        // 再点一次：已经在游戏目录里 → 跳过，不再请求网络（本地测试服务器已结束）
+        let again = handle
+            .framework_download_from(&json!({ "name": "RED4ext" }), &api)
+            .unwrap();
+        assert_eq!(again["status"], "present");
+        assert_eq!(again["skipped"], true);
+
+        // REDmod 随游戏附带：报错且不发请求
+        let err = handle
+            .framework_download_from(&json!({ "name": "REDmod" }), &api)
+            .unwrap_err();
+        assert!(err.to_string().contains("随游戏附带"), "{err}");
+        let err = handle
+            .framework_download_from(&json!({ "name": "不存在的前置" }), &api)
+            .unwrap_err();
+        assert!(err.to_string().contains("没有名为"), "{err}");
+
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5847,6 +6168,7 @@ mod tests {
             bus: Arc::new(EventBus::new()),
             data_dir: base.join("data"),
             deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
         };
         assert_eq!(
@@ -5971,6 +6293,7 @@ mod tests {
             bus: Arc::new(EventBus::new()),
             data_dir: data_dir.clone(),
             deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
         };
         call(&db, &reg, "nexus_set_key", json!({ "key": "dummy-key" })).unwrap();

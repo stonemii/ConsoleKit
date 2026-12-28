@@ -23,6 +23,9 @@ pub struct Framework {
     pub required: bool,
     /// 依赖链说明：缺失时谁会跟着失效
     pub feeds: &'static [&'static str],
+    /// 官方 GitHub 仓库（owner/repo）：部署中心「自动下载缺失前置」从这里取最新 Release；
+    /// None 表示随游戏附带或没有可自动安装的发布包（如 REDmod）。
+    pub repo: Option<&'static str>,
 }
 
 pub struct GameProfile {
@@ -47,48 +50,56 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
         path: "red4ext/RED4ext.dll",
         required: true,
         feeds: &["ArchiveXL", "TweakXL", "Codeware"],
+        repo: Some("WopsS/RED4ext"),
     },
     Framework {
         name: "redscript",
         path: "engine/tools/scc.exe",
         required: true,
         feeds: &[],
+        repo: Some("jac3km4/redscript"),
     },
     Framework {
         name: "ArchiveXL",
         path: "red4ext/plugins/ArchiveXL/ArchiveXL.dll",
         required: false,
         feeds: &[],
+        repo: Some("psiberx/cp2077-archive-xl"),
     },
     Framework {
         name: "TweakXL",
         path: "red4ext/plugins/TweakXL/TweakXL.dll",
         required: false,
         feeds: &[],
+        repo: Some("psiberx/cp2077-tweak-xl"),
     },
     Framework {
         name: "Codeware",
         path: "red4ext/plugins/Codeware/Codeware.dll",
         required: false,
         feeds: &[],
+        repo: Some("psiberx/cp2077-codeware"),
     },
     Framework {
         name: "CET",
         path: "bin/x64/plugins/cyber_engine_tweaks.asi",
         required: false,
         feeds: &[],
+        repo: Some("maximegmd/CyberEngineTweaks"),
     },
     Framework {
         name: "Input Loader",
         path: "r6/input",
         required: false,
         feeds: &[],
+        repo: Some("jackhumbert/cyberpunk2077-input-loader"),
     },
     Framework {
         name: "REDmod",
         path: "tools/redmod/bin/redMod.exe",
         required: false,
         feeds: &[],
+        repo: None,
     },
 ];
 

@@ -123,7 +123,7 @@ fn query_escape(s: &str) -> String {
 
 /// 回环地址直连，不走系统代理（同时也保证本地测试不受代理影响）。
 /// 按 authority 精确匹配，避免 `127.0.0.1.evil.example` 之类前缀误判。
-fn is_local_target(url: &str) -> bool {
+pub(crate) fn is_local_target(url: &str) -> bool {
     let Some((_, rest)) = url.split_once("://") else {
         return false;
     };
@@ -188,7 +188,7 @@ fn system_proxy_windows() -> Option<ureq::Proxy> {
 ///
 /// 免费账号的 nxm 换直链必须走浏览器所在的网络出口；MO2/Vortex 用系统网络栈，
 /// ureq 2 默认既不读 Windows 系统代理也不认系统证书库，这里显式补齐。
-fn agent_for(url: &str) -> ureq::Agent {
+pub(crate) fn agent_for(url: &str) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(60));

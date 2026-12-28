@@ -498,6 +498,28 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
 - 安装弹窗在「安装中 → 部署中」全程保持打开，显示分阶段进度（安装个数 / 部署百分比），
   部署阶段可「取消部署」，每个包的失败原因当场 flash，不再静默吞掉
 
+### 部署中心自动补齐前置框架（v0.3.95）
+
+部署中心 → 部署页签 →「前置框架」现在支持一键自动下载缺失框架（赛博朋克 2077 共 8 项体检）：
+
+- **来源**：各框架官方 GitHub Releases（公开下载，不需要 N 网 API key / Premium，不消耗 N 网 API 配额）；
+  `game.rs` 的 `Framework` 新增 `repo` 字段绑定上游仓库，`frameworks` 命令下发 `repo / canDownload / pageUrl`：
+  - RED4ext `WopsS/RED4ext`、redscript `jac3km4/redscript`、ArchiveXL `psiberx/cp2077-archive-xl`、
+    TweakXL `psiberx/cp2077-tweak-xl`、Codeware `psiberx/cp2077-codeware`、CET `maximegmd/CyberEngineTweaks`、
+    Input Loader `jackhumbert/cyberpunk2077-input-loader`
+  - REDmod 随游戏附带（`repo: None`），不自动下载，UI 提示用游戏启动器校验文件完整性
+- **选包规则**（`crates/ck-mod-mods/src/github.rs`）：读 `releases/latest`，只选 `.zip`，
+  排除 `pdb / symbols / debug / macos / darwin / linux / arm64 / requirements`，名字带 `windows` 优先
+- **命令 `framework_download { name }`**：`下载缓存到 <MOD库>/downloads/frameworks/`（流式、带进度事件
+  `mods.framework.progress`，校验 zip 文件头、先写 `.part` 再改名）→ 走既有 `install_zip` 解压入库 →
+  回填版本（tag 去 `v`）/作者/sourceUrl/备注 → 归入「基础前置」分类（没有就自动创建）→
+  启用并增量部署到游戏目录；已在游戏目录则直接跳过；库里已有同名框架但被停用，会先尝试启用并同步部署，不重复下载
+- **UI**：块标题右侧「自动下载缺失前置（N）」按钮逐项串行执行，行内显示等待 / 下载百分比 / 安装中 / 已补齐 / 失败；
+  缺失行另有「下载」小按钮；失败原因列在下方；全部齐全显示「前置已齐全」
+- **不卡界面**：`domain_call` 改为 `async` + `spawn_blocking`，所有域命令（N 网下载、部署、前置下载、剪藏同步等）
+  不再占 Tauri 主线程，进度事件可实时送达前端
+- 并发保护：`ModsHandle.framework_busy` 保证同一时刻只有一个自动补齐任务
+
 ### 合规边界（不碰）
 
 - 不逆向站点、不模拟点击、不绕过 Premium 下载门槛

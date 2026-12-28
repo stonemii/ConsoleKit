@@ -199,9 +199,13 @@ fn build_registry(
 
 /// 统一调度入口（R4）：前端永远调这一个命令，壳按 domain + command 路由到对应模块。
 /// 模块命令不可能被别的命名空间触达——调度作用域被 registry 限定。
+///
+/// 在阻塞线程池里执行：域命令里有网络下载（NXM / GitHub 前置框架 / 剪藏同步）、
+/// 解压、部署等长耗时操作，如果留在主线程会冻结窗口事件循环（下载时窗口未响应，
+/// 进度事件也无法流到前端）。
 #[tauri::command]
-fn domain_call(
-    state: tauri::State<AppState>,
+async fn domain_call(
+    state: tauri::State<'_, AppState>,
     domain: String,
     command: String,
     args: serde_json::Value,
@@ -216,10 +220,16 @@ fn domain_call(
         "screenshot" => DomainId::Screenshot,
         other => return Err(format!("unknown domain: {other}")),
     };
-    let registry = state.registry.read();
-    registry
-        .call(&state.db, id, &command, args)
-        .map_err(|e| format!("{}__{} failed: {e}", domain, command))
+    let db = state.db.clone();
+    let registry = state.registry.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let registry = registry.read();
+        registry
+            .call(&db, id, &command, args)
+            .map_err(|e| format!("{}__{} failed: {e}", domain, command))
+    })
+    .await
+    .map_err(|e| format!("domain_call task failed: {e}"))?
 }
 
 #[tauri::command]

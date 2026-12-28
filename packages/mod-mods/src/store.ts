@@ -198,6 +198,12 @@ export interface FrameworkItem {
   path: string
   present: boolean
   required: boolean
+  /** 官方 GitHub 仓库（owner/repo）；null 表示随游戏附带或没有可自动下载的发布包 */
+  repo?: string | null
+  /** 是否支持在部署中心一键自动下载 */
+  canDownload?: boolean
+  /** 官方发布页（手动兜底用） */
+  pageUrl?: string | null
 }
 
 export interface ProfileRow {
@@ -750,6 +756,23 @@ export const useModsStore = defineStore('mods', {
         'mods',
         'frameworks'
       )
+    },
+
+    /** 自动下载并安装一个缺失的前置框架（官方 GitHub Release → 入库 → 启用 → 部署） */
+    async frameworkDownload(name: string) {
+      return await ipc<{
+        name: string
+        status: 'installed' | 'enabled' | 'present'
+        modId?: string
+        version?: string
+        tag?: string
+        asset?: string
+        bytes?: number
+        path?: string
+        repo?: string
+        pageUrl?: string
+        skipped?: boolean
+      }>('mods', 'framework_download', { name })
     },
 
     /** 存当前「启用集合 + 优先级」为 Profile */

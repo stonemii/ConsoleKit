@@ -329,6 +329,30 @@ const loadOrder = ref<LoadOrder | null>(null)
 const frameworks = ref<{ game: string; items: FrameworkItem[]; warnings: string[]; notes: string } | null>(
   null
 )
+/** 前置框架自动下载任务状态（按框架名） */
+interface FwTask {
+  state: 'idle' | 'queued' | 'downloading' | 'installing' | 'done' | 'error'
+  done?: number
+  total?: number
+  error?: string
+}
+const fwTasks = ref<Record<string, FwTask>>({})
+const fwBusy = ref(false)
+const fwActiveName = ref('')
+const missingFrameworks = computed(() => (frameworks.value?.items ?? []).filter((f) => !f.present))
+const downloadableFrameworks = computed(() => missingFrameworks.value.filter((f) => f.canDownload))
+const fwErrors = computed(() =>
+  Object.entries(fwTasks.value)
+    .filter(([, t]) => t.state === 'error')
+    .map(([n, t]) => `${n}：${t.error || '下载失败'}`)
+)
+function fwTask(name: string): FwTask {
+  return fwTasks.value[name] ?? { state: 'idle' }
+}
+function fwPct(t: FwTask): number {
+  if (!t.total || t.total <= 0) return 0
+  return Math.min(100, Math.round(((t.done ?? 0) / t.total) * 100))
+}
 const profiles = ref<ProfileRow[]>([])
 const profDraft = ref('')
 const tree = ref<Array<{ rel: string; size: number }>>([])
@@ -1546,6 +1570,7 @@ async function saveNexusKey() {
  */
 let offDrop: (() => void) | null = null
 let offDeploy: (() => void) | null = null
+let offFw: (() => void) | null = null
 
 async function setupDrop() {
   if (offDrop) return
@@ -1562,10 +1587,30 @@ async function setupDrop() {
       }, 1200)
     }
   })
+  offFw = await listenTopic<{
+    name: string
+    phase: string
+    done: number
+    total: number
+  }>('mods.framework.progress', (p) => {
+    if (!p?.name) return
+    const cur = fwTasks.value[p.name] ?? { state: 'idle' as const }
+    if (p.phase === 'downloading') {
+      fwTasks.value = {
+        ...fwTasks.value,
+        [p.name]: { ...cur, state: 'downloading', done: p.done, total: p.total },
+      }
+    } else if (p.phase === 'installing') {
+      fwTasks.value = { ...fwTasks.value, [p.name]: { ...cur, state: 'installing' } }
+    }
+  })
   onUnmounted(() => {
     offDrop?.()
     offDeploy?.()
+    offFw?.()
     offDrop = null
+    offDeploy = null
+    offFw = null
   })
 }
 
@@ -1628,6 +1673,7 @@ async function checkDrift() {
 
 async function openCenter() {
   centerOpen.value = true
+  if (!fwBusy.value) fwTasks.value = {}
   await Promise.all([refreshCenter(), checkDrift()])
 }
 
@@ -1644,6 +1690,59 @@ async function refreshCenter() {
   } catch (e) {
     store.flash('error', String(e))
   }
+}
+
+/**
+ * 自动补齐缺失前置：逐个调用后端 `framework_download`（GitHub 官方最新 Release → 下载 →
+ * 入库 → 启用 → 增量部署）。每完成一个就刷新列表与体检，进度通过 mods.framework.progress 事件更新。
+ */
+async function autoDownloadFrameworks(names?: string[]) {
+  if (fwBusy.value) return
+  const all = frameworks.value?.items ?? []
+  const targets = (names?.length ? names : downloadableFrameworks.value.map((f) => f.name)).filter(
+    (n) => {
+      const f = all.find((x) => x.name === n)
+      return !!f && !f.present && !!f.canDownload
+    }
+  )
+  if (!targets.length) {
+    if (missingFrameworks.value.length) {
+      store.flash(
+        'info',
+        '缺失的前置没有可自动下载的安装包（REDmod 随游戏附带，请用游戏启动器校验文件完整性）'
+      )
+    } else {
+      store.flash('info', '前置框架已齐全')
+    }
+    return
+  }
+  fwBusy.value = true
+  const next: Record<string, FwTask> = { ...fwTasks.value }
+  for (const n of targets) next[n] = { state: 'queued' }
+  fwTasks.value = next
+  const ok: string[] = []
+  const failed: string[] = []
+  for (const name of targets) {
+    fwActiveName.value = name
+    fwTasks.value = { ...fwTasks.value, [name]: { state: 'downloading', done: 0, total: 0 } }
+    try {
+      const r = await store.frameworkDownload(name)
+      fwTasks.value = { ...fwTasks.value, [name]: { state: 'done' } }
+      ok.push(r.version ? `${name} v${r.version}` : name)
+    } catch (e) {
+      const msg = String(e)
+        .replace(/^.*?mods__framework_download failed:\s*/, '')
+        .replace(/^module error:\s*/, '')
+      fwTasks.value = { ...fwTasks.value, [name]: { state: 'error', error: msg } }
+      failed.push(name)
+    }
+    await store.load().catch(() => {})
+    await refreshCenter()
+  }
+  fwBusy.value = false
+  fwActiveName.value = ''
+  if (ok.length) store.flash('info', `已自动补齐 ${ok.length} 个前置框架：${ok.join('、')}`)
+  if (failed.length) store.flash('error', `${failed.length} 个前置框架下载失败：${failed.join('、')}`)
 }
 
 async function saveProfile() {
@@ -3007,16 +3106,67 @@ function kb(n: number): string {
       </template>
       
       <template v-if="centerTab === 'deploy'">
-      <div class="center-block">
-        <div class="block-title">前置框架</div>
+      <div v-if="frameworks?.items?.length" class="center-block">
+        <div class="block-title fw-head">
+          <span>
+            前置框架
+            <span class="muted">
+              （已装 {{ frameworks.items.length - missingFrameworks.length }} /
+              {{ frameworks.items.length }}）
+            </span>
+          </span>
+          <button
+            v-if="downloadableFrameworks.length"
+            class="btn ghost sm fw-auto"
+            type="button"
+            :disabled="fwBusy"
+            :title="`从官方 GitHub 发布自动下载并部署：${downloadableFrameworks.map((f) => f.name).join('、')}`"
+            @click="autoDownloadFrameworks()"
+          >
+            {{ fwBusy ? (fwActiveName ? `正在补齐 ${fwActiveName}…` : '补齐中…') : `自动下载缺失前置（${downloadableFrameworks.length}）` }}
+          </button>
+          <span v-else-if="!missingFrameworks.length" class="fw-all-ok">前置已齐全</span>
+        </div>
         <div class="fw-grid">
-          <div v-for="f in frameworks?.items ?? []" :key="f.name" class="fw-row">
-            <span class="fw-dot" :class="{ ok: f.present }" />
+          <div v-for="f in frameworks.items" :key="f.name" class="fw-row">
+            <span
+              class="fw-dot"
+              :class="{ ok: f.present, busy: ['queued', 'downloading', 'installing'].includes(fwTask(f.name).state), err: fwTask(f.name).state === 'error' }"
+            />
             <span class="fw-name">{{ f.name }}</span>
-            <span class="fw-path mono">{{ f.path }}</span>
+            <span class="fw-path mono" :title="f.path">{{ f.path }}</span>
+            <span class="fw-status" :class="fwTask(f.name).state">
+              <template v-if="fwTask(f.name).state === 'queued'">等待…</template>
+              <template v-else-if="fwTask(f.name).state === 'downloading'">
+                下载中{{ fwTask(f.name).total ? ` ${fwPct(fwTask(f.name))}%` : '…' }}
+              </template>
+              <template v-else-if="fwTask(f.name).state === 'installing'">安装中…</template>
+              <template v-else-if="fwTask(f.name).state === 'done'">已补齐</template>
+              <template v-else-if="fwTask(f.name).state === 'error'">
+                <span class="fw-err" :title="fwTask(f.name).error">失败</span>
+              </template>
+              <template v-else-if="f.present">已安装</template>
+              <template v-else-if="f.canDownload">
+                <button
+                  class="fw-dl"
+                  type="button"
+                  :disabled="fwBusy"
+                  :title="`从官方 GitHub 发布下载 ${f.name}${f.pageUrl ? `（${f.pageUrl}）` : ''}`"
+                  @click="autoDownloadFrameworks([f.name])"
+                >
+                  下载
+                </button>
+              </template>
+              <template v-else>随游戏附带</template>
+            </span>
           </div>
         </div>
-        <p v-for="w in frameworks?.warnings ?? []" :key="w" class="warn-line">{{ w }}</p>
+        <p v-for="e in fwErrors" :key="e" class="warn-line">{{ e }}</p>
+        <p v-for="w in frameworks.warnings" :key="w" class="warn-line">{{ w }}</p>
+        <p class="dlg-hint">
+          自动下载走各前置的官方 GitHub 发布（不需要 N 网 key / Premium）：下载后自动入库、启用并部署到游戏目录；
+          REDmod 随游戏附带，若缺失请用游戏启动器校验文件完整性。
+        </p>
       </div>
       
       <div v-if="frameworks?.notes" class="game-note">{{ frameworks.notes }}</div>
@@ -4814,6 +4964,7 @@ function kb(n: number): string {
 .fw-name {
   color: var(--ck-on-surface);
   min-width: 74px;
+  flex: none;
 }
 .fw-path {
   color: var(--ck-on-surface-3);
@@ -4821,6 +4972,91 @@ function kb(n: number): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.fw-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.fw-auto {
+  height: 24px;
+  padding: 0 10px;
+  font-size: 11px;
+  border-color: color-mix(in srgb, var(--ck-accent) 45%, transparent);
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+  font-weight: 600;
+}
+.fw-auto:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ck-accent) 24%, transparent);
+  color: #fff;
+}
+.fw-all-ok {
+  font-size: 10px;
+  color: var(--ck-success);
+  flex: none;
+}
+.fw-status {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+  white-space: nowrap;
+}
+.fw-status.downloading,
+.fw-status.installing,
+.fw-status.queued {
+  color: var(--ck-accent);
+}
+.fw-status.done {
+  color: var(--ck-success);
+}
+.fw-err {
+  color: var(--ck-danger);
+}
+.fw-dot.busy {
+  background: var(--ck-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ck-accent) 28%, transparent);
+  animation: fw-pulse 1.1s ease-in-out infinite;
+}
+.fw-dot.err {
+  background: var(--ck-danger);
+}
+@keyframes fw-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.fw-dl {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--ck-accent) 45%, transparent);
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+  font-family: var(--ck-font);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+.fw-dl:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ck-accent) 26%, transparent);
+  color: #fff;
+}
+.fw-dl:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 .order-list {
   display: flex;
