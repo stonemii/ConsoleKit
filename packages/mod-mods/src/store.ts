@@ -66,6 +66,8 @@ export interface ModRow {
   /** 覆盖规则：我覆盖了几个 / 被几个覆盖 */
   overrideOut: number
   overrideIn: number
+  /** 声明的依赖（按 MOD 名；关系视图/依赖角标直接读它，不用一条条问后端） */
+  requires?: string[]
   /** 是否有 N 网来源（用于展示「从 N 网获取依赖」） */
   nexusSource?: boolean
 }

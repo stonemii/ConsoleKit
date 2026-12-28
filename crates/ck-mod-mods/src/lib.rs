@@ -744,14 +744,32 @@ impl ModsHandle {
             return Err(KernelError::Module("分类名不能为空".into()));
         }
         let id = opt_str(args, "id").filter(|s| !s.is_empty());
-        let color = args.get("color").and_then(|v| v.as_i64()).unwrap_or(0);
+        // 只传名字（重命名）时不能把颜色顺手清零：没给 color 就保持原值
+        let color = args.get("color").and_then(|v| v.as_i64());
         let id = match id {
             Some(id) => {
                 self.db.with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE mods_category SET name=?1, color=?2 WHERE id=?3 AND game_id=?4",
-                        params![name, color, id, gid],
-                    )
+                    let dup: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM mods_category
+                              WHERE game_id=?1 AND id<>?2 AND lower(name)=lower(?3)",
+                            params![gid, id, name],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| KernelError::Db(e.to_string()))?;
+                    if dup > 0 {
+                        return Err(KernelError::Module("已经有同名分类了".into()));
+                    }
+                    match color {
+                        Some(c) => conn.execute(
+                            "UPDATE mods_category SET name=?1, color=?2 WHERE id=?3 AND game_id=?4",
+                            params![name, c, id, gid],
+                        ),
+                        None => conn.execute(
+                            "UPDATE mods_category SET name=?1 WHERE id=?2 AND game_id=?3",
+                            params![name, id, gid],
+                        ),
+                    }
                     .map_err(|e| KernelError::Db(e.to_string()))?;
                     Ok(())
                 })?;
@@ -760,6 +778,17 @@ impl ModsHandle {
             None => {
                 let id = new_id("cat");
                 self.db.with_conn(|conn| {
+                    let dup: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM mods_category
+                              WHERE game_id=?1 AND lower(name)=lower(?2)",
+                            params![gid, name],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| KernelError::Db(e.to_string()))?;
+                    if dup > 0 {
+                        return Err(KernelError::Module("已经有同名分类了".into()));
+                    }
                     let sort: i64 = conn
                         .query_row(
                             "SELECT COALESCE(MAX(sort), 0) + 1 FROM mods_category WHERE game_id=?1",
@@ -770,7 +799,7 @@ impl ModsHandle {
                     conn.execute(
                         "INSERT INTO mods_category (id, name, sort, color, game_id)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![id, name, sort, color, gid],
+                        params![id, name, sort, color.unwrap_or(0), gid],
                     )
                     .map_err(|e| KernelError::Db(e.to_string()))?;
                     Ok(())
@@ -940,6 +969,37 @@ impl ModsHandle {
             })
             .unwrap_or_default();
 
+        // 依赖声明（按名字）：列表/关系图不用逐条 MOD 再查一次
+        let mod_requires: std::collections::HashMap<String, Vec<String>> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT r.mod_id, r.require_name
+                           FROM mods_require r JOIN mods_item m ON m.id = r.mod_id
+                          WHERE m.game_id=?1 AND m.kind='mod'
+                          ORDER BY r.require_name",
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([gid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .fold(
+                std::collections::HashMap::new(),
+                |mut acc, (mid, req)| {
+                    acc.entry(mid).or_insert_with(Vec::new).push(req);
+                    acc
+                },
+            );
+
         let items: Vec<Value> = rows
             .into_iter()
             .map(|mut it| {
@@ -954,6 +1014,7 @@ impl ModsHandle {
                     it["tags"] = json!(mod_tags.get(&id).cloned().unwrap_or_default());
                     it["overrideOut"] = json!(ov_out.get(&id).copied().unwrap_or(0));
                     it["overrideIn"] = json!(ov_in.get(&id).copied().unwrap_or(0));
+                    it["requires"] = json!(mod_requires.get(&id).cloned().unwrap_or_default());
                 }
                 it
             })
@@ -4686,6 +4747,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 分类重命名：名字改了、颜色不动、MOD 还挂在下面；同名/空名要拒绝
+    #[test]
+    fn category_rename_keeps_color_and_mods() {
+        let (db, reg, dir) = setup();
+        let c = call(&db, &reg, "category_save", json!({ "name": "人物美化", "color": 7 })).unwrap();
+        let cid = c["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "mod_create_empty", json!({ "name": "M1", "categoryId": cid })).unwrap();
+
+        call(&db, &reg, "category_save", json!({ "id": cid, "name": "角色外观" })).unwrap();
+        let cats = call(&db, &reg, "category_list", json!({})).unwrap();
+        assert_eq!(cats["items"][0]["name"], "角色外观");
+        assert_eq!(cats["items"][0]["color"], 7, "只改名不能把颜色清零");
+        assert_eq!(cats["items"][0]["count"], 1);
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert_eq!(list["items"][0]["categoryId"], cid.as_str());
+
+        // 另一个分类改成同名要拒绝
+        call(&db, &reg, "category_save", json!({ "name": "玩法" })).unwrap();
+        let e = call(&db, &reg, "category_save", json!({ "id": cid, "name": "玩法" })).unwrap_err();
+        assert!(e.to_string().contains("同名"), "{e}");
+        // 空名要拒绝
+        assert!(call(&db, &reg, "category_save", json!({ "id": cid, "name": "  " })).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 造一个最小的真 archive（字段顺序与 WolvenKit 一致），供安装流程解析
     fn write_synth_archive(path: &std::path::Path, hashes: &[u64]) {
         const MAGIC: u32 = 0x5241_4452;
@@ -6517,6 +6604,17 @@ mod tests {
         assert_eq!(r["missing"].as_array().unwrap().len(), 1);
         assert_eq!(r["disabled"].as_array().unwrap().len(), 1, "{r}");
         assert_eq!(r["disabled"][0]["require"], "前置 A");
+
+        // mod_list 直接带上依赖声明，关系视图不用逐条再查
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let brow = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == ib.as_str())
+            .unwrap();
+        assert_eq!(brow["requires"][0], "前置 A");
+        assert_eq!(brow["requires"].as_array().unwrap().len(), 2);
 
         // 依赖者自己停用 → 不再算问题（停用的 MOD 不影响游戏）
         call(&db, &reg, "mod_set_enabled", json!({ "id": ib, "enabled": false })).unwrap();

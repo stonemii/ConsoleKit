@@ -50,6 +50,9 @@ const form = ref({ gameDir: '', modsDir: '', installKind: 'hardlink' as 'hardlin
 const newEmptyName = ref('')
 const emptyOpen = ref(false)
 const catDraft = ref('')
+/** 分类行内重命名（双击或点 ✎） */
+const renamingCat = ref('')
+const renameDraft = ref('')
 /** 列表分割线弹窗（新增/改名） */
 const dividerOpen = ref(false)
 const dividerEdit = ref<ModRow | null>(null)
@@ -332,6 +335,145 @@ const confPathItems = computed(() => {
   const all = conflicts.value?.pathLevel.items ?? []
   if (!confFocusMod.value) return all
   return all.filter((c) => c.chain.some((m) => m.modId === confFocusMod.value))
+})
+
+/** 关系视图：依赖 / 冲突两个页签 + 直观汇总 */
+type RelTab = 'deps' | 'conflicts'
+const relTab = ref<RelTab>('deps')
+
+/** MOD 组标签配色：给组内 color 序号一个稳定的色相，列表里更容易区分 */
+const TAG_HUES = [42, 168, 198, 275, 328, 20]
+function tagStyle(t: { color?: number }): Record<string, string> {
+  const i = Math.abs(t.color ?? 0) % TAG_HUES.length
+  return { '--tg': String(TAG_HUES[i]) }
+}
+
+interface DepLink {
+  modId: string
+  mod: string
+  modEnabled: boolean
+  require: string
+  state: 'ok' | 'missing' | 'disabled'
+  targetId?: string
+}
+/** 全库依赖边：直接来自 mod_list 带回的 requires（名字匹配，大小写不敏感） */
+const depLinks = computed<DepLink[]>(() => {
+  const mods = store.mods
+  const byName = new Map(mods.map((m) => [m.name.toLowerCase(), m]))
+  const out: DepLink[] = []
+  for (const m of mods) {
+    for (const req of m.requires ?? []) {
+      const t = byName.get(req.toLowerCase())
+      out.push({
+        modId: m.id,
+        mod: m.name,
+        modEnabled: m.enabled,
+        require: req,
+        state: !t ? 'missing' : t.enabled ? 'ok' : 'disabled',
+        targetId: t?.id,
+      })
+    }
+  }
+  return out
+})
+/** 只统计「启用中 MOD」的缺失/被停用依赖，与后端依赖体检口径一致 */
+const depIssueLinks = computed(() =>
+  depLinks.value.filter((l) => l.modEnabled && l.state !== 'ok')
+)
+const depIssueCount = computed(() => depIssueLinks.value.length)
+/** 依赖关系表：有声明或被人依赖的 MOD，问题行排前面 */
+const depRows = computed(() => {
+  const rows = store.mods.map((m) => {
+    const needs = depLinks.value.filter((l) => l.modId === m.id)
+    const usedBy = store.mods.filter((x) =>
+      (x.requires ?? []).some((r) => r.toLowerCase() === m.name.toLowerCase())
+    )
+    const bad = m.enabled ? needs.filter((n) => n.state !== 'ok').length : 0
+    return { mod: m, needs, usedBy, bad }
+  })
+  return rows
+    .filter((r) => r.needs.length > 0 || r.usedBy.length > 0)
+    .sort(
+      (a, b) =>
+        b.bad - a.bad ||
+        Number(b.mod.enabled) - Number(a.mod.enabled) ||
+        a.mod.name.localeCompare(b.mod.name, 'zh-Hans-CN')
+    )
+})
+
+interface ConfPair {
+  winnerId: string
+  winner: string
+  loserId: string
+  loser: string
+  count: number
+  byRule: boolean
+}
+/** 覆盖关系：把同路径冲突按「赢家 → 输家」汇总，一眼看出谁压了谁 */
+const confPairs = computed<ConfPair[]>(() => {
+  const map = new Map<string, ConfPair>()
+  for (const c of conflicts.value?.pathLevel.items ?? []) {
+    const w = c.chain[0]
+    if (!w) continue
+    for (const l of c.chain.slice(1)) {
+      const key = `${w.modId}>${l.modId}`
+      const hit = map.get(key)
+      if (hit) {
+        hit.count++
+        if (c.byRule) hit.byRule = true
+      } else {
+        map.set(key, {
+          winnerId: w.modId,
+          winner: w.name,
+          loserId: l.modId,
+          loser: l.name,
+          count: 1,
+          byRule: c.byRule,
+        })
+      }
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => b.count - a.count)
+})
+
+interface RelMod {
+  modId: string
+  name: string
+  count: number
+}
+/** 当前选中 MOD 的冲突关系（我覆盖谁 / 被谁覆盖），详情里直接列名字可跳转 */
+const selRelations = computed<{ covers: RelMod[]; coveredBy: RelMod[] }>(() => {
+  const id = selected.value?.id ?? ''
+  const covers = new Map<string, RelMod>()
+  const coveredBy = new Map<string, RelMod>()
+  if (!id) return { covers: [], coveredBy: [] }
+  for (const c of conflicts.value?.pathLevel.items ?? []) {
+    const idx = c.chain.findIndex((m) => m.modId === id)
+    if (idx < 0) continue
+    if (idx === 0) {
+      for (const o of c.chain.slice(1)) {
+        const hit = covers.get(o.modId)
+        if (hit) hit.count++
+        else covers.set(o.modId, { modId: o.modId, name: o.name, count: 1 })
+      }
+    } else {
+      const w = c.chain[0]
+      const hit = coveredBy.get(w.modId)
+      if (hit) hit.count++
+      else coveredBy.set(w.modId, { modId: w.modId, name: w.name, count: 1 })
+    }
+  }
+  const byCount = (a: RelMod, b: RelMod) => b.count - a.count
+  return {
+    covers: Array.from(covers.values()).sort(byCount),
+    coveredBy: Array.from(coveredBy.values()).sort(byCount),
+  }
+})
+/** 当前选中 MOD 被哪些 MOD 声明为依赖 */
+const selUsedBy = computed(() => {
+  const name = selected.value?.name.toLowerCase() ?? ''
+  if (!name) return []
+  return store.mods.filter((m) => (m.requires ?? []).some((r) => r.toLowerCase() === name))
 })
 
 const treeShown = computed(() => {
@@ -803,6 +945,36 @@ async function removeCategory(id: string) {
     const r = await store.removeCategory(id)
     if (activeCat.value === id) activeCat.value = 'all'
     store.flash('info', `分类已删除，${r.movedToUncategorized} 个 MOD 移到未分类`)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+/** 分类行内重命名：双击分类或点 ✎，回车/失焦保存，Esc 取消 */
+async function startRenameCategory(c: { id: string; name: string }) {
+  renamingCat.value = c.id
+  renameDraft.value = c.name
+  await nextTick()
+  const el = document.querySelector<HTMLInputElement>('.cat-rename')
+  el?.focus()
+  el?.select()
+}
+
+function cancelRenameCategory() {
+  renamingCat.value = ''
+  renameDraft.value = ''
+}
+
+async function commitRenameCategory(c: { id: string; name: string }) {
+  if (renamingCat.value !== c.id) return
+  const name = renameDraft.value.trim()
+  // 先退出编辑态，避免回车后失焦又提交一次
+  renamingCat.value = ''
+  renameDraft.value = ''
+  if (!name || name === c.name) return
+  try {
+    await store.saveCategory({ id: c.id, name })
+    store.flash('info', `分类已重命名为「${name}」`)
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -2044,8 +2216,9 @@ async function removeProfile(id: string) {
   }
 }
 
-async function openConflicts(modId = '') {
+async function openConflicts(modId = '', tab: RelTab = 'conflicts') {
   confFocusMod.value = modId
+  relTab.value = tab
   conflictsOpen.value = true
   try {
     conflicts.value = await store.conflicts()
@@ -2055,13 +2228,48 @@ async function openConflicts(modId = '') {
   }
 }
 
+/** 从页头/详情打开「依赖与冲突」总览：有问题先看依赖，没依赖看冲突 */
+async function openRelations() {
+  confFocusMod.value = ''
+  relTab.value =
+    depIssueCount.value > 0
+      ? 'deps'
+      : (conflicts.value?.pathLevel.total ?? 0) > 0
+        ? 'conflicts'
+        : depLinks.value.length
+          ? 'deps'
+          : 'conflicts'
+  conflictsOpen.value = true
+  try {
+    conflicts.value = await store.conflicts()
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+/** 跳到库里指定 MOD（选它并滚到可见；关系面板里点名字用） */
+function jumpToModId(id: string) {
+  const hit = store.items.find((m) => m.id === id && m.kind === 'mod')
+  if (!hit) return
+  conflictsOpen.value = false
+  selMode.value = false
+  // 从关系图跳过去时把筛选清掉，保证目标 MOD 一定出现在列表里
+  activeCat.value = 'all'
+  tagFilter.value = ''
+  q.value = ''
+  selectedId.value = hit.id
+  treeQ.value = ''
+  void nextTick(() => {
+    const idx = filtered.value.findIndex((m) => m.id === hit.id)
+    if (idx >= 0) scrollRowIntoView(idx)
+  })
+}
+
 /** 依赖 pill 点击：跳到库里那个 MOD */
 function jumpToModByName(name: string) {
   const hit = store.mods.find((m) => m.name.toLowerCase() === name.toLowerCase())
   if (!hit) return
-  selMode.value = false
-  selectedId.value = hit.id
-  treeQ.value = ''
+  jumpToModId(hit.id)
 }
 
 /** 冲突数据刷新（防抖）：改动后自动更新角标与文件树标记 */
@@ -2215,9 +2423,21 @@ function kb(n: number): string {
           <span v-if="store.settings?.gameName" class="gs-hint">切换</span>
         </button>
         <button class="btn ghost" type="button" @click="openCenter">部署中心</button>
-        <button class="btn ghost" type="button" @click="openConflicts()">
-          冲突
-          <span v-if="conflicts?.pathLevel.total" class="badge-dot">{{ conflicts.pathLevel.total }}</span>
+        <button
+          class="btn ghost rel-btn"
+          type="button"
+          title="依赖与冲突：查看谁需要谁、谁覆盖谁，缺失/被停用的依赖一眼可见"
+          @click="openRelations()"
+        >
+          <svg class="rel-btn-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6.4 9.6 9.6 6.4" />
+            <path d="M5.2 7.2 3.4 9a2.4 2.4 0 0 0 3.4 3.4l1.8-1.8" />
+            <path d="M10.8 8.8 12.6 7a2.4 2.4 0 0 0-3.4-3.4L7.4 5.4" />
+          </svg>
+          依赖与冲突
+          <span v-if="(conflicts?.pathLevel.total ?? 0) + depIssueCount" class="badge-dot">{{
+            (conflicts?.pathLevel.total ?? 0) + depIssueCount
+          }}</span>
         </button>
         <button
           class="btn ghost settings-btn"
@@ -2358,18 +2578,44 @@ function kb(n: number): string {
         <button class="cat-row" :class="{ on: activeCat === 'all' }" type="button" @click="activeCat = 'all'">
           <span>全部</span><span class="n">{{ store.mods.length }}</span>
         </button>
-        <button
-          v-for="c in store.categories"
-          :key="c.id"
-          class="cat-row"
-          :class="{ on: activeCat === c.id }"
-          type="button"
-          @click="activeCat = c.id"
-        >
-          <span class="cat-name">{{ c.name }}</span>
-          <span class="n">{{ store.byCategory[c.id] ?? 0 }}</span>
-          <span class="cat-x" :title="`删除分类 ${c.name}`" @click.stop="removeCategory(c.id)">✕</span>
-        </button>
+        <template v-for="c in store.categories" :key="c.id">
+          <div v-if="renamingCat === c.id" class="cat-row editing">
+            <input
+              v-model="renameDraft"
+              class="cat-rename"
+              type="text"
+              maxlength="40"
+              spellcheck="false"
+              aria-label="分类新名称"
+              @keydown.enter.prevent="commitRenameCategory(c)"
+              @keydown.esc.prevent="cancelRenameCategory"
+              @blur="commitRenameCategory(c)"
+            />
+          </div>
+          <button
+            v-else
+            class="cat-row"
+            :class="{ on: activeCat === c.id }"
+            type="button"
+            :title="`双击重命名「${c.name}」`"
+            @click="activeCat = c.id"
+            @dblclick.prevent="startRenameCategory(c)"
+          >
+            <span class="cat-name">{{ c.name }}</span>
+            <span class="n">{{ store.byCategory[c.id] ?? 0 }}</span>
+            <span
+              class="cat-x cat-edit"
+              :title="`重命名分类 ${c.name}`"
+              :aria-label="`重命名分类 ${c.name}`"
+              @click.stop="startRenameCategory(c)"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
+              </svg>
+            </span>
+            <span class="cat-x" :title="`删除分类 ${c.name}`" :aria-label="`删除分类 ${c.name}`" @click.stop="removeCategory(c.id)">✕</span>
+          </button>
+        </template>
         <button
           class="cat-row"
           :class="{ on: activeCat === '' }"
@@ -2468,7 +2714,13 @@ function kb(n: number): string {
           可拖拽整理列表。
         </div>
         <div class="tag-bar">
-          <span class="tag-bar-label">MOD组</span>
+          <span class="tag-bar-label">
+            <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+              <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+            </svg>
+            MOD组
+          </span>
           <div
             v-for="t in store.tags"
             :key="t.id"
@@ -2476,6 +2728,10 @@ function kb(n: number): string {
             :class="{ mixed: groupState(t) === 'mixed', on: tagFilter === t.id }"
           >
             <button class="group-name" type="button" @click="tagFilter = tagFilter === t.id ? '' : t.id">
+              <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+                <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+              </svg>
               {{ t.name }}
               <span class="tag-count">{{ t.enabledCount }}/{{ t.count }}</span>
             </button>
@@ -2486,7 +2742,9 @@ function kb(n: number): string {
               :aria-label="`管理 MOD 组 ${t.name}`"
               @click.stop="openGroupDialog(t)"
             >
-              ✎
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
+              </svg>
             </button>
             <span
               class="switch sm"
@@ -2542,6 +2800,13 @@ function kb(n: number): string {
           <span class="col-drag" title="按住拖动调整列表顺序（只改展示顺序）">拖动</span>
           <span class="col-cover" aria-hidden="true" />
           <span class="col-name">MOD</span>
+          <span class="col-tags" title="MOD 组标签：一个 MOD 可属于多个组">
+            <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+              <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+            </svg>
+            标签
+          </span>
           <span class="col-conf" title="路径冲突：由「覆盖规则」决定谁覆盖谁">冲突</span>
           <span class="col-up" title="列表上移">上移</span>
           <span class="col-down" title="列表下移">下移</span>
@@ -2669,7 +2934,11 @@ function kb(n: number): string {
               <span class="nm-row">
                 <span class="nm">{{ it.name }}</span>
                 <span v-if="it.empty" class="tag-empty">空占位</span>
-                <span v-for="t in it.tags" :key="t.id" class="tag-chip">{{ t.name }}</span>
+              </span>
+              <span class="meta-row">
+                <span v-if="it.version" class="ver">v{{ it.version }}</span>
+                <span v-if="it.author" class="author">{{ it.author }}</span>
+                <span class="cat-tag">{{ categoryNameOf(it) }}</span>
                 <span
                   v-if="it.overrideOut || it.overrideIn"
                   class="tag-chip rule"
@@ -2678,11 +2947,27 @@ function kb(n: number): string {
                   ⇄{{ it.overrideOut }}/{{ it.overrideIn }}
                 </span>
               </span>
-              <span class="meta-row">
-                <span v-if="it.version" class="ver">v{{ it.version }}</span>
-                <span v-if="it.author" class="author">{{ it.author }}</span>
-                <span class="cat-tag">{{ categoryNameOf(it) }}</span>
-              </span>
+            </span>
+            <span
+              class="col-tags"
+              :title="it.tags.length ? `MOD 组：${it.tags.map((t) => t.name).join(' / ')}` : '还没有加入 MOD 组'"
+            >
+              <span v-if="!it.tags.length" class="tag-none">—</span>
+              <template v-else>
+                <span
+                  v-for="t in it.tags.slice(0, 2)"
+                  :key="t.id"
+                  class="tag-chip tg"
+                  :style="tagStyle(t)"
+                >
+                  <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+                    <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+                  </svg>
+                  <span class="tag-chip-name">{{ t.name }}</span>
+                </span>
+                <span v-if="it.tags.length > 2" class="tag-more">+{{ it.tags.length - 2 }}</span>
+              </template>
             </span>
             <span class="col-conf">
               <button
@@ -2880,6 +3165,51 @@ function kb(n: number): string {
               >
                 从 N 网获取
               </button>
+            </span>
+          </div>
+          <div v-if="selUsedBy.length" class="d-row vtop">
+            <span class="k">被依赖</span>
+            <span class="v wrap">
+              <button
+                v-for="u in selUsedBy"
+                :key="u.id"
+                class="pill req-pill"
+                :class="{ danger: !u.enabled }"
+                type="button"
+                :title="u.enabled ? '点一下跳到它' : '依赖我的 MOD 当前被停用 · 点一下跳到它'"
+                @click="jumpToModId(u.id)"
+              >
+                {{ u.name }}
+              </button>
+            </span>
+          </div>
+          <div class="d-row vtop">
+            <span class="k">冲突关系</span>
+            <span class="v wrap">
+              <span v-if="!selRelations.covers.length && !selRelations.coveredBy.length" class="muted nowrap">
+                没有同路径冲突
+              </span>
+              <button
+                v-for="r in selRelations.covers"
+                :key="'c' + r.modId"
+                class="pill rel-pill win"
+                type="button"
+                :title="`我覆盖 ${r.name} 的 ${r.count} 个同路径文件 · 点一下跳到它`"
+                @click="jumpToModId(r.modId)"
+              >
+                我覆盖 {{ r.name }} <span class="rel-pill-n">×{{ r.count }}</span>
+              </button>
+              <button
+                v-for="r in selRelations.coveredBy"
+                :key="'b' + r.modId"
+                class="pill rel-pill lose"
+                type="button"
+                :title="`${r.name} 覆盖我的 ${r.count} 个同路径文件 · 点一下跳到它`"
+                @click="jumpToModId(r.modId)"
+              >
+                被 {{ r.name }} 覆盖 <span class="rel-pill-n">×{{ r.count }}</span>
+              </button>
+              <button class="mini" type="button" @click="openConflicts(selected.id)">查看冲突…</button>
             </span>
           </div>
           <div class="d-row">
@@ -4003,59 +4333,208 @@ function kb(n: number): string {
       </div>
     </Teleport>
 
-    <!-- 冲突中心：路径级 + 资源级 -->
-        <Modal :open="conflictsOpen" wide @close="conflictsOpen = false" title="冲突">
-      <div class="conf-tabs">
-        <span class="pill">同路径文件 {{ conflicts?.pathLevel.total ?? 0 }}</span>
-        <span class="pill">归档内资源 {{ conflicts?.resourceLevel.total ?? 0 }}</span>
-      </div>
-      
-      <div class="conf-list">
-        <div class="conf-title">同路径文件（两边都部署到同一路径，靠前的胜）</div>
-        <div v-if="confFocusMod" class="conf-focus">
-          只看与「{{ store.items.find((m) => m.id === confFocusMod)?.name ?? '该 MOD' }}」相关的冲突
-          <button class="link" type="button" @click="confFocusMod = ''">显示全部</button>
+    <!-- 依赖与冲突：一眼看清谁需要谁、谁覆盖谁 -->
+    <Modal :open="conflictsOpen" wide @close="conflictsOpen = false" title="依赖与冲突">
+      <div class="rel-head">
+        <div class="rel-tabs" role="tablist">
+          <button
+            class="rel-tab"
+            :class="{ on: relTab === 'deps' }"
+            role="tab"
+            type="button"
+            :aria-selected="relTab === 'deps'"
+            @click="relTab = 'deps'"
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6.4 9.6 9.6 6.4" />
+              <path d="M5.2 7.2 3.4 9a2.4 2.4 0 0 0 3.4 3.4l1.8-1.8" />
+              <path d="M10.8 8.8 12.6 7a2.4 2.4 0 0 0-3.4-3.4L7.4 5.4" />
+            </svg>
+            依赖关系
+            <span v-if="depIssueCount" class="rel-num danger">{{ depIssueCount }}</span>
+          </button>
+          <button
+            class="rel-tab"
+            :class="{ on: relTab === 'conflicts' }"
+            role="tab"
+            type="button"
+            :aria-selected="relTab === 'conflicts'"
+            @click="relTab = 'conflicts'"
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 1.8 13.8 4.7v5L8 12.5 2.2 9.7v-5z" />
+              <path d="M8 6.2v3.2M8 11.2v.2" />
+            </svg>
+            冲突
+            <span v-if="conflicts?.pathLevel.total" class="rel-num warn">{{ conflicts.pathLevel.total }}</span>
+          </button>
         </div>
-        <div v-if="!confPathItems.length" class="tree-more">没有此类冲突</div>
-        <div
-          v-for="c in confPathItems"
-          :key="c.rel"
-          class="conf-row jump"
-          title="点一下：跳到赢家并定位这个文件"
-          @click="jumpToConflict(c.rel, c.chain[0]?.modId ?? '')"
-        >
-          <code class="mono conf-rel">{{ c.rel }}</code>
-          <span v-if="c.byRule" class="pill" title="这处冲突的胜负由「覆盖规则」决定">规则</span>
-          <span class="chain">
-            <template v-for="(m, i) in c.chain" :key="m.modId">
-              <span v-if="i" class="arrow">→</span>
-              <span class="pill" :class="{ win: i === 0 }">{{ m.name }}</span>
-            </template>
+        <div class="rel-sum">
+          <span class="pill" :class="{ danger: depIssueCount > 0 }">依赖问题 {{ depIssueCount }}</span>
+          <span class="pill" :class="{ warn: (conflicts?.pathLevel.total ?? 0) > 0 }">
+            文件冲突 {{ conflicts?.pathLevel.total ?? 0 }}
           </span>
-          <span class="jump-hint">定位 →</span>
-        </div>
-      </div>
-      
-      <div class="conf-list">
-        <div class="conf-title">
-          归档内资源（同一资源哈希被多个 MOD 修改；CP2077 里是「先加载者生效」）
-        </div>
-        <div v-if="!conflicts?.resourceLevel.items.length" class="tree-more">没有此类冲突</div>
-        <div v-for="r in conflicts?.resourceLevel.items ?? []" :key="r.hash" class="conf-row">
-          <code class="mono conf-rel">0x{{ r.hash.slice(0, 12) }}…</code>
-          <span class="conf-mods">
-            <span class="muted">{{ r.mods }}</span>
-            <span v-if="r.archives" class="conf-arch mono">{{ r.archives }}</span>
+          <span class="pill" :class="{ warn: (conflicts?.resourceLevel.total ?? 0) > 0 }">
+            资源冲突 {{ conflicts?.resourceLevel.total ?? 0 }}
           </span>
         </div>
+      </div>
+
+      <template v-if="relTab === 'deps'">
         <p class="dlg-hint">
-          archive 索引里只存 64 位哈希、不存路径，所以这里显示哈希；同一哈希即同一资源。
+          只体检启用中的 MOD：缺失前置要安装，被停用的前置打开开关即可；已停用的 MOD 自身不算问题。
+          依赖按名字匹配，在详情「依赖 → 设置…」或「从 N 网获取」维护。
         </p>
-      </div>
-      
-      
-      <template #foot><button class="btn ghost" type="button" @click="conflictsOpen = false">关闭</button>
+        <div v-if="!depLinks.length" class="rel-empty">
+          <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6.4 9.6 9.6 6.4" />
+            <path d="M5.2 7.2 3.4 9a2.4 2.4 0 0 0 3.4 3.4l1.8-1.8" />
+            <path d="M10.8 8.8 12.6 7a2.4 2.4 0 0 0-3.4-3.4L7.4 5.4" />
+          </svg>
+          还没有任何 MOD 声明依赖。选中 MOD 后在右侧详情「依赖 → 设置…」勾选前置，或从 N 网获取 Requirements。
+        </div>
+        <template v-else>
+          <div v-if="!depIssueCount" class="rel-ok">✓ 启用中的 MOD 依赖全部满足</div>
+          <div v-else class="rel-issues">
+            <div v-for="(l, i) in depIssueLinks" :key="'iss' + i" class="dep-issue">
+              <button class="rel-link" type="button" @click="jumpToModId(l.modId)">{{ l.mod }}</button>
+              <span class="dep-arrow">需要</span>
+              <button
+                class="pill"
+                :class="l.state === 'missing' ? 'warn' : 'danger'"
+                type="button"
+                :title="l.targetId ? '点一下跳到它' : '库里没有这个 MOD'"
+                @click="l.targetId && jumpToModId(l.targetId)"
+              >
+                {{ l.require }}
+              </button>
+              <span class="dep-state">{{ l.state === 'missing' ? '未安装' : '已安装，但被停用' }}</span>
+            </div>
+          </div>
+          <div class="dep-table">
+            <div v-for="r in depRows" :key="r.mod.id" class="dep-row">
+              <div class="dep-main">
+                <button
+                  class="rel-link"
+                  :class="{ off: !r.mod.enabled }"
+                  type="button"
+                  @click="jumpToModId(r.mod.id)"
+                >
+                  {{ r.mod.name }}
+                </button>
+                <span class="dep-state">{{ r.mod.enabled ? '启用中' : '已停用' }}</span>
+              </div>
+              <div v-if="r.needs.length" class="dep-needs">
+                <span class="dep-k">需要</span>
+                <button
+                  v-for="(n, i) in r.needs"
+                  :key="'n' + i"
+                  class="pill dep-pill"
+                  :class="n.state"
+                  type="button"
+                  :title="
+                    n.state === 'ok'
+                      ? '依赖已安装且启用'
+                      : n.state === 'disabled'
+                        ? '依赖已安装但被停用'
+                        : '库里没有这个依赖'
+                  "
+                  @click="n.targetId && jumpToModId(n.targetId)"
+                >
+                  <span class="dep-mark">{{ n.state === 'ok' ? '✓' : n.state === 'disabled' ? '⏸' : '✕' }}</span>
+                  {{ n.require }}
+                </button>
+              </div>
+              <div v-if="r.usedBy.length" class="dep-needs">
+                <span class="dep-k">被依赖</span>
+                <button
+                  v-for="u in r.usedBy"
+                  :key="u.id"
+                  class="pill dep-pill"
+                  :class="{ ok: u.enabled, disabled: !u.enabled }"
+                  type="button"
+                  title="这个 MOD 依赖它"
+                  @click="jumpToModId(u.id)"
+                >
+                  {{ u.name }}
+                </button>
+              </div>
+            </div>
+          </div>
         </template>
+      </template>
+
+      <template v-else>
+        <div class="conf-list">
+          <div class="conf-title">覆盖关系（按同路径文件数汇总；左边是赢家，点击跳到它）</div>
+          <div v-if="!confPairs.length" class="tree-more">没有覆盖关系</div>
+          <div v-else class="rel-pairs">
+            <button
+              v-for="p in confPairs"
+              :key="p.winnerId + '>' + p.loserId"
+              class="rel-pair"
+              type="button"
+              :title="`${p.winner} 覆盖 ${p.loser} 的 ${p.count} 个文件`"
+              @click="jumpToModId(p.winnerId)"
+            >
+              <span class="pill win">{{ p.winner }}</span>
+              <span class="rel-arrow">覆盖 →</span>
+              <span class="pill">{{ p.loser }}</span>
+              <span class="rel-count">×{{ p.count }}</span>
+              <span v-if="p.byRule" class="pill rule" title="胜负由「覆盖规则」决定">规则</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="conf-list">
+          <div class="conf-title">同路径文件（两边都部署到同一路径，靠前的胜）</div>
+          <div v-if="confFocusMod" class="conf-focus">
+            只看与「{{ store.items.find((m) => m.id === confFocusMod)?.name ?? '该 MOD' }}」相关的冲突
+            <button class="link" type="button" @click="confFocusMod = ''">显示全部</button>
+          </div>
+          <div v-if="!confPathItems.length" class="tree-more">没有此类冲突</div>
+          <div
+            v-for="c in confPathItems"
+            :key="c.rel"
+            class="conf-row jump"
+            title="点一下：跳到赢家并定位这个文件"
+            @click="jumpToConflict(c.rel, c.chain[0]?.modId ?? '')"
+          >
+            <code class="mono conf-rel">{{ c.rel }}</code>
+            <span v-if="c.byRule" class="pill rule" title="这处冲突的胜负由「覆盖规则」决定">规则</span>
+            <span class="chain">
+              <template v-for="(m, i) in c.chain" :key="m.modId">
+                <span v-if="i" class="arrow">←</span>
+                <span class="pill" :class="{ win: i === 0, lose: i > 0 }" :title="i === 0 ? '赢家（生效）' : '被覆盖'">
+                  {{ i === 0 ? '胜 ' : '' }}{{ m.name }}
+                </span>
+              </template>
+            </span>
+            <span class="jump-hint">定位 →</span>
+          </div>
+        </div>
+
+        <div class="conf-list">
+          <div class="conf-title">
+            归档内资源（同一资源哈希被多个 MOD 修改；CP2077 里是「先加载者生效」）
+          </div>
+          <div v-if="!conflicts?.resourceLevel.items.length" class="tree-more">没有此类冲突</div>
+          <div v-for="r in conflicts?.resourceLevel.items ?? []" :key="r.hash" class="conf-row">
+            <code class="mono conf-rel">0x{{ r.hash.slice(0, 12) }}…</code>
+            <span class="conf-mods">
+              <span class="muted">{{ r.mods }}</span>
+              <span v-if="r.archives" class="conf-arch mono">{{ r.archives }}</span>
+            </span>
+          </div>
+          <p class="dlg-hint">
+            archive 索引里只存 64 位哈希、不存路径，所以这里显示哈希；同一哈希即同一资源。
+          </p>
+        </div>
+      </template>
+
+      <template #foot>
+        <button class="btn ghost" type="button" @click="conflictsOpen = false">关闭</button>
+      </template>
     </Modal>
 
     <!-- 设置抽屉 -->
@@ -5923,8 +6402,8 @@ function kb(n: number): string {
 .list-head,
 .row {
   display: grid;
-  /* 拖动 34 | 封面 64 | MOD 1fr | 冲突 108 | 上移 34 | 下移 34 | 启用 40 */
-  grid-template-columns: 34px 64px minmax(0, 1fr) 108px 34px 34px 40px;
+  /* 拖动 34 | 封面 64 | MOD 1fr | 标签 118 | 冲突 108 | 上移 34 | 下移 34 | 启用 40 */
+  grid-template-columns: 34px 64px minmax(0, 1fr) 118px 108px 34px 34px 40px;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;
@@ -6837,7 +7316,7 @@ function kb(n: number): string {
 .mods-page .list-head,
 .mods-page .row {
   display: grid;
-  grid-template-columns: 24px 42px minmax(0, 1fr) 102px 24px 24px 40px;
+  grid-template-columns: 24px 42px minmax(0, 1fr) 112px 102px 24px 24px 40px;
   align-items: center;
   column-gap: 8px;
 }
@@ -8159,6 +8638,420 @@ function kb(n: number): string {
   background: var(--ck-danger-soft);
 }
 
+/* ---- 标签列（独立一列，带清晰标签图标） ---- */
+.mods-page .list-head .col-tags {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--m-text-2);
+}
+.mods-page .list-head .col-tags .tag-ico {
+  width: 11px;
+  height: 11px;
+  color: var(--m-gold);
+}
+.mods-page .col-tags {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.tag-ico {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  display: block;
+}
+.tag-chip.tg {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  height: 18px;
+  padding: 0 7px 0 5px;
+  border: 1px solid hsl(var(--tg) 85% 65% / 0.5);
+  background: hsl(var(--tg) 85% 55% / 0.22);
+  color: hsl(var(--tg) 95% 84%);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+.tag-chip.tg .tag-ico {
+  width: 10px;
+  height: 10px;
+  stroke-width: 1.8;
+}
+.tag-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tag-more {
+  flex: none;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--m-text-3);
+  font: 600 8.5px/1.4 var(--m-mono);
+}
+.tag-none {
+  color: var(--m-text-3);
+  font-size: 10px;
+  opacity: 0.6;
+}
+.mods-page .tag-bar-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mods-page .tag-bar-label .tag-ico {
+  width: 10px;
+  height: 10px;
+  color: var(--m-gold);
+}
+
+/* ---- 分类行内重命名 ---- */
+.mods-page .cat-row .cat-x {
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  font-size: 10px;
+  line-height: 1;
+}
+.mods-page .cat-row .cat-x svg {
+  width: 11px;
+  height: 11px;
+  display: block;
+}
+.mods-page .cat-row:hover .cat-x {
+  display: inline-flex;
+}
+.mods-page .cat-row .cat-edit:hover {
+  background: rgba(255, 215, 94, 0.14);
+  color: var(--m-gold);
+}
+.mods-page .cat-row.editing {
+  padding: 2px 4px;
+  background: rgba(10, 8, 4, 0.6);
+  border-color: rgba(255, 215, 94, 0.5);
+}
+.cat-rename {
+  width: 100%;
+  height: 24px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--m-text);
+  font-size: 12px;
+  outline: none;
+}
+.mods-page .group-edit {
+  opacity: 0.85;
+  border-color: var(--m-line);
+}
+.mods-page .group-edit svg {
+  width: 11px;
+  height: 11px;
+  display: block;
+  margin: auto;
+}
+
+/* ---- 依赖与冲突总览 ---- */
+.rel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.rel-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+}
+.rel-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ck-on-surface-2);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.rel-tab svg {
+  width: 12px;
+  height: 12px;
+}
+.rel-tab.on {
+  background: var(--ck-accent-soft);
+  border-color: color-mix(in srgb, var(--ck-accent) 45%, transparent);
+  color: var(--ck-accent);
+}
+.rel-num {
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font: 600 9px/15px var(--m-mono);
+}
+.rel-num.warn {
+  background: rgba(255, 209, 102, 0.16);
+  color: var(--ck-warning);
+}
+.rel-num.danger {
+  background: rgba(255, 107, 149, 0.16);
+  color: var(--ck-danger);
+}
+.rel-sum {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rel-ok {
+  margin: 4px 0 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--ck-success) 28%, transparent);
+  background: color-mix(in srgb, var(--ck-success) 10%, transparent);
+  color: var(--ck-success);
+  font-size: 11px;
+}
+.rel-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 107, 149, 0.26);
+  background: rgba(255, 107, 149, 0.06);
+}
+.dep-issue {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+.dep-arrow {
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
+}
+.dep-state {
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.rel-link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ck-on-surface);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.rel-link:hover {
+  color: var(--ck-accent);
+  text-decoration: underline;
+}
+.rel-link.off {
+  color: var(--ck-on-surface-3);
+  font-weight: 500;
+}
+.dep-table {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.dep-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.8fr) minmax(0, 1.4fr) minmax(0, 0.9fr);
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  font-size: 11px;
+}
+.dep-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.dep-main .rel-link {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dep-needs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.dep-k {
+  flex: none;
+  font: 600 8.5px/1 var(--m-mono);
+  letter-spacing: 0.08em;
+  color: var(--ck-on-surface-3);
+}
+.dep-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  font-size: 10px;
+}
+.dep-mark {
+  font-size: 9px;
+  font-weight: 800;
+}
+.dep-pill.ok {
+  background: color-mix(in srgb, var(--ck-success) 14%, transparent);
+  border-color: color-mix(in srgb, var(--ck-success) 30%, transparent);
+  color: var(--ck-success);
+}
+.dep-pill.disabled {
+  background: rgba(255, 107, 149, 0.12);
+  border-color: rgba(255, 107, 149, 0.3);
+  color: #ff8aac;
+}
+.dep-pill.missing {
+  background: rgba(255, 209, 102, 0.11);
+  border-color: rgba(255, 209, 102, 0.3);
+  color: var(--ck-warning);
+}
+.rel-empty {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 14px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--ck-line-strong);
+  color: var(--ck-on-surface-3);
+  font-size: 11px;
+  line-height: 1.6;
+}
+.rel-empty .tag-ico {
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+}
+.rel-pairs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rel-pair {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 5px 8px;
+  border: 1px solid var(--ck-line);
+  border-radius: 8px;
+  background: var(--ck-panel-sunken);
+  cursor: pointer;
+  text-align: left;
+}
+.rel-pair:hover {
+  border-color: color-mix(in srgb, var(--ck-accent) 45%, transparent);
+  background: var(--ck-accent-soft);
+}
+.rel-arrow {
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
+}
+.rel-count {
+  font: 600 9.5px/1 var(--m-mono);
+  color: var(--ck-on-surface-3);
+}
+.pill.win {
+  background: color-mix(in srgb, var(--ck-success) 16%, transparent);
+  border-color: color-mix(in srgb, var(--ck-success) 32%, transparent);
+  color: var(--ck-success);
+  font-weight: 600;
+}
+.pill.lose {
+  color: var(--ck-on-surface-3);
+  text-decoration: line-through;
+}
+.pill.rule {
+  background: rgba(255, 209, 102, 0.1);
+  border-color: rgba(255, 209, 102, 0.28);
+  color: var(--ck-warning);
+}
+.rel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  font-size: 9.5px !important;
+  padding: 2px 7px !important;
+}
+.rel-pill.win {
+  background: color-mix(in srgb, var(--ck-success) 14%, transparent);
+  border-color: color-mix(in srgb, var(--ck-success) 30%, transparent);
+  color: var(--ck-success);
+}
+.rel-pill.lose {
+  background: rgba(255, 107, 149, 0.11);
+  border-color: rgba(255, 107, 149, 0.28);
+  color: #ff8aac;
+}
+.rel-pill-n {
+  font-family: var(--m-mono);
+  font-size: 8.5px;
+  opacity: 0.85;
+}
+.rel-btn-ico {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+.mods-page .rel-btn .badge-dot {
+  margin-left: 2px;
+}
+.mods-page .group-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mods-page .group-name .tag-ico {
+  width: 9px;
+  height: 9px;
+  color: var(--m-gold);
+  opacity: 0.9;
+}
+
 /* 窄窗口收敛列宽，保证列表主列仍有空间 */
 @media (max-width: 1400px) {
   .mods-page .mods-split {
@@ -8171,7 +9064,7 @@ function kb(n: number): string {
   }
   .mods-page .list-head,
   .mods-page .row {
-    grid-template-columns: 22px 38px minmax(0, 1fr) 84px 22px 22px 36px;
+    grid-template-columns: 22px 38px minmax(0, 1fr) 92px 84px 22px 22px 36px;
     column-gap: 6px;
   }
   .mods-page .mh-count {
@@ -8184,7 +9077,9 @@ function kb(n: number): string {
     grid-template-columns: 22px 38px minmax(0, 1fr) 22px 22px 36px;
   }
   .mods-page .list-head .col-conf,
-  .mods-page .row .col-conf {
+  .mods-page .row .col-conf,
+  .mods-page .list-head .col-tags,
+  .mods-page .row .col-tags {
     display: none;
   }
 }
