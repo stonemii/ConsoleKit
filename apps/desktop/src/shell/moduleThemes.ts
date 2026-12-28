@@ -103,7 +103,7 @@ const SKINS: Record<string, ModuleSkin> = {
     id: 'mods',
     title: 'MOD 管理',
     en: 'MOD LIBRARY',
-    desc: '游戏 MOD · 安装、优先级、冲突与部署',
+    desc: '游戏 MOD · 安装、覆盖规则、分组与部署',
     accent: '#ffd75e',
     accent2: '#e0b235',
     // 夜之城橄榄金：对齐赛博朋克 2077 MOD 工作区的视觉

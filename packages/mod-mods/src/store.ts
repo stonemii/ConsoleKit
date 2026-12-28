@@ -1,8 +1,8 @@
 /**
  * MOD 域状态切片。
  *
- * M1 只有「分类 / 顺序 / 空占位 / 设置」四件事，装文件与部署在 M2。
- * 优先级约定：**数字越小越靠前越优先**（贴合 CP2077 的「先加载者胜」）。
+ * 列表顺序（sortOrder）只是展示/整理顺序，**不参与部署胜负**；
+ * 冲突与覆盖由「覆盖规则」控制（没有规则时按 MOD 名兜底）。
  */
 import { defineStore } from 'pinia'
 import { ipc } from '@ck/kernel'
@@ -44,8 +44,10 @@ export interface ModRow {
   sourceUrl: string
   notes: string
   enabled: boolean
-  /** 1 = 最优先 */
-  priority: number
+  /** 列表展示顺序（越小越靠前）；拖拽/上移下移只改它，没有部署语义 */
+  sortOrder: number
+  /** 'mod' = 正常 MOD；'divider' = 列表分割线（name 即标题） */
+  kind: 'mod' | 'divider'
   categoryId: string | null
   empty: boolean
   installKind: InstallKind
@@ -64,18 +66,37 @@ export interface ModRow {
   /** 覆盖规则：我覆盖了几个 / 被几个覆盖 */
   overrideOut: number
   overrideIn: number
+  /** 是否有 N 网来源（用于展示「从 N 网获取依赖」） */
+  nexusSource?: boolean
 }
 
 export interface OverrideRow {
   id: string
   name: string
-  priority: number
   /** 对面覆盖我（配这条会成环） */
   coversMe: boolean
   /** 我覆盖对面 */
   iCover: boolean
   /** 两个 MOD 的同路径文件数（真正会互相覆盖的） */
   sharedFiles: number
+}
+
+export interface NexusRequirementRow {
+  name: string
+  modId: number | null
+  url: string
+  notes: string
+  kind: 'mod' | 'external' | 'dlc'
+  inLibrary: boolean
+  enabled: boolean
+  localId?: string | null
+}
+
+export interface NexusRequirementsPayload {
+  game: string
+  modId: number
+  modName: string
+  items: NexusRequirementRow[]
 }
 
 export interface TagRow {
@@ -132,9 +153,9 @@ export interface ModsSettings {
 
 export interface ConflictItem {
   rel: string
-  /** 胜负是「覆盖规则」定的（而非优先级顺序） */
+  /** 胜负是「覆盖规则」定的（否则按 MOD 名兜底） */
   byRule: boolean
-  chain: Array<{ modId: string; name: string; priority: number }>
+  chain: Array<{ modId: string; name: string; order: number }>
 }
 
 export interface ResourceConflict {
@@ -183,7 +204,7 @@ export interface InstallPreview {
 
 export interface LoadOrderItem {
   file: string
-  priority: number
+  order: number
   mod: string
 }
 
@@ -258,16 +279,19 @@ export const useModsStore = defineStore('mods', {
   }),
 
   getters: {
-    /** 按分类计数，未分类归到 null 键 */
+    /** 真正的 MOD（排除列表分割线） */
+    mods: (state) => state.items.filter((i) => i.kind !== 'divider'),
+    /** 按分类计数，未分类归到 null 键（分割线不算） */
     byCategory(state): Record<string, number> {
       const out: Record<string, number> = {}
       for (const it of state.items) {
+        if (it.kind === 'divider') continue
         const k = it.categoryId ?? ''
         out[k] = (out[k] ?? 0) + 1
       }
       return out
     },
-    enabledCount: (state) => state.items.filter((i) => i.enabled).length,
+    enabledCount: (state) => state.items.filter((i) => i.kind !== 'divider' && i.enabled).length,
     /** 未分类条数（左栏单独列出） */
     uncategorized(): number {
       return this.byCategory[''] ?? 0
@@ -375,7 +399,7 @@ export const useModsStore = defineStore('mods', {
       return r
     },
 
-    /** 空 MOD 占位：给手改文件留容器，或占住优先级挡位 */
+    /** 空 MOD 占位：给手改文件留容器 */
     async createEmpty(name: string, categoryId?: string | null) {
       const r = await ipc<{ id: string }>('mods', 'mod_create_empty', {
         name,
@@ -522,6 +546,26 @@ export const useModsStore = defineStore('mods', {
     async setModTags(modId: string, tagIds: string[]) {
       await ipc('mods', 'mod_set_tags', { id: modId, tagIds })
       await this.load()
+    },
+
+    /** 整体设置某个 MOD 组的成员（组管理弹窗里勾选一批后保存） */
+    async setGroupMembers(tagId: string, modIds: string[]) {
+      const r = await ipc<{ tagId: string; count: number }>('mods', 'tag_set_members', {
+        tagId,
+        modIds,
+      })
+      await this.load()
+      return r
+    },
+
+    /** 新增列表分割线（标题必填；afterId 给出时插在它后面） */
+    async addDivider(title: string, afterId?: string | null) {
+      const r = await ipc<{ id: string }>('mods', 'divider_add', {
+        title,
+        afterId: afterId ?? undefined,
+      })
+      await this.load()
+      return r
     },
 
     /** 停用/启用一个 MOD 组 = 把组员各自设成停用/启用，后端只同步一次部署 */
@@ -672,22 +716,12 @@ export const useModsStore = defineStore('mods', {
       return r
     },
 
-    /** 直接设优先级数值（任意整数，越小越优先；允许重复，相同按名字排） */
-    async setPriority(id: string, priority: number) {
-      const r = await ipc<{
-        priority: number
-        sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
-      }>('mods', 'mod_set_priority', { id, priority })
-      await this.load()
-      return r
-    },
-
-    /** 拖动落点：插到 beforeId 之前（beforeId 为空 = 放最后）。后端有间隙取中点，没间隙才腾位 */
+    /** 拖动落点：插到 beforeId 之前（beforeId 为空 = 放最后）。只改列表展示顺序 */
     async moveMod(id: string, beforeId: string | null) {
-      const r = await ipc<{
-        priority: number
-        sync: { synced: boolean; error?: string; detail?: { added: number; removed: number } }
-      }>('mods', 'mod_move', { id, beforeId: beforeId ?? '' })
+      const r = await ipc<{ id: string; sortOrder: number }>('mods', 'mod_move', {
+        id,
+        beforeId: beforeId ?? '',
+      })
       await this.load()
       return r
     },
@@ -775,7 +809,12 @@ export const useModsStore = defineStore('mods', {
       }>('mods', 'framework_download', { name })
     },
 
-    /** 存当前「启用集合 + 优先级」为 Profile */
+    /** 从 N 网读取某个 MOD 的依赖列表（公开 GraphQL v2，不需要 key） */
+    async nexusRequirements(id: string): Promise<NexusRequirementsPayload> {
+      return await ipc<NexusRequirementsPayload>('mods', 'nexus_requirements', { id })
+    },
+
+    /** 存当前「启用集合 + 列表顺序」为 Profile */
     async profileSave(name: string) {
       const r = await ipc<{ id: string }>('mods', 'profile_save', { name })
       return r

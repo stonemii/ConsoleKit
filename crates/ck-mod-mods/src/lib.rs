@@ -3,7 +3,8 @@
 //! 规格见 `docs/15-mod-manager.md`。三条硬约束先写在这里，因为它们决定了实现方式：
 //!
 //! 1. **CP2077 的 .archive 先加载者胜**（ASCII 排序，靠前覆盖靠后），
-//!    所以 UI 一律「越靠前越优先」，内部按 priority 升序写 `archive/pc/mod/modlist.txt`。
+//!    冲突谁赢由「覆盖规则」决定（`mods_override`），没有规则时按 MOD 名字典序兜底；
+//!    `archive/pc/mod/modlist.txt` 按生效顺序写。列表里的顺序只是展示排序，不参与胜负。
 //! 2. **部署只给「赢家」写**：先算出每个目标路径的胜者，再落盘。
 //!    不做「先写后覆盖」——那样分不清「我们覆盖的」和「用户自己放的文件」，卸载就会误删。
 //! 3. **硬链接要求同卷**，跨盘（EXDEV）自动降级为复制，并在结果里明说降级了几个。
@@ -208,6 +209,15 @@ const MIGRATIONS: &[(i64, &str)] = &[(
             created_at INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_mods_download_time ON mods_download(created_at DESC);",
+    ),
+    (
+        15,
+        // 优先级退场：priority 改名为 sort_order，只作为列表展示顺序（拖拽/上移下移），
+        // 不再参与部署胜负；新增 kind 支持列表分割线（kind='divider'，name 即标题）。
+        "ALTER TABLE mods_item RENAME COLUMN priority TO sort_order;
+         ALTER TABLE mods_profile_item RENAME COLUMN priority TO sort_order;
+         ALTER TABLE mods_item ADD COLUMN kind TEXT NOT NULL DEFAULT 'mod';
+         CREATE INDEX IF NOT EXISTS idx_mods_item_kind ON mods_item(game_id, kind);",
     ),
 ];
 
@@ -540,7 +550,7 @@ impl ModsHandle {
             .db
             .with_conn(|conn| {
                 let mut stmt = conn
-                    .prepare("SELECT game_id, COUNT(*) FROM mods_item GROUP BY game_id")
+                    .prepare("SELECT game_id, COUNT(*) FROM mods_item WHERE kind='mod' GROUP BY game_id")
                     .map_err(|e| KernelError::Db(e.to_string()))?;
                 let rows = stmt
                     .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
@@ -639,10 +649,10 @@ impl ModsHandle {
         let gid = self.active_game().id;
         let (mods, enabled, categories, empty) = self.db.with_conn(|conn| {
             let mods: i64 = conn
-                .query_row("SELECT COUNT(*) FROM mods_item WHERE game_id=?1", [gid], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM mods_item WHERE game_id=?1 AND kind='mod'", [gid], |r| r.get(0))
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let enabled: i64 = conn
-                .query_row("SELECT COUNT(*) FROM mods_item WHERE enabled=1 AND game_id=?1", [gid], |r| {
+                .query_row("SELECT COUNT(*) FROM mods_item WHERE enabled=1 AND game_id=?1 AND kind='mod'", [gid], |r| {
                     r.get(0)
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -650,7 +660,7 @@ impl ModsHandle {
                 .query_row("SELECT COUNT(*) FROM mods_category", [], |r| r.get(0))
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let empty: i64 = conn
-                .query_row("SELECT COUNT(*) FROM mods_item WHERE empty=1 AND game_id=?1", [gid], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM mods_item WHERE empty=1 AND game_id=?1 AND kind='mod'", [gid], |r| r.get(0))
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok((mods, enabled, categories, empty))
         })?;
@@ -661,7 +671,7 @@ impl ModsHandle {
             conn.query_row(
                 "SELECT COUNT(DISTINCT f.rel_path) FROM mods_file f
                  JOIN mods_item m ON m.id = f.mod_id
-                 WHERE m.enabled = 1 AND m.game_id = ?1",
+                 WHERE m.enabled = 1 AND m.game_id = ?1 AND m.kind = 'mod'",
                 [gid],
                 |r| r.get::<_, i64>(0),
             )
@@ -704,7 +714,7 @@ impl ModsHandle {
                 .prepare(
                     "SELECT c.id, c.name, c.sort, c.color,
                             (SELECT COUNT(*) FROM mods_item m
-                              WHERE m.category_id = c.id AND m.game_id = ?1) AS n
+                              WHERE m.category_id = c.id AND m.game_id = ?1 AND m.kind = 'mod') AS n
                      FROM mods_category c WHERE c.game_id = ?2 ORDER BY c.sort, c.name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -803,9 +813,10 @@ impl ModsHandle {
         let rows = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, name, version, author, source_url, notes, enabled, priority,
-                            category_id, empty, install_kind, file_count, bytes, created_at, staging_dir
-                     FROM mods_item WHERE game_id=?1 ORDER BY priority, name",
+                    "SELECT id, name, version, author, source_url, notes, enabled, sort_order,
+                            category_id, empty, install_kind, file_count, bytes, created_at, staging_dir, kind,
+                            nexus_game, nexus_mod_id
+                     FROM mods_item WHERE game_id=?1 ORDER BY sort_order, name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
@@ -818,7 +829,7 @@ impl ModsHandle {
                         "sourceUrl": r.get::<_, String>(4)?,
                         "notes": r.get::<_, String>(5)?,
                         "enabled": r.get::<_, i64>(6)? == 1,
-                        "priority": r.get::<_, i64>(7)?,
+                        "sortOrder": r.get::<_, i64>(7)?,
                         "categoryId": r.get::<_, Option<String>>(8)?,
                         "empty": r.get::<_, i64>(9)? == 1,
                         "installKind": r.get::<_, String>(10)?,
@@ -827,6 +838,16 @@ impl ModsHandle {
                         "createdAt": r.get::<_, i64>(13)?,
                         // MOD 在库目录里的真实文件夹路径（空占位为空串）
                         "stagingDir": r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                        // 'mod' | 'divider'（列表分割线，name 即标题）
+                        "kind": r.get::<_, String>(15)?,
+                        // 是否有 N 网来源（nexus_game/nexus_mod_id 或 source_url 可解析）
+                        "nexusSource": nexus_source_of(
+                            &r.get::<_, String>(16)?,
+                            r.get::<_, Option<i64>>(17)?,
+                            &r.get::<_, String>(4)?,
+                            gid,
+                        )
+                        .is_some(),
                         // 覆盖/被覆盖：来自部署计划（同一路径上的候选数）
                         "overwrites": 0,
                         "overwrittenBy": 0,
@@ -951,20 +972,75 @@ impl ModsHandle {
         let now = now_millis();
         let gid = self.active_game().id;
         self.db.with_conn(|conn| {
-            let priority: i64 = conn
+            let order: i64 = conn
                 .query_row(
-                    "SELECT COALESCE(MAX(priority), 0) + 1 FROM mods_item WHERE game_id=?1",
+                    "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM mods_item WHERE game_id=?1",
                     [gid],
                     |r| r.get(0),
                 )
                 .unwrap_or(1);
             conn.execute(
                 "INSERT INTO mods_item
-                   (id, name, category_id, empty, priority, install_kind, created_at, updated_at, game_id)
-                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?6, ?7)",
-                params![id, name, category, priority, DEPLOY_HARDLINK, now, gid],
+                   (id, name, category_id, empty, sort_order, install_kind, created_at, updated_at, game_id, kind)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?6, ?7, 'mod')",
+                params![id, name, category, order, DEPLOY_HARDLINK, now, gid],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        self.changed("mod");
+        Ok(json!({ "id": id }))
+    }
+
+    /// 新增列表分割线（kind='divider'，name 即标题）；afterId 给出时插在它后面
+    fn divider_add(&self, args: &Value) -> Result<Value, KernelError> {
+        let title = opt_str(args, "title")
+            .or_else(|| opt_str(args, "name"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return Err(KernelError::Module("分割线标题不能为空".into()));
+        }
+        let after = opt_str(args, "afterId").filter(|s| !s.is_empty());
+        let gid = self.active_game().id;
+        let id = new_id("div");
+        let now = now_millis();
+        self.db.with_conn(|conn| {
+            let order: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM mods_item WHERE game_id=?1",
+                    [gid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            conn.execute(
+                "INSERT INTO mods_item
+                   (id, name, category_id, empty, sort_order, install_kind, created_at, updated_at, game_id, kind, enabled)
+                 VALUES (?1, ?2, NULL, 0, ?3, ?4, ?5, ?5, ?6, 'divider', 0)",
+                params![id, title, order, DEPLOY_HARDLINK, now, gid],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            if let Some(after_id) = after.as_deref() {
+                let rows: Vec<(String, i64)> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, sort_order FROM mods_item WHERE game_id=?1 ORDER BY sort_order, name",
+                        )
+                        .map_err(|e| KernelError::Db(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                        .map_err(|e| KernelError::Db(e.to_string()))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| KernelError::Db(e.to_string()))?;
+                    rows
+                };
+                let rest: Vec<(String, i64)> =
+                    rows.into_iter().filter(|(x, _)| x != &id).collect();
+                if let Some(pos) = rest.iter().position(|(x, _)| x == after_id) {
+                    Self::place_at(conn, gid, &id, &rest, pos + 1)?;
+                }
+            }
             Ok(())
         })?;
         self.changed("mod");
@@ -1038,6 +1114,20 @@ impl ModsHandle {
     /// 没设游戏目录时只改状态（还没法部署），并在返回里说明。
     fn mod_set_enabled(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
+        let kind: String = self
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT kind FROM mods_item WHERE id=?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+            })
+            .unwrap_or_else(|_| "mod".into());
+        if kind == "divider" {
+            return Err(KernelError::Module("分割线不是 MOD，不能启用/停用".into()));
+        }
         let enabled = args
             .get("enabled")
             .and_then(|v| v.as_bool())
@@ -1084,7 +1174,7 @@ impl ModsHandle {
             for id in &ids {
                 n += conn
                     .execute(
-                        "UPDATE mods_item SET enabled=?1, updated_at=?2 WHERE id=?3 AND game_id=?4",
+                        "UPDATE mods_item SET enabled=?1, updated_at=?2 WHERE id=?3 AND game_id=?4 AND kind='mod'",
                         params![i64::from(enabled), now, id, gid],
                     )
                     .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -1121,7 +1211,7 @@ impl ModsHandle {
             for id in &ids {
                 n += conn
                     .execute(
-                        "UPDATE mods_item SET category_id=?1, updated_at=?2 WHERE id=?3 AND game_id=?4",
+                        "UPDATE mods_item SET category_id=?1, updated_at=?2 WHERE id=?3 AND game_id=?4 AND kind='mod'",
                         params![cat, now, id, gid],
                     )
                     .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -1178,7 +1268,7 @@ impl ModsHandle {
             .db
             .with_conn(|conn| {
                 let mut stmt = conn
-                    .prepare("SELECT id, name, staging_dir FROM mods_item WHERE game_id=?1")
+                    .prepare("SELECT id, name, staging_dir FROM mods_item WHERE game_id=?1 AND kind='mod' AND staging_dir <> ''")
                     .map_err(|e| KernelError::Db(e.to_string()))?;
                 let rows = stmt
                     .query_map([gid], |r| {
@@ -1252,18 +1342,18 @@ impl ModsHandle {
         self.db.with_conn(|conn| {
             conn.execute("BEGIN IMMEDIATE", [])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
-            let prio: i64 = conn
+            let order: i64 = conn
                 .query_row(
-                    "SELECT COALESCE(MAX(priority), 0) + 1 FROM mods_item WHERE game_id=?1",
+                    "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM mods_item WHERE game_id=?1",
                     [gid],
                     |r| r.get(0),
                 )
                 .unwrap_or(1);
             conn.execute(
-                "INSERT INTO mods_item (id, name, version, author, source_url, notes, enabled, priority,
-                    category_id, install_kind, file_count, bytes, staging_dir, created_at, updated_at, game_id)
-                 VALUES (?1,?2,'','','','',1,?3,NULL,'hardlink',?4,?5,?6,?7,?7,?8)",
-                params![id, name, prio, files.len() as i64, bytes as i64, dir, now, gid],
+                "INSERT INTO mods_item (id, name, version, author, source_url, notes, enabled, sort_order,
+                    category_id, install_kind, file_count, bytes, staging_dir, created_at, updated_at, game_id, kind)
+                 VALUES (?1,?2,'','','','',1,?3,NULL,'hardlink',?4,?5,?6,?7,?7,?8,'mod')",
+                params![id, name, order, files.len() as i64, bytes as i64, dir, now, gid],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
             for (rel, size, hash) in &files {
@@ -1286,10 +1376,10 @@ impl ModsHandle {
         let (mods, cats, groups, overrides) = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT m.name, m.version, m.author, m.source_url, m.notes, m.enabled, m.priority,
+                    "SELECT m.name, m.version, m.author, m.source_url, m.notes, m.enabled, m.sort_order,
                             COALESCE(c.name, ''), m.id
                      FROM mods_item m LEFT JOIN mods_category c ON c.id = m.category_id
-                     WHERE m.game_id=?1 ORDER BY m.priority, m.name",
+                     WHERE m.game_id=?1 AND m.kind='mod' ORDER BY m.sort_order, m.name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let mods = stmt
@@ -1340,7 +1430,7 @@ impl ModsHandle {
 
         let items: Vec<Value> = mods
             .iter()
-            .map(|(name, version, author, src, notes, enabled, prio, cat, id)| {
+            .map(|(name, version, author, src, notes, enabled, order, cat, id)| {
                 let gs: Vec<String> = groups
                     .iter()
                     .filter(|(mid, _)| mid == id)
@@ -1348,7 +1438,7 @@ impl ModsHandle {
                     .collect();
                 json!({
                     "name": name, "version": version, "author": author, "sourceUrl": src,
-                    "notes": notes, "enabled": enabled, "priority": prio,
+                    "notes": notes, "enabled": enabled, "sortOrder": order,
                     "category": cat, "groups": gs,
                 })
             })
@@ -1427,7 +1517,12 @@ impl ModsHandle {
                 }
             };
             let enabled = m.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-            let prio = m.get("priority").and_then(|v| v.as_i64()).unwrap_or(1);
+            // 兼容旧清单（priority），新字段名 sortOrder
+            let order = m
+                .get("sortOrder")
+                .or_else(|| m.get("priority"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1);
             let version = m.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let author = m.get("author").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let src = m.get("sourceUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1435,9 +1530,9 @@ impl ModsHandle {
             self.db.with_conn(|conn| {
                 conn.execute(
                     "UPDATE mods_item SET version=?1, author=?2, source_url=?3, notes=?4,
-                        enabled=?5, priority=?6, category_id=?7, updated_at=?8
+                        enabled=?5, sort_order=?6, category_id=?7, updated_at=?8
                       WHERE id=?9 AND game_id=?10",
-                    params![version, author, src, notes, i64::from(enabled), prio, cat_id, now_millis(), id, gid],
+                    params![version, author, src, notes, i64::from(enabled), order, cat_id, now_millis(), id, gid],
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
                 Ok(())
@@ -1549,7 +1644,7 @@ impl ModsHandle {
         let gid = self.active_game().id;
         let items: Vec<Value> = self.db.with_conn(|conn| {
             let mut stmt = conn
-                .prepare("SELECT id, name, enabled, priority FROM mods_item WHERE game_id=?1")
+                .prepare("SELECT id, name, enabled, sort_order FROM mods_item WHERE game_id=?1 AND kind='mod'")
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
                 .query_map([gid], |r| {
@@ -1557,7 +1652,7 @@ impl ModsHandle {
                         "id": r.get::<_, String>(0)?,
                         "name": r.get::<_, String>(1)?,
                         "enabled": r.get::<_, i64>(2)? == 1,
-                        "priority": r.get::<_, i64>(3)?,
+                        "sortOrder": r.get::<_, i64>(3)?,
                     }))
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?
@@ -1635,12 +1730,16 @@ impl ModsHandle {
             for it in &items {
                 let id = it["id"].as_str().unwrap_or_default();
                 let enabled = it["enabled"].as_bool().unwrap_or(false);
-                let prio = it["priority"].as_i64().unwrap_or(1);
+                let order = it
+                    .get("sortOrder")
+                    .or_else(|| it.get("priority"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(1);
                 let n = conn
                     .execute(
-                        "UPDATE mods_item SET enabled=?1, priority=?2, updated_at=?3
-                          WHERE id=?4 AND game_id=?5",
-                        params![i64::from(enabled), prio, now, id, gid],
+                        "UPDATE mods_item SET enabled=?1, sort_order=?2, updated_at=?3
+                          WHERE id=?4 AND game_id=?5 AND kind='mod'",
+                        params![i64::from(enabled), order, now, id, gid],
                     )
                     .map_err(|e| KernelError::Db(e.to_string()))?;
                 if n > 0 {
@@ -1832,8 +1931,8 @@ impl ModsHandle {
                        JOIN mods_item m ON m.id = r.mod_id
                        LEFT JOIN mods_item dep
                               ON dep.game_id = m.game_id AND lower(dep.name) = lower(r.require_name)
-                      WHERE m.game_id=?1 AND m.enabled=1
-                      ORDER BY m.priority, m.name",
+                      WHERE m.game_id=?1 AND m.enabled=1 AND m.kind='mod'
+                      ORDER BY m.sort_order, m.name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
@@ -1892,6 +1991,93 @@ impl ModsHandle {
         Ok(self.nexus_status())
     }
 
+    /// 从 N 网读取一个 MOD 的依赖列表（Requirements）：公开 GraphQL v2，不需要 API key
+    fn nexus_requirements(&self, args: &Value) -> Result<Value, KernelError> {
+        self.nexus_requirements_with(args, "https://api.nexusmods.com")
+    }
+
+    fn nexus_requirements_with(&self, args: &Value, api_base: &str) -> Result<Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let gid = self.active_game().id;
+        let key = self.setting("nexusApiKey").unwrap_or_default();
+        let row = self.db.with_conn(|conn| {
+            let r = conn
+                .query_row(
+                    "SELECT name, nexus_game, nexus_mod_id, source_url, game_id FROM mods_item
+                      WHERE id=?1 AND kind='mod'",
+                    params![id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(r)
+        })?;
+        let (name, nx_game, nx_mod, source, row_game) = row;
+        let (game, mod_id) = nexus_source_of(&nx_game, nx_mod, &source, &row_game)
+            .ok_or_else(|| KernelError::Module(format!("「{name}」没有 N 网来源链接，取不到依赖列表")))?;
+        let (remote_name, reqs) = nexus::requirements(api_base, &key, &game, mod_id)?;
+
+        // 库里这个游戏的 MOD（按 N 网 mod_id 或名字匹配，标出已装/启用状态）
+        let lib: Vec<(String, String, Option<i64>, bool)> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, name, nexus_mod_id, enabled FROM mods_item
+                          WHERE game_id=?1 AND kind='mod'",
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([gid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, i64>(3)? == 1,
+                        ))
+                    })
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows)
+            })?;
+
+        let items: Vec<Value> = reqs
+            .into_iter()
+            .map(|r| {
+                let hit = match r.mod_id {
+                    Some(mid) => lib.iter().find(|(_, _, nm, _)| *nm == Some(mid)),
+                    None => lib
+                        .iter()
+                        .find(|(_, n, _, _)| n.eq_ignore_ascii_case(&r.name)),
+                };
+                json!({
+                    "name": r.name,
+                    "modId": r.mod_id,
+                    "url": r.url,
+                    "notes": r.notes,
+                    "kind": r.kind,
+                    "inLibrary": hit.is_some(),
+                    "enabled": hit.map(|h| h.3).unwrap_or(false),
+                    "localId": hit.map(|h| h.0.clone()),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "game": game,
+            "modId": mod_id,
+            "modName": if remote_name.is_empty() { name } else { remote_name },
+            "items": items,
+        }))
+    }
+
     /// 检查更新：只查记录了 N 网来源的 MOD，比 MAIN 文件的 file_id
     fn nexus_check_updates(&self) -> Result<Value, KernelError> {
         let key = self.setting("nexusApiKey").unwrap_or_default();
@@ -1903,7 +2089,7 @@ impl ModsHandle {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, name, nexus_game, nexus_mod_id, nexus_file_id FROM mods_item
-                      WHERE game_id=?1 AND nexus_mod_id IS NOT NULL ORDER BY priority, name",
+                      WHERE game_id=?1 AND nexus_mod_id IS NOT NULL AND kind='mod' ORDER BY sort_order, name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
@@ -2252,120 +2438,79 @@ impl ModsHandle {
         Ok(json!({ "removed": removed }))
     }
 
-    /// 直接设优先级数值：**任意整数**，不是"第几位"。
+    /// 列表落点：把 id 插到 beforeId 之前（beforeId 为空表示放最后）。
     ///
-    /// 越小越先加载（赛博朋克里先加载者胜）。允许重复值，相同则按名字排，
-    /// 也允许负数——有人喜欢在前面留空位，好往里插。
-    fn mod_set_priority(&self, args: &Value) -> Result<Value, KernelError> {
-        let id = str_arg(args, "id")?;
-        let want = args
-            .get("priority")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| KernelError::Module("missing priority".into()))?;
-        // 防手滑：给一个足够宽但不会溢出显示的范围
-        if !(-999_999..=999_999).contains(&want) {
-            return Err(KernelError::Module(
-                "优先级请填 -999999 ~ 999999 之间的整数".into(),
-            ));
-        }
-        let gid = self.active_game().id;
-        let n = self.db.with_conn(|conn| {
-            let n = conn
-                .execute(
-                    "UPDATE mods_item SET priority=?1, updated_at=?2 WHERE id=?3 AND game_id=?4",
-                    params![want, now_millis(), id, gid],
-                )
-                .map_err(|e| KernelError::Db(e.to_string()))?;
-            Ok(n)
-        })?;
-        if n == 0 {
-            return Err(KernelError::Module("这个 MOD 不属于当前游戏".into()));
-        }
-        self.changed("priority");
-        // 顺序变了，modlist.txt 要跟着改
-        let sync = match self.sync_deploy("priority") {
-            Ok(v) => json!({ "synced": true, "detail": v }),
-            Err(e) => json!({ "synced": false, "error": e.to_string() }),
-        };
-        Ok(json!({ "id": id, "priority": want, "sync": sync }))
-    }
-
-    /// 拖动落点：把 id 插到 beforeId 之前（beforeId 为空表示放最后）。
-    ///
+    /// 只改展示顺序（`sort_order`），不参与部署胜负，也不触发同步部署。
     /// 有间隙就用中点（不打扰别人的数字）；没间隙才把落点之后的整体 +1 挪出空位。
     fn mod_move(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
         let before = opt_str(args, "beforeId").filter(|s| !s.is_empty());
         let gid = self.active_game().id;
-        let rows: Vec<(String, i64)> = self.db.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare("SELECT id, priority FROM mods_item WHERE game_id=?1 ORDER BY priority, name")
-                .map_err(|e| KernelError::Db(e.to_string()))?;
-            let rows = stmt
-                .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-                .map_err(|e| KernelError::Db(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| KernelError::Db(e.to_string()))?;
-            Ok(rows)
+        let newp = self.db.with_conn(|conn| {
+            let rows: Vec<(String, i64)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, sort_order FROM mods_item WHERE game_id=?1 ORDER BY sort_order, name",
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                rows
+            };
+            if !rows.iter().any(|(x, _)| x == &id) {
+                return Err(KernelError::Module("这个 MOD 不属于当前游戏".into()));
+            }
+            let rest: Vec<(String, i64)> = rows.into_iter().filter(|(x, _)| x != &id).collect();
+            let target = match before {
+                Some(b) => rest
+                    .iter()
+                    .position(|(x, _)| x == &b)
+                    .ok_or_else(|| KernelError::Module("目标位置不在当前游戏里".into()))?,
+                None => rest.len(),
+            };
+            let newp = Self::place_at(conn, gid, &id, &rest, target)?;
+            Ok(newp)
         })?;
-        let mut ids: Vec<String> = rows.iter().map(|(i, _)| i.clone()).collect();
-        let mut prio: std::collections::HashMap<String, i64> = rows.into_iter().collect();
-        if !prio.contains_key(&id) {
-            return Err(KernelError::Module("这个 MOD 不属于当前游戏".into()));
-        }
-        // 先摘出来
-        ids.retain(|x| x != &id);
-        let target = match before {
-            Some(b) => ids
-                .iter()
-                .position(|x| x == &b)
-                .ok_or_else(|| KernelError::Module("目标位置不在当前游戏里".into()))?,
-            None => ids.len(),
-        };
-        let prev = if target == 0 { None } else { Some(prio[&ids[target - 1]]) };
-        let next = ids.get(target).map(|x| prio[x]);
+        self.changed("move");
+        Ok(json!({ "id": id, "sortOrder": newp }))
+    }
+
+    /// 在有序行 `rest`（已去掉被移动的那条）的第 target 位插入 `id`，返回新的 sort_order。
+    fn place_at(
+        conn: &rusqlite::Connection,
+        gid: &str,
+        id: &str,
+        rest: &[(String, i64)],
+        target: usize,
+    ) -> Result<i64, KernelError> {
+        let target = target.min(rest.len());
+        let prev = if target == 0 { None } else { Some(rest[target - 1].1) };
+        let next = rest.get(target).map(|(_, o)| *o);
         let newp = match (prev, next) {
             (None, None) => 1,
             (None, Some(n)) => n - 1,
             (Some(p), None) => p + 1,
             (Some(p), Some(n)) if n - p > 1 => p + (n - p) / 2,
             (Some(p), Some(_)) => {
-                // 没间隙：把落点之后的都 +1，给插进来的腾一格
-                let tail: Vec<String> = ids[target..].to_vec();
-                self.db.with_conn(|conn| {
-                    conn.execute("BEGIN IMMEDIATE", [])
-                        .map_err(|e| KernelError::Db(e.to_string()))?;
-                    for mid in &tail {
-                        conn.execute(
-                            "UPDATE mods_item SET priority = priority + 1 WHERE id=?1 AND game_id=?2",
-                            params![mid, gid],
-                        )
-                        .map_err(|e| KernelError::Db(e.to_string()))?;
-                    }
-                    conn.execute("COMMIT", [])
-                        .map_err(|e| KernelError::Db(e.to_string()))?;
-                    Ok(())
-                })?;
-                for mid in &tail {
-                    *prio.get_mut(mid).unwrap() += 1;
+                for (mid, _) in rest.iter().skip(target) {
+                    conn.execute(
+                        "UPDATE mods_item SET sort_order = sort_order + 1 WHERE id=?1 AND game_id=?2",
+                        params![mid, gid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
                 }
                 p + 1
             }
         };
-        self.db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE mods_item SET priority=?1, updated_at=?2 WHERE id=?3 AND game_id=?4",
-                params![newp, now_millis(), id, gid],
-            )
-            .map_err(|e| KernelError::Db(e.to_string()))?;
-            Ok(())
-        })?;
-        self.changed("priority");
-        let sync = match self.sync_deploy("move") {
-            Ok(v) => json!({ "synced": true, "detail": v }),
-            Err(e) => json!({ "synced": false, "error": e.to_string() }),
-        };
-        Ok(json!({ "id": id, "priority": newp, "sync": sync }))
+        conn.execute(
+            "UPDATE mods_item SET sort_order=?1, updated_at=?2 WHERE id=?3 AND game_id=?4",
+            params![newp, now_millis(), id, gid],
+        )
+        .map_err(|e| KernelError::Db(e.to_string()))?;
+        Ok(newp)
     }
 
     // ---------------- 加载顺序（M4） ----------------
@@ -2398,10 +2543,10 @@ impl ModsHandle {
             let lower = rel.to_lowercase();
             if lower.starts_with(&archive_prefix) && lower.ends_with(".archive") {
                 let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
-                archives.push((name, w.priority));
+                archives.push((name, w.order));
             }
         }
-        // 优先级升序；同优先级按文件名，保证结果稳定可复现
+        // 按生效顺序（覆盖规则 + 名称基准）；同序按文件名，保证结果稳定可复现
         archives.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
 
         let target = Self::modlist_path(profile, game).expect("上面已确认存在");
@@ -2487,7 +2632,7 @@ impl ModsHandle {
             if lower.starts_with(&archive_prefix) && lower.ends_with(".archive") {
                 archives.push((
                     rel.rsplit('/').next().unwrap_or(rel).to_string(),
-                    w.priority,
+                    w.order,
                     w.mod_name.clone(),
                 ));
             }
@@ -2509,8 +2654,8 @@ impl ModsHandle {
         redmods.sort_by(|a, b| a.0.cmp(&b.0));
 
         Ok(json!({
-            "archives": archives.iter().map(|(name, pri, mod_name)| json!({
-                "file": name, "priority": pri, "mod": mod_name
+            "archives": archives.iter().map(|(name, ord, mod_name)| json!({
+                "file": name, "order": ord, "mod": mod_name
             })).collect::<Vec<_>>(),
             "redmods": redmods.iter().map(|(folder, mod_name)| json!({
                 "folder": folder, "mod": mod_name
@@ -2607,7 +2752,7 @@ impl ModsHandle {
         self.db
             .with_conn(|conn| {
                 let row: rusqlite::Result<String> = conn.query_row(
-                    "SELECT id FROM mods_item WHERE game_id=?1 AND empty=0 AND lower(name)=lower(?2)
+                    "SELECT id FROM mods_item WHERE game_id=?1 AND kind='mod' AND empty=0 AND lower(name)=lower(?2)
                      ORDER BY created_at DESC LIMIT 1",
                     params![gid, name],
                     |r| r.get(0),
@@ -2792,8 +2937,8 @@ impl ModsHandle {
             .map_err(|e| KernelError::Db(e.to_string()))?;
             // 只快照当前游戏的 MOD，免得别的游戏的条目混进来
             conn.execute(
-                "INSERT OR REPLACE INTO mods_profile_item (profile_id, mod_id, enabled, priority)
-                 SELECT ?1, id, enabled, priority FROM mods_item WHERE game_id = ?2",
+                "INSERT OR REPLACE INTO mods_profile_item (profile_id, mod_id, enabled, sort_order)
+                 SELECT ?1, id, enabled, sort_order FROM mods_item WHERE game_id = ?2 AND kind='mod'",
                 params![id, gid],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -2831,8 +2976,8 @@ impl ModsHandle {
                 .execute(
                     "UPDATE mods_item SET
                        enabled = COALESCE((SELECT enabled FROM mods_profile_item WHERE profile_id=?1 AND mod_id=mods_item.id), 0),
-                       priority = COALESCE((SELECT priority FROM mods_profile_item WHERE profile_id=?1 AND mod_id=mods_item.id), mods_item.priority)
-                     WHERE game_id = ?2
+                       sort_order = COALESCE((SELECT sort_order FROM mods_profile_item WHERE profile_id=?1 AND mod_id=mods_item.id), mods_item.sort_order)
+                     WHERE game_id = ?2 AND kind='mod'
                        AND EXISTS (SELECT 1 FROM mods_profile_item WHERE profile_id=?1 AND mod_id=mods_item.id)",
                     params![id, gid],
                 )
@@ -2869,10 +3014,10 @@ impl ModsHandle {
                     "SELECT t.id, t.name, t.color,
                             (SELECT COUNT(*) FROM mods_item_tag it
                                JOIN mods_item m ON m.id = it.mod_id
-                              WHERE it.tag_id = t.id AND m.game_id = ?1) AS n,
+                              WHERE it.tag_id = t.id AND m.game_id = ?1 AND m.kind = 'mod') AS n,
                             (SELECT COUNT(*) FROM mods_item_tag it
                                JOIN mods_item m ON m.id = it.mod_id
-                              WHERE it.tag_id = t.id AND m.game_id = ?1 AND m.enabled = 1) AS on_n
+                              WHERE it.tag_id = t.id AND m.game_id = ?1 AND m.enabled = 1 AND m.kind = 'mod') AS on_n
                      FROM mods_tag t WHERE t.game_id = ?1 ORDER BY t.sort, t.name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -2993,6 +3138,56 @@ impl ModsHandle {
         Ok(json!({ "id": id, "count": tags.len() }))
     }
 
+    /// 覆盖某个 MOD 组的成员（整体替换）：组管理弹窗里勾选多个 MOD 后一次保存
+    fn tag_set_members(&self, args: &Value) -> Result<Value, KernelError> {
+        let tag = opt_str(args, "tagId")
+            .or_else(|| opt_str(args, "id"))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| KernelError::Module("missing tagId".into()))?;
+        let gid = self.active_game().id;
+        let ids: Vec<String> = args
+            .get("modIds")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        let exists: i64 = self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM mods_tag WHERE id=?1 AND game_id=?2",
+                params![tag, gid],
+                |r| r.get(0),
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))
+        })?;
+        if exists == 0 {
+            return Err(KernelError::Module("这个 MOD 组不属于当前游戏".into()));
+        }
+        let n = self.db.with_conn(|conn| {
+            conn.execute("BEGIN IMMEDIATE", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM mods_item_tag WHERE tag_id=?1
+                   AND mod_id IN (SELECT id FROM mods_item WHERE game_id=?2)",
+                params![tag, gid],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mut n = 0usize;
+            for id in &ids {
+                n += conn
+                    .execute(
+                        "INSERT OR IGNORE INTO mods_item_tag (mod_id, tag_id)
+                         SELECT id, ?1 FROM mods_item WHERE id=?2 AND game_id=?3 AND kind='mod'",
+                        params![tag, id, gid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            conn.execute("COMMIT", [])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(n)
+        })?;
+        self.changed("tag");
+        Ok(json!({ "tagId": tag, "count": n }))
+    }
+
     /// 停用/启用一个 MOD 组 = 把组员各自设成停用/启用。
     ///
     /// 组**没有自己的开关**：界面上的"组开关"是按成员状态推算出来的
@@ -3026,15 +3221,12 @@ impl ModsHandle {
 
     // ---------------- 两两覆盖规则 ----------------
 
-    /// 拓扑排序（纯计算）：把 priority 顺序作为基准，再叠加两两覆盖规则。
+    /// 拓扑排序（纯计算）：MOD 名（字典序，忽略大小写）作为基准，再叠加两两覆盖规则。
     ///
     /// 规则边的方向是 winner → loser（winner 先出队 = 先加载 = 赢）。
     /// 返回 (顺序, 是否有环)。有环时调用方应拒绝写入。
-    fn topo_order(
-        mods: &[(String, i64, String)],
-        edges: &[(String, String)],
-    ) -> (Vec<String>, bool) {
-        let base: Vec<String> = mods.iter().map(|(id, _, _)| id.clone()).collect();
+    fn topo_order(mods: &[(String, String)], edges: &[(String, String)]) -> (Vec<String>, bool) {
+        let base: Vec<String> = mods.iter().map(|(id, _)| id.clone()).collect();
         if edges.is_empty() {
             return (base, false);
         }
@@ -3049,9 +3241,9 @@ impl ModsHandle {
             adj.entry(w).or_default().push(l);
             *indeg.get_mut(l).unwrap() += 1;
         }
-        let rank: std::collections::HashMap<&str, (i64, &str)> = mods
+        let rank: std::collections::HashMap<&str, (String, &str)> = mods
             .iter()
-            .map(|(id, p, n)| (id.as_str(), (*p, n.as_str())))
+            .map(|(id, name)| (id.as_str(), (name.to_lowercase(), id.as_str())))
             .collect();
 
         let mut ready: Vec<&str> = indeg
@@ -3061,7 +3253,11 @@ impl ModsHandle {
             .collect();
         let mut out: Vec<String> = Vec::with_capacity(base.len());
         while !ready.is_empty() {
-            ready.sort_by_key(|id| rank.get(id).copied().unwrap_or((i64::MAX, "")));
+            ready.sort_by(|a, b| {
+                let ka = rank.get(*a).cloned().unwrap_or((String::new(), a));
+                let kb = rank.get(*b).cloned().unwrap_or((String::new(), b));
+                ka.cmp(&kb)
+            });
             let cur = ready.remove(0);
             out.push(cur.to_string());
             if let Some(nexts) = adj.get(cur) {
@@ -3083,21 +3279,17 @@ impl ModsHandle {
         }
     }
 
-    /// 当前生效顺序（priority + 覆盖规则）
+    /// 当前生效顺序（MOD 名基准 + 覆盖规则；与列表展示顺序无关）
     fn effective_order(&self) -> Result<(Vec<String>, bool), KernelError> {
         let gid = self.active_game().id;
         let (mods, edges) = self.db.with_conn(|conn| {
             let mut stmt = conn
-                .prepare("SELECT id, priority, name FROM mods_item WHERE game_id=?1 ORDER BY priority, name")
+                .prepare(
+                    "SELECT id, name FROM mods_item WHERE game_id=?1 AND kind='mod' ORDER BY lower(name), id",
+                )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let mods = stmt
-                .query_map([gid], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
+                .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .map_err(|e| KernelError::Db(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -3124,7 +3316,7 @@ impl ModsHandle {
                 .prepare(
                     // 字段从"我（?1）"的视角命名，避免读反：
                     // covers_me = 对面覆盖我；i_cover = 我覆盖对面
-                    "SELECT m.id, m.name, m.priority,
+                    "SELECT m.id, m.name,
                             EXISTS(SELECT 1 FROM mods_override o
                                     WHERE o.game_id=?2 AND o.winner_id=m.id AND o.loser_id=?1) AS covers_me,
                             EXISTS(SELECT 1 FROM mods_override o
@@ -3132,8 +3324,8 @@ impl ModsHandle {
                             (SELECT COUNT(*) FROM mods_file f1
                                JOIN mods_file f2 ON f2.rel_path = f1.rel_path AND f2.mod_id = m.id
                               WHERE f1.mod_id = ?1) AS shared
-                     FROM mods_item m WHERE m.game_id=?2 AND m.id<>?1
-                     ORDER BY m.priority, m.name",
+                     FROM mods_item m WHERE m.game_id=?2 AND m.kind='mod' AND m.id<>?1
+                     ORDER BY lower(m.name), m.id",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
@@ -3141,11 +3333,10 @@ impl ModsHandle {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "name": r.get::<_, String>(1)?,
-                        "priority": r.get::<_, i64>(2)?,
-                        "coversMe": r.get::<_, i64>(3)? == 1,
-                        "iCover": r.get::<_, i64>(4)? == 1,
+                        "coversMe": r.get::<_, i64>(2)? == 1,
+                        "iCover": r.get::<_, i64>(3)? == 1,
                         // 两个 MOD 有多少个同路径文件（真正会互相覆盖的就是这些）
-                        "sharedFiles": r.get::<_, i64>(5)?,
+                        "sharedFiles": r.get::<_, i64>(4)?,
                     }))
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?
@@ -3177,16 +3368,10 @@ impl ModsHandle {
                 .map_err(|e| KernelError::Db(e.to_string()))?;
 
             let mut stmt = conn
-                .prepare("SELECT id, priority, name FROM mods_item WHERE game_id=?1")
+                .prepare("SELECT id, name FROM mods_item WHERE game_id=?1 AND kind='mod'")
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let mods = stmt
-                .query_map([gid], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
+                .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .map_err(|e| KernelError::Db(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -3381,19 +3566,23 @@ impl ModsHandle {
         let staging_str = staging.to_string_lossy().to_string();
         let gid_install = self.active_game().id;
         self.db.with_conn(|conn| {
-            let priority: i64 = conn
-                .query_row("SELECT COALESCE(MAX(priority), 0) + 1 FROM mods_item", [], |r| r.get(0))
+            let order: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM mods_item WHERE game_id=?1",
+                    [gid_install],
+                    |r| r.get(0),
+                )
                 .unwrap_or(1);
             conn.execute(
-                "INSERT INTO mods_item (id, name, category_id, empty, priority, install_kind,
+                "INSERT INTO mods_item (id, name, category_id, empty, sort_order, install_kind,
                     staging_dir, file_count, bytes, created_at, updated_at, game_id,
-                    nexus_game, nexus_mod_id, nexus_file_id)
-                 VALUES (?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13)",
+                    nexus_game, nexus_mod_id, nexus_file_id, kind)
+                 VALUES (?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,'mod')",
                 params![
                     id,
                     name,
                     category,
-                    priority,
+                    order,
                     install_kind,
                     staging_str,
                     extracted.len() as i64,
@@ -3432,10 +3621,10 @@ impl ModsHandle {
             let mut stmt = conn
                 .prepare(
                     // 生效只看成员自己的 enabled：停用组 = 把组员逐个设成 0，不是另一层闸门
-                    "SELECT f.rel_path, f.content_hash, f.size, m.id, m.name, m.priority, m.staging_dir
+                    "SELECT f.rel_path, f.content_hash, f.size, m.id, m.name, m.staging_dir
                      FROM mods_file f JOIN mods_item m ON m.id = f.mod_id
-                     WHERE m.enabled = 1 AND m.game_id = ?1
-                     ORDER BY m.priority, f.rel_path",
+                     WHERE m.enabled = 1 AND m.game_id = ?1 AND m.kind = 'mod'
+                     ORDER BY f.rel_path, m.id",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
@@ -3446,8 +3635,7 @@ impl ModsHandle {
                         r.get::<_, i64>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(5)?.unwrap_or_default(),
                     ))
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?
@@ -3459,30 +3647,28 @@ impl ModsHandle {
         let mut plan = engine::Plan {
             targets: BTreeMap::new(),
         };
-        for (rel, hash, size, mod_id, mod_name, priority, staging) in rows {
+        // 生效顺序：列表排序不参与；基准按 MOD 名（字典序、忽略大小写）+ 覆盖规则。
+        let (order, _cyclic) = self.effective_order()?;
+        let rank: std::collections::HashMap<&str, i64> =
+            order.iter().enumerate().map(|(i, id)| (id.as_str(), i as i64)).collect();
+        for (rel, hash, size, mod_id, mod_name, staging) in rows {
             let src = if staging.is_empty() {
                 mods_dir.join("mods").join(&mod_id).join(&rel)
             } else {
                 PathBuf::from(staging).join(&rel)
             };
+            let ord = rank.get(mod_id.as_str()).copied().unwrap_or(i64::MAX);
             plan.targets.entry(rel).or_default().push(engine::Candidate {
                 mod_id,
                 mod_name,
-                priority,
+                order: ord,
                 src,
                 size: size as u64,
                 hash,
             });
         }
-        // 胜者由「生效顺序」决定：priority 是基准，两两覆盖规则叠加在其上
-        let (order, _cyclic) = self.effective_order()?;
-        let rank: std::collections::HashMap<&str, usize> =
-            order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
         for cands in plan.targets.values_mut() {
-            cands.sort_by_key(|c| {
-                let r = rank.get(c.mod_id.as_str()).copied().unwrap_or(usize::MAX);
-                (r, c.priority)
-            });
+            cands.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.mod_id.cmp(&b.mod_id)));
         }
         Ok(plan)
     }
@@ -3924,7 +4110,7 @@ impl ModsHandle {
                     "rel": rel,
                     "byRule": by_rule,
                     "chain": cands.iter().map(|c| json!({
-                        "modId": c.mod_id, "name": c.mod_name, "priority": c.priority
+                        "modId": c.mod_id, "name": c.mod_name, "order": c.order
                     })).collect::<Vec<_>>(),
                 })
             })
@@ -4047,9 +4233,19 @@ impl ModsHandle {
                 "这个 MOD 装了文件，得走「卸载」流程（M2 提供），不能直接删".into(),
             ));
         }
+        let gid = self.active_game().id;
         self.db.with_conn(|conn| {
             conn.execute("DELETE FROM mods_file WHERE mod_id=?1", params![id])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_item_tag WHERE mod_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute("DELETE FROM mods_require WHERE mod_id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM mods_override WHERE game_id=?1 AND (winner_id=?2 OR loser_id=?2)",
+                params![gid, id],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
             conn.execute("DELETE FROM mods_item WHERE id=?1", params![id])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(())
@@ -4195,6 +4391,10 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.mod_set_tags(&args)
             }),
+            wrap("tag_set_members", {
+                let h = self.handle.clone();
+                move |args| h.tag_set_members(&args)
+            }),
             wrap("mod_bulk_set_enabled", {
                 let h = self.handle.clone();
                 move |args| h.mod_bulk_set_enabled(&args)
@@ -4243,6 +4443,10 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |_| h.nexus_check_updates()
             }),
+            wrap("nexus_requirements", {
+                let h = self.handle.clone();
+                move |args| h.nexus_requirements(&args)
+            }),
             wrap("mod_thumbnails", {
                 let h = self.handle.clone();
                 move |args| h.mod_thumbnails(&args)
@@ -4279,6 +4483,10 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.mod_create_empty(&args)
             }),
+            wrap("divider_add", {
+                let h = self.handle.clone();
+                move |args| h.divider_add(&args)
+            }),
             wrap("mods_rescan", {
                 let h = self.handle.clone();
                 move |args| h.mods_rescan(&args)
@@ -4310,10 +4518,6 @@ impl DomainModule for ModsModule {
             wrap("mod_move", {
                 let h = self.handle.clone();
                 move |args| h.mod_move(&args)
-            }),
-            wrap("mod_set_priority", {
-                let h = self.handle.clone();
-                move |args| h.mod_set_priority(&args)
             }),
             wrap("mod_remove", {
                 let h = self.handle.clone();
@@ -4426,13 +4630,13 @@ mod tests {
         let list = call(&db, &reg, "mod_list", json!({})).unwrap();
         let items = list["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0]["priority"], 1, "先建的优先级更高（靠前）");
-        assert_eq!(items[1]["priority"], 2);
+        assert_eq!(items[0]["sortOrder"], 1, "先建的排在列表前面");
+        assert_eq!(items[1]["sortOrder"], 2);
         assert_eq!(items[0]["empty"], true);
+        assert_eq!(items[0]["kind"], "mod");
 
-        // 重排：把 B 提前
-        // B 优先级更小 → 先加载 → 赢
-        call(&db, &reg, "mod_set_priority", json!({ "id": idb, "priority": 0 })).unwrap();
+        // 重排：拖动只是列表展示顺序，把 B 移到 A 前面
+        call(&db, &reg, "mod_move", json!({ "id": idb, "beforeId": ida })).unwrap();
         let list = call(&db, &reg, "mod_list", json!({})).unwrap();
         assert_eq!(list["items"][0]["name"], "占位 B");
 
@@ -4588,7 +4792,7 @@ mod tests {
         assert_eq!(a["files"], 3);
         assert_eq!(b["files"], 1);
 
-        // 部署：A 的 priority 更小（先装）→ A 赢 shared.reds
+        // 部署：没有覆盖规则时按 MOD 名（字典序）兜底，A 在 B 前 → A 赢 shared.reds
         let dep = call(&db, &reg, "deploy", json!({})).unwrap();
         assert_eq!(dep["failed"], 0);
         assert!(dep["conflicts"].as_u64().unwrap() >= 1, "应报出路径级冲突");
@@ -4757,8 +4961,8 @@ mod tests {
             .unwrap();
         call(&db, &reg, "install_zip", json!({ "path": b.to_string_lossy(), "name": "B" })).unwrap();
 
-        // 把 B 提到最前（优先级 1）
-        let ib = db
+        let ia_id = ia["id"].as_str().unwrap().to_string();
+        let ib_id = db
             .with_conn(|conn| {
                 let id: String = conn
                     .query_row("SELECT id FROM mods_item WHERE name='B'", [], |r| r.get(0))
@@ -4766,16 +4970,23 @@ mod tests {
                 Ok(id)
             })
             .unwrap();
-        let _ia_id = ia["id"].as_str().unwrap().to_string();
-        call(&db, &reg, "mod_set_priority", json!({ "id": ib, "priority": 0 })).unwrap();
 
+        // 默认基准是 MOD 名（A < B）→ aaa 在 bbb 前面
         let dep = call(&db, &reg, "deploy", json!({})).unwrap();
         assert_eq!(dep["loadOrder"]["written"], true);
         assert_eq!(dep["loadOrder"]["count"], 2);
-
         let txt = std::fs::read_to_string(game.join("archive/pc/mod/modlist.txt")).unwrap();
         let lines: Vec<&str> = txt.lines().collect();
-        assert_eq!(lines[0], "bbb.archive", "优先级高的排在前面（先加载=胜）");
+        assert_eq!(lines[0], "aaa.archive");
+        assert_eq!(lines[1], "bbb.archive");
+
+        // 用覆盖规则让 B 覆盖 A → 生效顺序反过来，modlist 也跟着换
+        call(&db, &reg, "override_set", json!({ "id": ib_id, "loserIds": [ia_id] })).unwrap();
+        let dep = call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(dep["loadOrder"]["written"], true);
+        let txt = std::fs::read_to_string(game.join("archive/pc/mod/modlist.txt")).unwrap();
+        let lines: Vec<&str> = txt.lines().collect();
+        assert_eq!(lines[0], "bbb.archive", "B 覆盖 A → B 排前面（先加载=胜）");
         assert_eq!(lines[1], "aaa.archive");
 
         // 清部署 → 用户原来那份要回来
@@ -5069,15 +5280,15 @@ mod tests {
         let p = call(&db, &reg, "profile_save", json!({ "name": "画质档" })).unwrap();
         let pid = p["id"].as_str().unwrap().to_string();
 
-        // 改状态：停用 A、把 B 提前
+        // 改状态：停用 A、把 B 在列表里移到 A 前面
         call(&db, &reg, "mod_set_enabled", json!({ "id": ia, "enabled": false })).unwrap();
-        call(&db, &reg, "mod_set_priority", json!({ "id": ib, "priority": 0 })).unwrap();
+        call(&db, &reg, "mod_move", json!({ "id": ib, "beforeId": ia })).unwrap();
 
         // 应用 Profile → 回到「都启用、A 在前」
         call(&db, &reg, "profile_apply", json!({ "id": pid })).unwrap();
         let list = call(&db, &reg, "mod_list", json!({})).unwrap();
         let items = list["items"].as_array().unwrap();
-        assert_eq!(items[0]["name"], "A", "Profile 应恢复优先级顺序");
+        assert_eq!(items[0]["name"], "A", "Profile 应恢复列表顺序");
         assert_eq!(items[0]["enabled"], true);
 
         let pl = call(&db, &reg, "profile_list", json!({})).unwrap();
@@ -5499,50 +5710,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 优先级是**任意整数**（不是第几位）：重复值按名字排，允许负数
+    /// 列表顺序只是展示顺序：改列表顺序不影响部署胜负；冲突由覆盖规则控制
     #[test]
-    fn priority_accepts_arbitrary_numbers() {
-        let (db, reg, _game, base) = setup_with_game("prio");
-        let mut ids = Vec::new();
-        for name in ["A", "B", "C"] {
-            let m = call(&db, &reg, "mod_create_empty", json!({ "name": name })).unwrap();
-            ids.push(m["id"].as_str().unwrap().to_string());
-        }
-        let names = |db: &Arc<KernelDb>, reg: &ModuleRegistry| -> Vec<(String, i64)> {
-            call(db, reg, "mod_list", json!({})).unwrap()["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|i| {
-                    (
-                        i["name"].as_str().unwrap().to_string(),
-                        i["priority"].as_i64().unwrap(),
-                    )
-                })
-                .collect()
-        };
+    fn list_order_is_display_only_and_override_controls_winner() {
+        let (db, reg, game, base) = setup_with_game("order-only");
+        let a = base.join("a.zip");
+        make_zip(&a, &[("r6/scripts/shared.reds", b"FROM-A")]);
+        let b = base.join("b.zip");
+        make_zip(&b, &[("r6/scripts/shared.reds", b"FROM-B")]);
+        let ia = call(&db, &reg, "install_zip", json!({ "path": a.to_string_lossy(), "name": "A" }))
+            .unwrap();
+        let ib = call(&db, &reg, "install_zip", json!({ "path": b.to_string_lossy(), "name": "B" }))
+            .unwrap();
+        let ida = ia["id"].as_str().unwrap().to_string();
+        let idb = ib["id"].as_str().unwrap().to_string();
 
-        // 给 C 一个 -10：它跑到最前面，其它人的数字不变
-        call(&db, &reg, "mod_set_priority", json!({ "id": ids[2], "priority": -10 })).unwrap();
-        let n = names(&db, &reg);
-        assert_eq!(n[0], ("C".to_string(), -10));
-        assert!(n.iter().any(|(name, p)| name == "A" && *p == 1), "别人的数字不该被重写");
+        // 没有规则：按 MOD 名字典序兜底，A 赢
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
+            "FROM-A"
+        );
 
-        // 给 B 一个很大的数：排最后，中间留出空位
-        call(&db, &reg, "mod_set_priority", json!({ "id": ids[1], "priority": 1000 })).unwrap();
-        assert_eq!(names(&db, &reg).last().unwrap(), &("B".to_string(), 1000));
+        // 把 B 拖到列表最前：只是排序，不改变胜负
+        call(&db, &reg, "mod_move", json!({ "id": idb, "beforeId": ida })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert_eq!(list["items"][0]["name"], "B");
+        call(&db, &reg, "deploy", json!({})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
+            "FROM-A",
+            "列表排序不能决定覆盖胜负"
+        );
 
-        // 重复值：按名字排（A 和 C 都设成 5）
-        call(&db, &reg, "mod_set_priority", json!({ "id": ids[0], "priority": 5 })).unwrap();
-        call(&db, &reg, "mod_set_priority", json!({ "id": ids[2], "priority": 5 })).unwrap();
-        let n = names(&db, &reg);
-        assert_eq!(n[0], ("A".to_string(), 5));
-        assert_eq!(n[1], ("C".to_string(), 5));
+        // 用覆盖规则让 B 覆盖 A → 部署后 B 赢，冲突标记 byRule
+        call(&db, &reg, "override_set", json!({ "id": idb, "loserIds": [ida] })).unwrap();
+        let c = call(&db, &reg, "conflicts", json!({})).unwrap();
+        assert_eq!(c["pathLevel"]["items"][0]["byRule"], true, "{c}");
+        assert_eq!(
+            std::fs::read_to_string(game.join("r6/scripts/shared.reds")).unwrap(),
+            "FROM-B"
+        );
 
-        // 越界要拒绝（不是静默夹住）
-        let err = call(&db, &reg, "mod_set_priority", json!({ "id": ids[0], "priority": 10_000_000 }))
+        // 旧命令已移除：不再接受按数字设优先级
+        let err = call(&db, &reg, "mod_set_priority", json!({ "id": ida, "priority": 0 }))
             .unwrap_err();
-        assert!(err.to_string().contains("999999"), "{err}");
+        assert!(err.to_string().contains("unknown command") || !err.to_string().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 分割线：新增（可带标题与插入位置）、改名、删除；不进统计/不可启用，列表按 sort_order 混排
+    #[test]
+    fn divider_add_rename_remove() {
+        let (db, reg, _game, base) = setup_with_game("divider");
+        let a = call(&db, &reg, "mod_create_empty", json!({ "name": "A" })).unwrap();
+        let ida = a["id"].as_str().unwrap().to_string();
+        let d = call(&db, &reg, "divider_add", json!({ "title": "美术前置", "afterId": ida })).unwrap();
+        let idd = d["id"].as_str().unwrap().to_string();
+        let b = call(&db, &reg, "mod_create_empty", json!({ "name": "B" })).unwrap();
+        let _idb = b["id"].as_str().unwrap().to_string();
+
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let names: Vec<&str> = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["A", "美术前置", "B"], "分割线插在 afterId 后面");
+        let row = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == idd.as_str())
+            .unwrap();
+        assert_eq!(row["kind"], "divider");
+        assert_eq!(row["enabled"], false);
+        // 统计不算分割线
+        let st = call(&db, &reg, "status", json!({})).unwrap();
+        assert_eq!(st["counts"]["mods"], 2, "{st}");
+        // 分割线不能启用
+        let e = call(&db, &reg, "mod_set_enabled", json!({ "id": idd, "enabled": true })).unwrap_err();
+        assert!(e.to_string().contains("分割线"), "{e}");
+        // 改名再删
+        call(&db, &reg, "mod_update", json!({ "id": idd, "name": "前置框架" })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert!(list["items"].as_array().unwrap().iter().any(|i| i["name"] == "前置框架"));
+        // 扫描磁盘不该把分割线当成「失效记录」
+        let scan = call(&db, &reg, "mods_rescan", json!({})).unwrap();
+        assert_eq!(scan["missing"].as_array().unwrap().len(), 0, "{scan}");
+        assert_eq!(scan["orphans"].as_array().unwrap().len(), 0, "{scan}");
+        call(&db, &reg, "mod_remove", json!({ "id": idd })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert_eq!(list["items"].as_array().unwrap().len(), 2);
+        // 空标题拒绝
+        assert!(call(&db, &reg, "divider_add", json!({ "title": "  " })).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// MOD 组按成员整体覆盖（组管理弹窗勾选多个后一次保存）
+    #[test]
+    fn tag_set_members_replaces_membership() {
+        let (db, reg, _game, base) = setup_with_game("tagmem");
+        let a = call(&db, &reg, "mod_create_empty", json!({ "name": "A" })).unwrap();
+        let b = call(&db, &reg, "mod_create_empty", json!({ "name": "B" })).unwrap();
+        let c = call(&db, &reg, "mod_create_empty", json!({ "name": "C" })).unwrap();
+        let (ia, ib, ic) = (
+            a["id"].as_str().unwrap().to_string(),
+            b["id"].as_str().unwrap().to_string(),
+            c["id"].as_str().unwrap().to_string(),
+        );
+        let g = call(&db, &reg, "tag_save", json!({ "name": "画质" })).unwrap();
+        let gid = g["id"].as_str().unwrap().to_string();
+        let r = call(&db, &reg, "tag_set_members", json!({ "tagId": gid, "modIds": [ia, ib] })).unwrap();
+        assert_eq!(r["count"], 2);
+        let tags = call(&db, &reg, "tag_list", json!({})).unwrap();
+        assert_eq!(tags["items"][0]["count"], 2);
+        // 再保存一次：只留 C，A/B 移出
+        call(&db, &reg, "tag_set_members", json!({ "tagId": gid, "modIds": [ic] })).unwrap();
+        let tags = call(&db, &reg, "tag_list", json!({})).unwrap();
+        assert_eq!(tags["items"][0]["count"], 1);
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let get = |id: &str| {
+            list["items"].as_array().unwrap().iter().find(|i| i["id"] == id).unwrap().clone()
+        };
+        assert_eq!(get(&ia)["tags"].as_array().unwrap().len(), 0);
+        assert_eq!(get(&ic)["tags"].as_array().unwrap().len(), 1);
+        // 不存在的组报错
+        assert!(call(&db, &reg, "tag_set_members", json!({ "tagId": "nope", "modIds": [] })).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -5570,12 +5867,21 @@ mod tests {
                 .unwrap()
                 .iter()
                 .find(|i| i["name"] == name)
-                .unwrap()["priority"]
+                .unwrap()["sortOrder"]
                 .as_i64()
                 .unwrap()
         };
-        let set = |d: &Arc<KernelDb>, r: &ModuleRegistry, id: &str, p: i64| {
-            call(d, r, "mod_set_priority", json!({ "id": id, "priority": p })).unwrap();
+        // 直接写 sort_order 制造不同的初始间距（模拟历史数据/多次拖动）
+        let set = |d: &Arc<KernelDb>, _r: &ModuleRegistry, id: &str, p: i64| {
+            d.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE mods_item SET sort_order=?1 WHERE id=?2",
+                    params![p, id],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
         };
 
         // ① 有间隙 → 中点，别人的数字不动
@@ -6029,7 +6335,8 @@ mod tests {
         call(&db, &reg, "mod_update", json!({
             "id": ids[0], "version": "1.2.3", "author": "作者A", "notes": "备注", "sourceUrl": "https://x"
         })).unwrap();
-        call(&db, &reg, "mod_set_priority", json!({ "id": ids[0], "priority": 42 })).unwrap();
+        // 把 B 移到列表最前，记下这个非默认顺序
+        call(&db, &reg, "mod_move", json!({ "id": ids[1], "beforeId": ids[0] })).unwrap();
         call(&db, &reg, "mod_set_enabled", json!({ "id": ids[1], "enabled": false })).unwrap();
         let cat = call(&db, &reg, "category_save", json!({ "name": "视觉" })).unwrap();
         call(&db, &reg, "mod_bulk_set_category", json!({
@@ -6046,9 +6353,11 @@ mod tests {
         let file = base.join("manifest.json");
         std::fs::write(&file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
 
-        // 改乱：清元数据、优先级，并把分类/组/规则都删掉（模拟换机器后重建）
+        // 改乱：清元数据、把顺序挪回默认，并把分类/组/规则都删掉（模拟换机器后重建）
         call(&db, &reg, "mod_update", json!({ "id": ids[0], "version": "", "author": "" })).unwrap();
-        call(&db, &reg, "mod_set_priority", json!({ "id": ids[0], "priority": 1 })).unwrap();
+        call(&db, &reg, "mod_move", json!({ "id": ids[1], "beforeId": "" })).unwrap();
+        let list0 = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert_eq!(list0["items"][0]["name"], "A", "改乱后默认 A 在前");
         call(&db, &reg, "category_remove", json!({ "id": cat["id"] })).unwrap();
         call(&db, &reg, "tag_remove", json!({ "id": g["id"] })).unwrap();
         call(&db, &reg, "override_set", json!({ "id": ids[0], "loserIds": [] })).unwrap();
@@ -6061,10 +6370,10 @@ mod tests {
         assert_eq!(r["overrides"], 1);
 
         let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert_eq!(list["items"][0]["name"], "B", "导入应恢复列表顺序（B 在前）");
         let a = list["items"].as_array().unwrap().iter().find(|i| i["id"] == ids[0].as_str()).unwrap();
         assert_eq!(a["version"], "1.2.3");
         assert_eq!(a["author"], "作者A");
-        assert_eq!(a["priority"], 42);
         assert_eq!(a["overrideOut"], 1, "覆盖规则要回来");
         let cat_name = {
             let list = call(&db, &reg, "category_list", json!({})).unwrap();
@@ -6105,26 +6414,17 @@ mod tests {
             ids.push(m["id"].as_str().unwrap().to_string());
         }
         let (a, b) = (ids[0].clone(), ids[1].clone());
-        call(&db, &reg, "mod_set_priority", json!({ "id": a, "priority": 5 })).unwrap();
-        // 记下部署前的真实值（B 的优先级由安装顺序决定，别写死）
-        let pre = call(&db, &reg, "mod_list", json!({})).unwrap();
-        let b_prio = pre["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|i| i["id"] == b.as_str())
-            .unwrap()["priority"]
-            .as_i64()
-            .unwrap();
+        // 初始顺序：把 B 移到最前（快照里要能恢复这个顺序）
+        call(&db, &reg, "mod_move", json!({ "id": b, "beforeId": a })).unwrap();
         call(&db, &reg, "deploy", json!({})).unwrap();
         let first = call(&db, &reg, "deploy_history", json!({})).unwrap();
         let first_id = first["items"][0]["id"].as_i64().unwrap();
         assert_eq!(first["items"][0]["enabled"], 2, "{first}");
         assert_eq!(first["items"][0]["rollbackable"], true);
 
-        // 改乱：停用 A、改 B 优先级、再部署
+        // 改乱：停用 A、把 A 移到 B 前面、再部署
         call(&db, &reg, "mod_set_enabled", json!({ "id": a, "enabled": false })).unwrap();
-        call(&db, &reg, "mod_set_priority", json!({ "id": b, "priority": 99 })).unwrap();
+        call(&db, &reg, "mod_move", json!({ "id": a, "beforeId": b })).unwrap();
         call(&db, &reg, "deploy", json!({})).unwrap();
         assert!(!game.join("r6/scripts/A.reds").exists());
 
@@ -6144,8 +6444,7 @@ mod tests {
                 .clone()
         };
         assert_eq!(by(&a)["enabled"], true, "A 应恢复启用");
-        assert_eq!(by(&a)["priority"], 5, "优先级要回到快照值");
-        assert_eq!(by(&b)["priority"], b_prio, "B 也要回到快照值");
+        assert_eq!(list["items"][0]["name"], "B", "列表顺序要回到快照值（B 在前）");
         assert!(game.join("r6/scripts/A.reds").exists(), "回滚后文件要重新落盘");
 
         // 不存在的记录要报错
@@ -6411,6 +6710,134 @@ mod tests {
         );
         assert_eq!(nexus_source_of("", None, "", "cyberpunk2077"), None);
         assert_eq!(cache_slug("../cyberpunk 2077"), "___cyberpunk_2077");
+    }
+
+    /// N 网依赖列表：GraphQL v2 两步查询（game → requirements），标出已在库/已启用，并带出 DLC/外链
+    #[test]
+    fn nexus_requirements_reads_graphql_and_marks_library() {
+        use std::io::{BufRead, BufReader, Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let (db, reg, _game, base) = setup_with_game("nxreq");
+        let data_dir = base.join("data");
+        let z = base.join("cet.zip");
+        make_zip(&z, &[("r6/scripts/cet.reds", b"C")]);
+        call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({
+                "path": z.to_string_lossy(), "name": "Cyber Engine Tweaks",
+                "nexus": { "game": "cyberpunk2077", "modId": 107, "fileId": 1 }
+            }),
+        )
+        .unwrap();
+        let z2 = base.join("main.zip");
+        make_zip(&z2, &[("r6/scripts/main.reds", b"M")]);
+        let main = call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({
+                "path": z2.to_string_lossy(), "name": "Main Mod",
+                "nexus": { "game": "cyberpunk2077", "modId": 41666, "fileId": 2 }
+            }),
+        )
+        .unwrap();
+        let mid = main["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8_lossy(&body);
+                let resp = if body.contains("game(domainName") {
+                    r#"{"data":{"game":{"id":"3333","name":"Cyberpunk 2077"}}}"#.to_string()
+                } else {
+                    json!({
+                        "data": { "mod": {
+                            "name": "Main Mod",
+                            "modRequirements": {
+                                "nexusRequirements": { "totalCount": 3, "nodes": [
+                                    { "modId": "107", "gameId": "3333", "modName": "Cyber Engine Tweaks", "url": "", "externalRequirement": false, "notes": "" },
+                                    { "modId": "999", "gameId": "3333", "modName": "Missing Dep", "url": "", "externalRequirement": false, "notes": "需要它" },
+                                    { "modId": null, "gameId": "0", "modName": "外部工具", "url": "https://example.com/tool", "externalRequirement": true, "notes": "" }
+                                ]},
+                                "dlcRequirements": [
+                                    { "gameExpansion": { "name": "Phantom Liberty" }, "notes": "资料片" }
+                                ]
+                            }
+                        }}
+                    })
+                    .to_string()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.flush().unwrap();
+            }
+        });
+
+        let handle = ModsHandle {
+            db: db.clone(),
+            bus: Arc::new(EventBus::new()),
+            data_dir,
+            deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
+        };
+        let out = handle
+            .nexus_requirements_with(&json!({ "id": mid }), &api)
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(out["game"], "cyberpunk2077");
+        assert_eq!(out["modId"], 41666);
+        assert_eq!(out["modName"], "Main Mod");
+        let items = out["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4, "3 个 N 网节点 + 1 个 DLC：{out}");
+        assert_eq!(items[0]["name"], "Cyber Engine Tweaks");
+        assert_eq!(items[0]["kind"], "mod");
+        assert_eq!(items[0]["inLibrary"], true, "库里已有 CET 且按 modId 匹配");
+        assert_eq!(items[0]["enabled"], true);
+        assert_eq!(items[0]["url"], "https://www.nexusmods.com/cyberpunk2077/mods/107");
+        assert_eq!(items[1]["name"], "Missing Dep");
+        assert_eq!(items[1]["inLibrary"], false);
+        assert_eq!(items[1]["notes"], "需要它");
+        assert_eq!(items[2]["kind"], "external");
+        assert_eq!(items[2]["modId"], Value::Null, "站外依赖没有 N 网 modId");
+        assert_eq!(items[2]["url"], "https://example.com/tool");
+        assert_eq!(items[3]["kind"], "dlc");
+        assert_eq!(items[3]["name"], "Phantom Liberty");
+        assert_eq!(items[3]["notes"], "资料片");
+
+        // 本地 MOD（没有 N 网来源）要明确报错，不发请求
+        let local = call(&db, &reg, "mod_create_empty", json!({ "name": "本地" })).unwrap();
+        let e = handle
+            .nexus_requirements_with(&json!({ "id": local["id"] }), &api)
+            .unwrap_err();
+        assert!(e.to_string().contains("没有 N 网来源"), "{e}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 缩略图：有 N 网来源走 API 取图并落盘缓存，第二次直接走缓存；本地 MOD 返回 null

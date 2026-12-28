@@ -2,7 +2,8 @@
 /**
  * M-01 MOD 管理（v1 首版：赛博朋克 2077）。
  *
- * 优先级语义与引擎一致：**数字小 = 靠前 = 优先**（CP2077 先加载者胜）。
+ * 列表顺序只是整理/展示（拖拽、上移下移），不参与部署胜负；
+ * 冲突时由「覆盖规则」决定谁覆盖谁（没有规则按 MOD 名兜底）。
  * 安装 → 部署 → 冲突 → 卸载都走同一份「部署计划」，UI 里的覆盖计数与冲突数不是估的。
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
@@ -32,7 +33,9 @@ import {
   type InstallPreview,
   type LoadOrder,
   type ModRow,
+  type NexusRequirementsPayload,
   type ProfileRow,
+  type TagRow,
 } from '../store'
 
 const router = useRouter()
@@ -45,7 +48,28 @@ const selectedId = ref('')
 const settingsOpen = ref(false)
 const form = ref({ gameDir: '', modsDir: '', installKind: 'hardlink' as 'hardlink' | 'copy' })
 const newEmptyName = ref('')
+const emptyOpen = ref(false)
 const catDraft = ref('')
+/** 列表分割线弹窗（新增/改名） */
+const dividerOpen = ref(false)
+const dividerEdit = ref<ModRow | null>(null)
+const dividerTitle = ref('')
+const dividerAfter = ref<string | null>(null)
+const dividerSaving = ref(false)
+/** MOD 组管理弹窗（勾选成员批量加入/移出） */
+const groupOpen = ref(false)
+const groupEdit = ref<TagRow | null>(null)
+const groupName = ref('')
+const groupPick = ref<string[]>([])
+const groupQ = ref('')
+const groupSaving = ref(false)
+/** N 网依赖拉取弹窗 */
+const nxReqOpen = ref(false)
+const nxReqLoading = ref(false)
+const nxReqError = ref('')
+const nxReqData = ref<NexusRequirementsPayload | null>(null)
+const nxReqPicked = ref<string[]>([])
+const nxReqTarget = ref<ModRow | null>(null)
 
 /** 安装流程：先预览再确认 */
 
@@ -167,7 +191,7 @@ function closeRequire() {
 const reqCandidates = computed(() => {
   const self = selected.value?.id ?? ''
   const kw = reqQ.value.trim().toLowerCase()
-  return store.items
+  return store.mods
     .filter((m) => m.id !== self)
     // 已选的不再出现在下拉里——下拉是"可添加的"，列表是"已选的"
     .filter((m) => !isReqPicked(m.name))
@@ -186,7 +210,7 @@ const reqCandidates = computed(() => {
 
 /** 已选名字在库里是否启用（用于列表行状态） */
 function isEnabledName(name: string): boolean {
-  return !!store.items.find((m) => m.name.toLowerCase() === name.toLowerCase())?.enabled
+  return !!store.mods.find((m) => m.name.toLowerCase() === name.toLowerCase())?.enabled
 }
 /** 依赖体检 / 更新检查结果 */
 const reqIssues = ref<Awaited<ReturnType<typeof store.checkRequires>> | null>(null)
@@ -295,7 +319,7 @@ const conflictedRels = computed(() => {
 
 /** 多选里启用的数量 */
 const pickedOn = computed(
-  () => store.items.filter((m) => picked.value.includes(m.id) && m.enabled).length
+  () => store.mods.filter((m) => picked.value.includes(m.id) && m.enabled).length
 )
 
 /** 当前详情里被别的 MOD 也提供的文件数（列表冲突列/树头用） */
@@ -365,34 +389,32 @@ const confirmUninstallOpen = ref(false)
 const tagDraft = ref('')
 const tagFilter = ref('')
 /**
- * 视图排序与加载顺序是**两件事**：
- * - 加载顺序（priority）是数据，决定谁覆盖谁，写进 modlist.txt
- * - 排序只是看的方式，不改任何数据
- * 只有「按优先级」这一种视图下，拖动才等于改优先级。
+ * 排序只是看的方式，不改任何数据：
+ * - 'order' = 手动顺序（列表顺序，可拖拽/上移下移，只在内存库里作为展示顺序）
+ * - 名称 / 安装时间 = 临时视图排序
+ * 冲突谁覆盖谁由「覆盖规则」控制，与这里的顺序无关。
  */
-type SortMode = 'priority' | 'name' | 'name-desc' | 'time-desc' | 'time-asc'
+type SortMode = 'order' | 'name' | 'name-desc' | 'time-desc' | 'time-asc'
 const SORT_KEY = 'ck.mods.sortMode'
+const savedSort = localStorage.getItem(SORT_KEY)
 const sortMode = ref<SortMode>(
-  (localStorage.getItem(SORT_KEY) as SortMode | null) ?? 'priority'
+  savedSort && savedSort !== 'priority' && savedSort !== '' ? (savedSort as SortMode) : 'order'
 )
-const sortingByLoadOrder = computed(() => sortMode.value === 'priority')
+const sortingByLoadOrder = computed(() => sortMode.value === 'order')
 
 function setSortMode(mode: SortMode) {
   sortMode.value = mode
   localStorage.setItem(SORT_KEY, mode)
 }
 
-/** 正在内联编辑加载顺序的那条 */
-const prioEditId = ref('')
-/** 右键菜单：位置 + 作用对象 */
-const ctx = ref<{ x: number; y: number; mod: ModRow } | null>(null)
+/** 右键菜单：位置 + 作用对象（mod 为 null 表示空白处右键） */
+const ctx = ref<{ x: number; y: number; mod: ModRow | null } | null>(null)
 /** 覆盖设置对话框 */
 const ovOpen = ref(false)
 const ovMod = ref<ModRow | null>(null)
 const ovRows = ref<OverrideRow[]>([])
 const ovPicked = ref<string[]>([])
 const ovSaving = ref(false)
-const prioDraft = ref('1')
 
 const selected = computed<ModRow | null>(
   () => store.items.find((it) => it.id === selectedId.value) ?? null
@@ -403,19 +425,31 @@ const selectedFileCount = computed(() => selected.value?.fileCount ?? 0)
 
 const filtered = computed(() => {
   const kw = q.value.trim().toLowerCase()
+  const onlyMods = (items: ModRow[]) => items.filter((it) => it.kind === 'mod')
+  // 分割线只在「手动顺序 + 无筛选/搜索」时显示，避免干扰过滤结果
+  const hideDividers =
+    sortMode.value !== 'order' || activeCat.value !== 'all' || !!tagFilter.value || !!kw
   let list = store.items
-  if (activeCat.value === '') list = list.filter((it) => !it.categoryId)
-  else if (activeCat.value !== 'all') list = list.filter((it) => it.categoryId === activeCat.value)
-  if (tagFilter.value) list = list.filter((it) => it.tags.some((t) => t.id === tagFilter.value))
+  if (activeCat.value === '') list = list.filter((it) => it.kind === 'mod' && !it.categoryId)
+  else if (activeCat.value !== 'all') {
+    list = list.filter((it) => it.kind === 'mod' && it.categoryId === activeCat.value)
+  }
+  if (tagFilter.value) {
+    list = list.filter(
+      (it) => it.kind === 'mod' && it.tags.some((t) => t.id === tagFilter.value)
+    )
+  }
   if (kw) {
     list = list.filter(
       (it) =>
-        it.name.toLowerCase().includes(kw) ||
-        it.author.toLowerCase().includes(kw) ||
-        it.notes.toLowerCase().includes(kw)
+        it.kind === 'mod' &&
+        (it.name.toLowerCase().includes(kw) ||
+          it.author.toLowerCase().includes(kw) ||
+          it.notes.toLowerCase().includes(kw))
     )
   }
-  // 视图排序：只影响"看到什么顺序"，不碰 priority
+  if (hideDividers) list = onlyMods(list)
+  // 视图排序：只影响"看到什么顺序"；默认直接用后端按 sortOrder 排好的列表
   const byName = (a: ModRow, b: ModRow) => a.name.localeCompare(b.name, 'zh-Hans-CN')
   const byTime = (a: ModRow, b: ModRow) => a.createdAt - b.createdAt
   switch (sortMode.value) {
@@ -428,7 +462,7 @@ const filtered = computed(() => {
     case 'time-asc':
       return [...list].sort(byTime)
     default:
-      return list // 后端已按 priority 排好
+      return list
   }
 })
 
@@ -438,7 +472,7 @@ const thumbPending = new Set<string>()
 let thumbRun = false
 
 const thumbTargets = computed(() => {
-  const list = filtered.value
+  const list = filtered.value.filter((x) => x.kind === 'mod')
   if (!list.length) return [] as string[]
   if (virtualOn.value) return list.slice(vStart.value, vEnd.value).map((x) => x.id)
   const start = Math.max(0, Math.floor(scrollTop.value / ROW_H) - 1)
@@ -491,7 +525,7 @@ onMounted(async () => {
   if (gid && gid !== store.settings?.gameId && store.games.some((g) => g.id === gid)) {
     await store.setGame(gid)
   }
-  if (store.items.length) selectedId.value = store.items[0].id
+  if (store.mods.length) selectedId.value = store.mods[0].id
   syncForm()
   if (selectedId.value) void loadTree(selectedId.value)
   void setupDrop()
@@ -516,7 +550,7 @@ watch(
 watch(
   () =>
     store.items
-      .map((m) => `${m.id}:${m.overwrites}:${m.overwrittenBy}:${m.enabled}:${m.priority}`)
+      .map((m) => `${m.id}:${m.kind}:${m.sortOrder}:${m.overwrites}:${m.overwrittenBy}:${m.enabled}`)
       .join(','),
   (sig) => {
     if (sig) scheduleConflictsRefresh()
@@ -548,7 +582,7 @@ async function switchGame(e: Event) {
     await store.setGame(id)
     await router.replace(`/mods/games/${id}`)
     syncForm()
-    selectedId.value = store.items[0]?.id ?? ''
+    selectedId.value = store.mods[0]?.id ?? ''
     tree.value = []
     loadOrder.value = null
     frameworks.value = null
@@ -611,14 +645,143 @@ async function saveSettings() {
   }
 }
 
+function openEmptyDialog() {
+  closeCtx()
+  newEmptyName.value = ''
+  emptyOpen.value = true
+}
+
 async function createEmpty() {
   const name = newEmptyName.value.trim()
   if (!name) return
   try {
-    const r = await store.createEmpty(name, activeCat.value === 'all' ? null : activeCat.value)
+    const r = await store.createEmpty(
+      name,
+      activeCat.value === 'all' || activeCat.value === '' ? null : activeCat.value
+    )
     newEmptyName.value = ''
+    emptyOpen.value = false
     selectedId.value = r.id
     store.flash('info', '已创建空 MOD（0 文件，用于占位）')
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+/** —— 分割线弹窗 —— */
+function openDividerDialog(after?: ModRow | null) {
+  closeCtx()
+  dividerEdit.value = null
+  dividerTitle.value = ''
+  dividerAfter.value = after?.id ?? null
+  dividerOpen.value = true
+}
+
+function openDividerRename(it: ModRow) {
+  closeCtx()
+  dividerEdit.value = it
+  dividerTitle.value = it.name
+  dividerAfter.value = null
+  dividerOpen.value = true
+}
+
+async function saveDivider() {
+  const title = dividerTitle.value.trim()
+  if (!title) {
+    store.flash('error', '分割线标题不能为空')
+    return
+  }
+  dividerSaving.value = true
+  try {
+    if (dividerEdit.value) {
+      await store.updateMod(dividerEdit.value.id, { name: title })
+    } else {
+      await store.addDivider(title, dividerAfter.value)
+    }
+    dividerOpen.value = false
+    store.flash('info', dividerEdit.value ? '已重命名分割线' : `已添加分割线「${title}」`)
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    dividerSaving.value = false
+  }
+}
+
+async function removeDivider(it: ModRow) {
+  closeCtx()
+  try {
+    await store.remove(it.id)
+    store.flash('info', `已删除分割线「${it.name}」`)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
+}
+
+/** —— MOD 组管理弹窗：勾选一批 MOD 加入/移出这个组 —— */
+function openGroupDialog(tag: TagRow | null) {
+  groupEdit.value = tag
+  groupName.value = tag?.name ?? ''
+  groupQ.value = ''
+  groupPick.value = tag
+    ? store.mods.filter((m) => m.tags.some((t) => t.id === tag.id)).map((m) => m.id)
+    : []
+  groupOpen.value = true
+}
+
+const groupCandidates = computed(() => {
+  const kw = groupQ.value.trim().toLowerCase()
+  if (!kw) return store.mods
+  return store.mods.filter(
+    (m) =>
+      m.name.toLowerCase().includes(kw) ||
+      (m.author ?? '').toLowerCase().includes(kw) ||
+      (m.notes ?? '').toLowerCase().includes(kw)
+  )
+})
+
+function toggleGroupPick(id: string) {
+  groupPick.value = groupPick.value.includes(id)
+    ? groupPick.value.filter((x) => x !== id)
+    : [...groupPick.value, id]
+}
+
+function groupPickAll() {
+  groupPick.value = groupCandidates.value.map((m) => m.id)
+}
+
+async function saveGroupDialog() {
+  const name = groupName.value.trim()
+  if (!name) {
+    store.flash('error', 'MOD 组名不能为空')
+    return
+  }
+  groupSaving.value = true
+  try {
+    let tagId = groupEdit.value?.id ?? ''
+    if (!tagId) {
+      const r = await store.saveTag({ name })
+      tagId = r.id
+    } else if (groupEdit.value && groupEdit.value.name !== name) {
+      await store.saveTag({ id: tagId, name })
+    }
+    const r = await store.setGroupMembers(tagId, groupPick.value)
+    groupOpen.value = false
+    store.flash('info', `MOD 组「${name}」已更新 · ${r.count} 个 MOD`)
+  } catch (e) {
+    store.flash('error', String(e))
+  } finally {
+    groupSaving.value = false
+  }
+}
+
+async function deleteGroupDialog() {
+  const tag = groupEdit.value
+  if (!tag) return
+  try {
+    await store.removeTag(tag.id)
+    if (tagFilter.value === tag.id) tagFilter.value = ''
+    groupOpen.value = false
+    store.flash('info', `已删除 MOD 组「${tag.name}」`)
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -649,7 +812,7 @@ async function removeCategory(id: string) {
  * 拖拽排序：整行都能拖（不用非得抓那个小把手），按下后移动超过 4px 才算开始，
  * 这样"点一下选中"不会被误判成拖动。
  *
- * 视图不是「按优先级」时，拖动意图很明确（就是想调顺序），所以直接切到按优先级
+ * 视图不是「手动顺序」时，拖动意图很明确（就是想整理列表），所以直接切到手动顺序
  * 再继续拖，而不是把用户拦在门外。
  */
 const dragArm = ref<{ id: string; y: number; started: boolean } | null>(null)
@@ -675,10 +838,10 @@ function onRowPointerMove(e: PointerEvent) {
     if (Math.abs(e.clientY - arm.y) < 4) return
     arm.started = true
     dragging.value = true
-    // 其它视图下拖动 = 明确要调顺序：自动切回来，别让用户先去找下拉框
+    // 其它视图下拖动 = 明确要整理列表：自动切回手动顺序
     if (!sortingByLoadOrder.value) {
-      setSortMode('priority')
-      store.flash('info', '已切到「按优先级」显示，继续拖动即可调整顺序')
+      setSortMode('order')
+      store.flash('info', '已切到「手动顺序」，继续拖动即可调整列表顺序')
     }
   }
   // 用命中的行元素取全局索引：虚拟滚动后 DOM 里只有窗口内那几行，顺序不再等于列表顺序
@@ -757,16 +920,128 @@ async function switchGroup(t: { id: string; name: string; count: number; enabled
 
 /** 右键：打开菜单（位置夹到视口内，避免超出屏幕） */
 function openCtx(e: MouseEvent, it: ModRow) {
-  selectedId.value = it.id
+  if (it.kind === 'mod') selectedId.value = it.id
   ctx.value = {
-    x: Math.min(e.clientX, window.innerWidth - 190),
-    y: Math.min(e.clientY, window.innerHeight - 210),
+    x: Math.min(e.clientX, window.innerWidth - 210),
+    y: Math.min(e.clientY, window.innerHeight - 280),
     mod: it,
+  }
+}
+
+/** 列表空白处右键：新建空 MOD / 添加分割线 */
+function openBgCtx(e: MouseEvent) {
+  ctx.value = {
+    x: Math.min(e.clientX, window.innerWidth - 210),
+    y: Math.min(e.clientY, window.innerHeight - 160),
+    mod: null,
   }
 }
 
 function closeCtx() {
   ctx.value = null
+}
+
+/** 右键菜单动作（模板里不用直接访问可空的 ctx.mod，避免类型收窄问题） */
+function ctxToggleEnable() {
+  const m = ctx.value?.mod
+  closeCtx()
+  if (m && m.kind === 'mod') void toggle(m)
+}
+function ctxOpenOverride() {
+  const m = ctx.value?.mod
+  if (m && m.kind === 'mod') void openOverride(m)
+}
+function ctxOpenNexusReq() {
+  const m = ctx.value?.mod
+  if (m && m.kind === 'mod') void openNexusReq(m)
+}
+function ctxOpenModDir() {
+  const m = ctx.value?.mod
+  closeCtx()
+  if (m && m.kind === 'mod') void openModDir(m)
+}
+function ctxAskUninstall() {
+  const m = ctx.value?.mod
+  closeCtx()
+  if (m && m.kind === 'mod') {
+    selectedId.value = m.id
+    askUninstall()
+  }
+}
+function ctxRenameDivider() {
+  const m = ctx.value?.mod
+  if (m && m.kind === 'divider') openDividerRename(m)
+}
+function ctxDeleteDivider() {
+  const m = ctx.value?.mod
+  if (m && m.kind === 'divider') void removeDivider(m)
+}
+function ctxAddDivider() {
+  const m = ctx.value?.mod
+  openDividerDialog(m && m.kind === 'mod' ? m : null)
+}
+
+/** 有没有 N 网来源（用于显示「从 N 网获取依赖」） */
+function hasNexusSource(it: ModRow | null): boolean {
+  if (!it) return false
+  return !!it.nexusSource || /nexusmods\.com\//i.test(it.sourceUrl ?? '')
+}
+
+/** —— 从 N 网拉取依赖列表 —— */
+async function openNexusReq(it?: ModRow | null) {
+  const target = it ?? selected.value
+  if (!target) return
+  closeCtx()
+  nxReqTarget.value = target
+  nxReqData.value = null
+  nxReqError.value = ''
+  nxReqPicked.value = []
+  nxReqOpen.value = true
+  nxReqLoading.value = true
+  try {
+    const r = await store.nexusRequirements(target.id)
+    nxReqData.value = r
+    nxReqPicked.value = r.items.map((x) => x.name)
+  } catch (e) {
+    nxReqError.value = String(e)
+      .replace(/^.*?mods__nexus_requirements failed:\s*/, '')
+      .replace(/^module error:\s*/, '')
+  } finally {
+    nxReqLoading.value = false
+  }
+}
+
+function toggleNxReqPick(name: string) {
+  nxReqPicked.value = nxReqPicked.value.includes(name)
+    ? nxReqPicked.value.filter((x) => x !== name)
+    : [...nxReqPicked.value, name]
+}
+
+async function saveNexusReq() {
+  const target = nxReqTarget.value
+  if (!target || !nxReqData.value) return
+  let base: string[] = []
+  if (selected.value?.id === target.id && requires.value.length) {
+    base = requires.value.map((r) => r.name)
+  } else {
+    try {
+      base = (await store.requireList(target.id)).map((r) => r.name)
+    } catch {
+      base = []
+    }
+  }
+  const merged = [...base]
+  for (const name of nxReqPicked.value) {
+    if (!merged.some((x) => x.toLowerCase() === name.toLowerCase())) merged.push(name)
+  }
+  try {
+    const r = await store.requireSet(target.id, merged)
+    if (selected.value?.id === target.id) requires.value = await store.requireList(target.id)
+    nxReqOpen.value = false
+    store.flash('info', `已写入 ${r.count} 个依赖（勾选 ${nxReqPicked.value.length} 个）`)
+  } catch (e) {
+    store.flash('error', String(e))
+  }
 }
 
 /** 打开「覆盖设置」：拉候选 + 已有规则 */
@@ -813,34 +1088,6 @@ async function saveOverride() {
   }
 }
 
-/** 点序号直接改：填「第几位」，回车提交，其余顺延 */
-function startPrio(it: ModRow) {
-  prioEditId.value = it.id
-  prioDraft.value = String(it.priority)
-}
-
-async function commitPrio(it: ModRow) {
-  const want = Number.parseInt(prioDraft.value, 10)
-  prioEditId.value = ''
-  if (!Number.isFinite(want) || want === it.priority) return
-  try {
-    const r = await store.setPriority(it.id, want)
-    if (!r.sync.synced) {
-      store.flash('error', `顺序已改，但没同步到游戏目录：${r.sync.error ?? ''}`)
-      return
-    }
-    store.flash('info', `「${it.name}」的优先级设为 ${r.priority}`, {
-      label: '撤销',
-      run: async () => {
-        await store.setPriority(it.id, it.priority)
-        store.flash('info', `已撤销：优先级恢复为 ${it.priority}`)
-      },
-    })
-  } catch (e) {
-    store.flash('error', String(e))
-  }
-}
-
 /** 把当前 MOD 加进包 / 移出包 */
 async function toggleModTag(tagId: string) {
   const it = selected.value
@@ -882,18 +1129,19 @@ async function changeCategory(e: Event) {
   }
 }
 
-/** 上移/下移：改的是全局优先级（跨分类也生效） */
-/** 上移/下移 = 与相邻那条交换优先级数值（只动两行，不重排全局） */
+/** 上移/下移：只调整列表展示顺序（不参与部署胜负），与拖动共用 mod_move */
 async function move(id: string, dir: -1 | 1) {
+  if (sortMode.value !== 'order') setSortMode('order')
   const list = store.items
   const i = list.findIndex((it) => it.id === id)
-  const j = i + dir
-  if (i < 0 || j < 0 || j >= list.length) return
-  const a = list[i]
-  const b = list[j]
+  if (i < 0) return
+  // 目标位置在「去掉自己后的列表」里的下标
+  const target = dir === -1 ? i - 1 : i + 1
+  const rest = list.filter((x) => x.id !== id)
+  if (target < 0 || target > rest.length) return
+  const beforeId = rest[target]?.id ?? null
   try {
-    await store.setPriority(a.id, b.priority)
-    await store.setPriority(b.id, a.priority)
+    await store.moveMod(id, beforeId)
   } catch (e) {
     store.flash('error', String(e))
   }
@@ -942,7 +1190,7 @@ async function remove(it: ModRow | null) {
   if (!it) return
   try {
     await store.remove(it.id)
-    if (selectedId.value === it.id) selectedId.value = store.items[0]?.id ?? ''
+    if (selectedId.value === it.id) selectedId.value = store.mods[0]?.id ?? ''
     store.flash('info', '已删除')
   } catch (e) {
     store.flash('error', String(e))
@@ -1094,6 +1342,7 @@ function exitSelMode() {
 
 /** 点行：多选模式下切换勾选，支持 Shift 连选 */
 function onRowPick(it: ModRow, idx: number, e: MouseEvent) {
+  if (it.kind === 'divider') return
   if (!selMode.value) {
     selectedId.value = it.id
     return
@@ -1101,7 +1350,10 @@ function onRowPick(it: ModRow, idx: number, e: MouseEvent) {
   const list = filtered.value
   if (e.shiftKey && lastPickIdx >= 0) {
     const [a, b] = [lastPickIdx, idx].sort((x, y) => x - y)
-    const range = list.slice(a, b + 1).map((x) => x.id)
+    const range = list
+      .slice(a, b + 1)
+      .filter((x) => x.kind === 'mod')
+      .map((x) => x.id)
     picked.value = [...new Set([...picked.value, ...range])]
   } else {
     picked.value = picked.value.includes(it.id)
@@ -1227,7 +1479,7 @@ async function saveRequire() {
   const it = selected.value
   if (!it) return
   // 保存顺序：先库里勾选的（按库里顺序），再遗留的外部名字
-  const pickedNames = store.items
+  const pickedNames = store.mods
     .filter((m) => reqPicked.value.some((p) => p.toLowerCase() === m.name.toLowerCase()))
     .map((m) => m.name)
   const names = [...pickedNames, ...reqExternal.value]
@@ -1356,16 +1608,17 @@ function onRowsScroll(e: Event) {
   if (el.clientHeight) viewH.value = el.clientHeight
 }
 
-/** 键盘：↑↓ 选中、空格切开关、Delete 卸载、Ctrl+A 全选、Esc 退出多选/清搜索 */
+/** 键盘：↑↓ 选中、空格切开关、Delete 卸载、Ctrl+A 全选、Esc 退出多选/清搜索（跳过分割线） */
 function onListKey(e: KeyboardEvent) {
   const list = filtered.value
-  if (!list.length) return
-  const cur = Math.max(0, list.findIndex((x) => x.id === selectedId.value))
+  const mods = list.filter((x) => x.kind === 'mod')
+  if (!mods.length) return
+  const curMod = Math.max(0, mods.findIndex((x) => x.id === selectedId.value))
   const mod = e.metaKey || e.ctrlKey
   if (mod && e.key.toLowerCase() === 'a') {
     e.preventDefault()
     if (!selMode.value) enterSelMode()
-    picked.value = list.map((x) => x.id)
+    picked.value = mods.map((x) => x.id)
     return
   }
   if (e.key === 'Escape') {
@@ -1375,14 +1628,16 @@ function onListKey(e: KeyboardEvent) {
   }
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault()
-    const next = Math.min(list.length - 1, Math.max(0, cur + (e.key === 'ArrowDown' ? 1 : -1)))
-    selectedId.value = list[next].id
-    scrollRowIntoView(next)
+    const next = Math.min(mods.length - 1, Math.max(0, curMod + (e.key === 'ArrowDown' ? 1 : -1)))
+    const target = mods[next]
+    selectedId.value = target.id
+    const fullIdx = list.findIndex((x) => x.id === target.id)
+    if (fullIdx >= 0) scrollRowIntoView(fullIdx)
     return
   }
   if (e.key === ' ') {
     e.preventDefault()
-    const it = list[cur]
+    const it = mods[curMod]
     if (it) void toggle(it)
     return
   }
@@ -1802,7 +2057,7 @@ async function openConflicts(modId = '') {
 
 /** 依赖 pill 点击：跳到库里那个 MOD */
 function jumpToModByName(name: string) {
-  const hit = store.items.find((m) => m.name.toLowerCase() === name.toLowerCase())
+  const hit = store.mods.find((m) => m.name.toLowerCase() === name.toLowerCase())
   if (!hit) return
   selMode.value = false
   selectedId.value = hit.id
@@ -1841,7 +2096,7 @@ async function uninstallSelected() {
   busy.value = 'uninstall'
   try {
     await store.uninstall(it.id)
-    selectedId.value = store.items[0]?.id ?? ''
+    selectedId.value = store.mods[0]?.id ?? ''
     driftsClear()
     store.flash('info', '已卸载，其他 MOD 已重新接管')
   } catch (e) {
@@ -1858,13 +2113,15 @@ function driftsClear() {
 /** 批量启停进行中（「全部启用/停用」防重入） */
 const bulkBusy = ref(false)
 /** 当前筛选结果里还有没有未启用 / 已启用的，决定工具栏两个批量按钮是否可点 */
-const canEnableAll = computed(() => filtered.value.some((it) => !it.enabled))
-const canDisableAll = computed(() => filtered.value.some((it) => it.enabled))
+const canEnableAll = computed(() => filtered.value.some((it) => it.kind === 'mod' && !it.enabled))
+const canDisableAll = computed(() => filtered.value.some((it) => it.kind === 'mod' && it.enabled))
 
 /** 「全部启用 / 全部停用」只作用在当前筛选（分类 / 搜索 / MOD 组）结果上，不碰别的 */
 async function setAllFiltered(enabled: boolean) {
   if (bulkBusy.value) return
-  const ids = filtered.value.filter((it) => it.enabled !== enabled).map((it) => it.id)
+  const ids = filtered.value
+    .filter((it) => it.kind === 'mod' && it.enabled !== enabled)
+    .map((it) => it.id)
   if (!ids.length) return
   bulkBusy.value = true
   try {
@@ -2075,7 +2332,7 @@ function kb(n: number): string {
       常见于 Steam 校验完整性后链接被删。点「部署」重建即可。
     </div>
 
-    <Skeleton v-if="store.loading && !store.items.length" :rows="6" />
+    <Skeleton v-if="store.loading && !store.mods.length" :rows="6" />
 
     <div v-else class="mods-split">
       <!-- 左：分类 -->
@@ -2099,7 +2356,7 @@ function kb(n: number): string {
         </div>
         <div class="pane-title">CATEGORIES</div>
         <button class="cat-row" :class="{ on: activeCat === 'all' }" type="button" @click="activeCat = 'all'">
-          <span>全部</span><span class="n">{{ store.items.length }}</span>
+          <span>全部</span><span class="n">{{ store.mods.length }}</span>
         </button>
         <button
           v-for="c in store.categories"
@@ -2144,10 +2401,10 @@ function kb(n: number): string {
               spellcheck="false"
             />
           </label>
-          <label class="sort-pick" title="只改变显示顺序，不影响谁覆盖谁（加载顺序是数据）">
+          <label class="sort-pick" title="只改变列表显示顺序，不影响冲突胜负（冲突由「覆盖规则」控制）">
             <span>SORT</span>
             <select :value="sortMode" @change="setSortMode(($event.target as HTMLSelectElement).value as SortMode)">
-              <option value="priority">按优先级</option>
+              <option value="order">手动顺序</option>
               <option value="name">名称 A→Z</option>
               <option value="name-desc">名称 Z→A</option>
               <option value="time-desc">最近安装优先</option>
@@ -2159,7 +2416,7 @@ function kb(n: number): string {
               class="chip-btn"
               :class="{ on: selMode }"
               type="button"
-              :disabled="!store.items.length && !selMode"
+              :disabled="!store.mods.length && !selMode"
               :title="selMode ? '退出多选模式（Esc）' : '多选：批量启用 / 停用 / 归类 / 加入 MOD 组'"
               @click="selMode ? exitSelMode() : enterSelMode()"
             >
@@ -2184,6 +2441,14 @@ function kb(n: number): string {
               全部停用
             </button>
             <button
+              class="chip-btn"
+              type="button"
+              title="在列表中插入一条醒目的分组分割线（可带标题）"
+              @click="openDividerDialog(selected)"
+            >
+              ＋ 分割线
+            </button>
+            <button
               class="chip-btn scan"
               type="button"
               :disabled="scanBusy"
@@ -2195,14 +2460,14 @@ function kb(n: number): string {
           </div>
         </div>
 
-        <!-- 非「按优先级」视图时，明确告诉用户拖动无效 -->
+        <!-- 非手动顺序时提示：排序只是看的方式，拖动需要回到手动顺序（分割线只在手动顺序显示） -->
         <div v-if="!sortingByLoadOrder" class="view-note">
           当前按{{ sortMode === 'name' ? '名称 A→Z' : sortMode === 'name-desc' ? '名称 Z→A' : sortMode === 'time-desc' ? '最近安装' : '最早安装' }}显示 ——
-          这只改变查看顺序。优先级（谁覆盖谁）没变，
-          <button class="link" type="button" @click="setSortMode('priority')">切回按优先级</button>
-          才能拖动调整。
+          这只改变查看顺序，分割线暂不显示；冲突胜负由「覆盖规则」控制，与排序无关。
+          <button class="link" type="button" @click="setSortMode('order')">切回手动顺序</button>
+          可拖拽整理列表。
         </div>
-        <div v-if="store.tags.length" class="tag-bar">
+        <div class="tag-bar">
           <span class="tag-bar-label">MOD组</span>
           <div
             v-for="t in store.tags"
@@ -2213,6 +2478,15 @@ function kb(n: number): string {
             <button class="group-name" type="button" @click="tagFilter = tagFilter === t.id ? '' : t.id">
               {{ t.name }}
               <span class="tag-count">{{ t.enabledCount }}/{{ t.count }}</span>
+            </button>
+            <button
+              class="group-edit"
+              type="button"
+              :title="`管理「${t.name}」成员：勾选批量加入/移出`"
+              :aria-label="`管理 MOD 组 ${t.name}`"
+              @click.stop="openGroupDialog(t)"
+            >
+              ✎
             </button>
             <span
               class="switch sm"
@@ -2225,6 +2499,14 @@ function kb(n: number): string {
               @click.stop="switchGroup(t)"
             />
           </div>
+          <button
+            class="tag-add"
+            type="button"
+            title="新建 MOD 组并勾选成员"
+            @click="openGroupDialog(null)"
+          >
+            ＋ 组
+          </button>
         </div>
 
         <!-- 多选操作条：勾选后才有意义，所以只在多选模式下出现 -->
@@ -2257,23 +2539,17 @@ function kb(n: number): string {
         </div>
 
         <div class="list-head">
-          <span class="col-drag" title="按住拖动调整优先级">拖动</span>
+          <span class="col-drag" title="按住拖动调整列表顺序（只改展示顺序）">拖动</span>
           <span class="col-cover" aria-hidden="true" />
           <span class="col-name">MOD</span>
-          <span
-            class="col-pri"
-            title="优先级：数字越小越先加载（先加载者胜）。可以填任意整数，也允许重复——相同则按名字排。它与「显示」排序无关。"
-          >
-            优先级
-          </span>
-          <span class="col-conf">冲突</span>
-          <span class="col-up" title="更优先（数值 -）">上移</span>
-          <span class="col-down" title="更靠后（数值 +）">下移</span>
+          <span class="col-conf" title="路径冲突：由「覆盖规则」决定谁覆盖谁">冲突</span>
+          <span class="col-up" title="列表上移">上移</span>
+          <span class="col-down" title="列表下移">下移</span>
           <span class="col-on" title="启用 / 停用">启用</span>
         </div>
         <!-- 空态分场景：库空 / 搜索无结果 / 标签筛选空 / 分类空 说的是四件事 -->
         <div v-if="!filtered.length" class="empty">
-          <template v-if="!store.items.length">
+          <template v-if="!store.mods.length">
             还没有 MOD。
             <p class="empty-sub">
               点右上角「安装 MOD」一次导入多个压缩包（zip / 7z，也可以直接拖进窗口），
@@ -2283,7 +2559,7 @@ function kb(n: number): string {
           <template v-else-if="q.trim()">
             没有匹配「{{ q.trim() }}」的 MOD
             <p class="empty-sub">
-              搜索会查名字、作者与备注。共 {{ store.items.length }} 个 MOD，
+              搜索会查名字、作者与备注。共 {{ store.mods.length }} 个 MOD，
               <button class="link" type="button" @click="q = ''">清空搜索</button>
             </p>
           </template>
@@ -2309,131 +2585,148 @@ function kb(n: number): string {
           :aria-activedescendant="selectedId ? 'mod-row-' + selectedId : undefined"
           @scroll.passive="onRowsScroll"
           @keydown="onListKey"
+          @contextmenu.prevent="openBgCtx($event)"
         >
         <div v-if="virtualOn && vStart > 0" class="v-pad" :style="{ height: vStart * ROW_H + 'px' }" />
-        <div
-          v-for="(it, idx) in shownRows"
-          :key="it.id"
-          :id="'mod-row-' + it.id"
-          :data-idx="vStart + idx"
-          role="option"
-          :aria-selected="it.id === selectedId"
-          class="row"
-          :class="{
-            on: it.id === selectedId,
-            picked: picked.includes(it.id),
-            off: !it.enabled,
-            dragging: dragging && dragFrom === vStart + idx,
-            'drop-before': dragging && dropAt?.idx === vStart + idx && !dropAt.after,
-            'drop-after': dragging && dropAt?.idx === vStart + idx && dropAt.after,
-          }"
-          @click="onRowPick(it, vStart + idx, $event)"
-          @contextmenu.prevent="openCtx($event, it)"
-          @pointerdown="onRowPointerDown($event, it, vStart + idx)"
-        >
-          <span
-            v-if="selMode"
-            class="pick"
-            :class="{ on: picked.includes(it.id) }"
-            :title="picked.includes(it.id) ? '取消勾选' : '勾选'"
-            :aria-label="picked.includes(it.id) ? '取消勾选' : '勾选'"
-            >{{ picked.includes(it.id) ? '✓' : '' }}</span
+        <template v-for="(it, idx) in shownRows" :key="it.id">
+          <!-- 分割线：醒目的分组标题，不参与启用/冲突/部署 -->
+          <div
+            v-if="it.kind === 'divider'"
+            :data-idx="vStart + idx"
+            class="row divider-row"
+            :class="{
+              dragging: dragging && dragFrom === vStart + idx,
+              'drop-before': dragging && dropAt?.idx === vStart + idx && !dropAt.after,
+              'drop-after': dragging && dropAt?.idx === vStart + idx && dropAt.after,
+            }"
+            @contextmenu.prevent.stop="openCtx($event, it)"
+            @pointerdown="onRowPointerDown($event, it, vStart + idx)"
+            @dblclick="openDividerRename(it)"
           >
-          <span v-else class="grip" title="按住拖动调整优先级（整行都可以拖）">⋮⋮</span>
-          <span class="col-cover">
-            <span
-              class="cover"
-              :class="{ 'has-img': !!thumbOf(it.id) }"
-              :style="coverStyle(it)"
-              aria-hidden="true"
+            <span class="grip" title="按住拖动调整分割线位置">⋮⋮</span>
+            <span class="divider-rule" aria-hidden="true" />
+            <span class="divider-title">{{ it.name }}</span>
+            <span class="divider-rule" aria-hidden="true" />
+            <button
+              class="divider-act"
+              type="button"
+              title="重命名分割线"
+              aria-label="重命名分割线"
+              @click.stop="openDividerRename(it)"
             >
-              <img v-if="thumbOf(it.id)" :src="thumbOf(it.id)" alt="" draggable="false" />
-              <span v-else class="cover-mono">{{ coverMono(it.name) }}</span>
-            </span>
-          </span>
-          <span class="col-name">
-            <span class="nm-row">
-              <span class="nm">{{ it.name }}</span>
-              <span v-if="it.empty" class="tag-empty">空占位</span>
-              <span v-for="t in it.tags" :key="t.id" class="tag-chip">{{ t.name }}</span>
+              ✎
+            </button>
+            <button
+              class="divider-act danger"
+              type="button"
+              title="删除分割线"
+              aria-label="删除分割线"
+              @click.stop="removeDivider(it)"
+            >
+              ✕
+            </button>
+          </div>
+          <div
+            v-else
+            :id="'mod-row-' + it.id"
+            :data-idx="vStart + idx"
+            role="option"
+            :aria-selected="it.id === selectedId"
+            class="row"
+            :class="{
+              on: it.id === selectedId,
+              picked: picked.includes(it.id),
+              off: !it.enabled,
+              dragging: dragging && dragFrom === vStart + idx,
+              'drop-before': dragging && dropAt?.idx === vStart + idx && !dropAt.after,
+              'drop-after': dragging && dropAt?.idx === vStart + idx && dropAt.after,
+            }"
+            @click="onRowPick(it, vStart + idx, $event)"
+            @contextmenu.prevent.stop="openCtx($event, it)"
+            @pointerdown="onRowPointerDown($event, it, vStart + idx)"
+          >
+            <span
+              v-if="selMode"
+              class="pick"
+              :class="{ on: picked.includes(it.id) }"
+              :title="picked.includes(it.id) ? '取消勾选' : '勾选'"
+              :aria-label="picked.includes(it.id) ? '取消勾选' : '勾选'"
+              >{{ picked.includes(it.id) ? '✓' : '' }}</span
+            >
+            <span v-else class="grip" title="按住拖动调整列表顺序（整行都可以拖）">⋮⋮</span>
+            <span class="col-cover">
               <span
-                v-if="it.overrideOut || it.overrideIn"
-                class="tag-chip rule"
-                :title="`覆盖规则：覆盖 ${it.overrideOut} 个 / 被 ${it.overrideIn} 个覆盖（右键可改）`"
+                class="cover"
+                :class="{ 'has-img': !!thumbOf(it.id) }"
+                :style="coverStyle(it)"
+                aria-hidden="true"
               >
-                ⇄{{ it.overrideOut }}/{{ it.overrideIn }}
+                <img v-if="thumbOf(it.id)" :src="thumbOf(it.id)" alt="" draggable="false" />
+                <span v-else class="cover-mono">{{ coverMono(it.name) }}</span>
               </span>
             </span>
-            <span class="meta-row">
-              <span v-if="it.version" class="ver">v{{ it.version }}</span>
-              <span v-if="it.author" class="author">{{ it.author }}</span>
-              <span class="cat-tag">{{ categoryNameOf(it) }}</span>
+            <span class="col-name">
+              <span class="nm-row">
+                <span class="nm">{{ it.name }}</span>
+                <span v-if="it.empty" class="tag-empty">空占位</span>
+                <span v-for="t in it.tags" :key="t.id" class="tag-chip">{{ t.name }}</span>
+                <span
+                  v-if="it.overrideOut || it.overrideIn"
+                  class="tag-chip rule"
+                  :title="`覆盖规则：覆盖 ${it.overrideOut} 个 / 被 ${it.overrideIn} 个覆盖（右键可改）`"
+                >
+                  ⇄{{ it.overrideOut }}/{{ it.overrideIn }}
+                </span>
+              </span>
+              <span class="meta-row">
+                <span v-if="it.version" class="ver">v{{ it.version }}</span>
+                <span v-if="it.author" class="author">{{ it.author }}</span>
+                <span class="cat-tag">{{ categoryNameOf(it) }}</span>
+              </span>
             </span>
-          </span>
-          <span class="col-pri">
-            <input
-              v-if="prioEditId === it.id"
-              v-model="prioDraft"
-              class="prio-input"
-              type="number"
-              @click.stop
-              @keydown.enter.prevent="commitPrio(it)"
-              @keydown.esc.prevent="prioEditId = ''"
-              @blur="commitPrio(it)"
-            />
-            <button
-              v-else
-              class="prio-btn"
-              type="button"
-              :title="`优先级 ${it.priority}（越小越优先）—— 点一下可以直接改，任意整数`"
-              @click.stop="startPrio(it)"
-            >
-              #{{ it.priority }}
-            </button>
-          </span>
-          <span class="col-conf">
-            <button
-              v-if="it.overwrites || it.overwrittenBy"
-              class="conf-btn"
-              type="button"
-              title="查看与这个 MOD 相关的冲突"
-              @click.stop="openConflicts(it.id)"
-            >
-              <span v-if="it.overwrites" class="pill warn">覆盖 {{ it.overwrites }}</span>
-              <span v-if="it.overwrittenBy" class="pill danger">被覆盖 {{ it.overwrittenBy }}</span>
-            </button>
-            <span v-if="!it.overwrites && !it.overwrittenBy" class="muted">—</span>
-            <span
-              v-if="
-                it.enabled && !it.empty && it.fileCount > 0 && it.deployedFiles === 0 && !it.overwrittenBy
-              "
-              class="pill"
-              title="文件全部被更高优先级的 MOD 覆盖，实际不生效"
-            >
-              全被覆盖
+            <span class="col-conf">
+              <button
+                v-if="it.overwrites || it.overwrittenBy"
+                class="conf-btn"
+                type="button"
+                title="查看与这个 MOD 相关的冲突"
+                @click.stop="openConflicts(it.id)"
+              >
+                <span v-if="it.overwrites" class="pill warn">覆盖 {{ it.overwrites }}</span>
+                <span v-if="it.overwrittenBy" class="pill danger">被覆盖 {{ it.overwrittenBy }}</span>
+              </button>
+              <span v-if="!it.overwrites && !it.overwrittenBy" class="muted">—</span>
+              <span
+                v-if="
+                  it.enabled && !it.empty && it.fileCount > 0 && it.deployedFiles === 0 && !it.overwrittenBy
+                "
+                class="pill"
+                title="文件全部被其它 MOD 覆盖，实际不生效；可在右键「覆盖选项」里调整谁覆盖谁"
+              >
+                全被覆盖
+              </span>
             </span>
-          </span>
-          <span class="col-up">
-            <button class="mini" type="button" title="上移（更优先）" aria-label="上移" @click.stop="move(it.id, -1)">↑</button>
-          </span>
-          <span class="col-down">
-            <button class="mini" type="button" title="下移" aria-label="下移" @click.stop="move(it.id, 1)">↓</button>
-          </span>
-          <span class="col-on">
-            <span
-              class="switch"
-              :class="{ on: it.enabled }"
-              role="switch"
-              :aria-checked="it.enabled"
-              :aria-label="`启用 ${it.name}`"
-              tabindex="0"
-              @click.stop="toggle(it)"
-              @keydown.space.prevent.stop="toggle(it)"
-              @keydown.enter.prevent.stop="toggle(it)"
-            />
-          </span>
-        </div>
-        <!-- 虚拟滚动：上下留白撑出真实高度，只渲染可见区间 -->
+            <span class="col-up">
+              <button class="mini" type="button" title="列表上移" aria-label="上移" @click.stop="move(it.id, -1)">↑</button>
+            </span>
+            <span class="col-down">
+              <button class="mini" type="button" title="列表下移" aria-label="下移" @click.stop="move(it.id, 1)">↓</button>
+            </span>
+            <span class="col-on">
+              <span
+                class="switch"
+                :class="{ on: it.enabled }"
+                role="switch"
+                :aria-checked="it.enabled"
+                :aria-label="`启用 ${it.name}`"
+                tabindex="0"
+                @click.stop="toggle(it)"
+                @keydown.space.prevent.stop="toggle(it)"
+                @keydown.enter.prevent.stop="toggle(it)"
+              />
+            </span>
+          </div>
+        </template>
         <div v-if="virtualOn" class="v-pad" :style="{ height: (filtered.length - vEnd) * ROW_H + 'px' }" />
         </div>
       </section>
@@ -2510,29 +2803,11 @@ function kb(n: number): string {
               </span>
             </span>
           </div>
-          <div class="d-row">
-            <span class="k">优先级</span>
-            <span class="v">
-              <span class="prio-line">
-                <input
-                  class="prio-input inline"
-                  type="number"
-                  :value="selected.priority"
-                  @change="
-                    (e) =>
-                      store
-                        .setPriority(selected!.id, Number((e.target as HTMLInputElement).value))
-                        .catch((err: unknown) => store.flash('error', String(err)))
-                  "
-                />
-              </span>
-            </span>
-          </div>
           <p class="d-hint">
-            数值越小越优先（赛博朋克 2077 里先加载者胜）。可以填任意整数，也允许重复——重复时按名字排。
+            列表顺序只是整理，不影响冲突胜负；冲突由「覆盖规则」决定（同路径文件用谁）。
           </p>
           <template v-if="selected.empty">
-            <div class="d-hint">空占位：不部署任何文件，用来占住优先级挡位或给手改文件留容器。</div>
+            <div class="d-hint">空占位：不部署任何文件，用来给手改文件留容器。</div>
           </template>
           <template v-else>
             <div class="d-tree-head">
@@ -2596,6 +2871,15 @@ function kb(n: number): string {
                 {{ r.name }}
               </button>
               <button class="mini" type="button" @click="openRequire">设置…</button>
+              <button
+                v-if="hasNexusSource(selected)"
+                class="mini"
+                type="button"
+                title="通过 N 网公开 GraphQL 读取 Requirements 列表（不需要 API key）"
+                @click="openNexusReq(selected)"
+              >
+                从 N 网获取
+              </button>
             </span>
           </div>
           <div class="d-row">
@@ -2691,49 +2975,245 @@ function kb(n: number): string {
         <div v-else class="d-empty">
           <div class="d-empty-title">选一个 MOD 看详情</div>
           <p class="d-empty-sub">
-            点左边任意一行即可。这里会显示它的文件清单、所属 MOD组、覆盖规则与优先级。
+            点左边任意一行即可。这里会显示它的文件清单、所属 MOD组与覆盖规则。
           </p>
         </div>
 
-        <div class="d-new">
-          <input
-            v-model="newEmptyName"
-            class="cat-input"
-            type="text"
-            placeholder="空 MOD 名称，回车创建"
-            spellcheck="false"
-            @keydown.enter.prevent="createEmpty"
-          />
-        </div>
       </aside>
     </div>
 
-    <!-- 右键菜单 -->
+    <!-- 右键菜单：MOD / 分割线 / 列表空白处 -->
     <Teleport to="body">
       <div v-if="ctx" class="ctx-scrim" @click="closeCtx" @contextmenu.prevent="closeCtx" />
       <div v-if="ctx" class="ctx-menu" :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }">
-        <button class="ctx-item" type="button" @click="openOverride(ctx.mod)">
-          覆盖选项…
-          <span v-if="ctx.mod.overrideOut || ctx.mod.overrideIn" class="ctx-hint">
-            {{ ctx.mod.overrideOut }}/{{ ctx.mod.overrideIn }}
-          </span>
-        </button>
-        <button class="ctx-item" type="button" @click="ctx && toggle(ctx.mod); closeCtx()">
-          {{ ctx.mod.enabled ? '停用' : '启用' }}
-        </button>
-        <button class="ctx-item" type="button" @click="ctx && startPrio(ctx.mod); closeCtx()">改优先级…</button>
-        <button
-          v-if="ctx?.mod.stagingDir"
-          class="ctx-item"
-          type="button"
-          @click="ctx && openModDir(ctx.mod); closeCtx()"
-        >
-          打开库目录
-        </button>
-        <div class="ctx-sep" />
-        <button class="ctx-item danger" type="button" @click="ctx && askUninstall(); closeCtx()">卸载…</button>
+        <template v-if="!ctx.mod">
+          <button class="ctx-item" type="button" @click="openEmptyDialog">新建空 MOD…</button>
+          <button class="ctx-item" type="button" @click="openDividerDialog(null)">添加分割线…</button>
+        </template>
+        <template v-else-if="ctx.mod.kind === 'divider'">
+          <button class="ctx-item" type="button" @click="ctxRenameDivider">重命名分割线…</button>
+          <button class="ctx-item" type="button" @click="ctxAddDivider">在下方添加分割线…</button>
+          <div class="ctx-sep" />
+          <button class="ctx-item danger" type="button" @click="ctxDeleteDivider">删除分割线</button>
+        </template>
+        <template v-else>
+          <button class="ctx-item" type="button" @click="ctxOpenOverride">
+            覆盖选项…
+            <span v-if="ctx.mod.overrideOut || ctx.mod.overrideIn" class="ctx-hint">
+              {{ ctx.mod.overrideOut }}/{{ ctx.mod.overrideIn }}
+            </span>
+          </button>
+          <button class="ctx-item" type="button" @click="ctxToggleEnable">
+            {{ ctx.mod.enabled ? '停用' : '启用' }}
+          </button>
+          <button
+            v-if="hasNexusSource(ctx.mod)"
+            class="ctx-item"
+            type="button"
+            @click="ctxOpenNexusReq"
+          >
+            从 N 网获取依赖…
+          </button>
+          <button v-if="ctx.mod.stagingDir" class="ctx-item" type="button" @click="ctxOpenModDir">
+            打开库目录
+          </button>
+          <div class="ctx-sep" />
+          <button class="ctx-item" type="button" @click="openEmptyDialog">新建空 MOD…</button>
+          <button class="ctx-item" type="button" @click="ctxAddDivider">在下方添加分割线…</button>
+          <div class="ctx-sep" />
+          <button class="ctx-item danger" type="button" @click="ctxAskUninstall">卸载…</button>
+        </template>
       </div>
     </Teleport>
+
+    <!-- 新建空 MOD（入口在列表/行右键菜单） -->
+    <Modal :open="emptyOpen" :layer="60" title="新建空 MOD" @close="emptyOpen = false">
+      <p class="dlg-hint">空 MOD 不包含任何文件，用来给手改文件留容器或占位。</p>
+      <div class="edit-form">
+        <label class="fld">
+          <span>名称</span>
+          <input
+            v-model="newEmptyName"
+            type="text"
+            placeholder="例如：我的补丁"
+            spellcheck="false"
+            @keydown.enter.prevent="createEmpty"
+          />
+        </label>
+      </div>
+      <template #foot>
+        <button class="btn ghost" type="button" @click="emptyOpen = false">取消</button>
+        <button class="btn primary" type="button" :disabled="!newEmptyName.trim()" @click="createEmpty">
+          创建
+        </button>
+      </template>
+    </Modal>
+
+    <!-- 列表分割线（新增 / 重命名） -->
+    <Modal
+      :open="dividerOpen"
+      :layer="60"
+      :title="dividerEdit ? '重命名分割线' : '添加分割线'"
+      @close="dividerOpen = false"
+    >
+      <p class="dlg-hint">
+        分割线会以醒目的标题横条插入列表，只用于整理列表，不参与启用、部署与冲突。
+      </p>
+      <div class="edit-form">
+        <label class="fld">
+          <span>标题</span>
+          <input
+            v-model="dividerTitle"
+            type="text"
+            placeholder="例如：前置框架 / 画面与美术 / 正在试用"
+            spellcheck="false"
+            @keydown.enter.prevent="saveDivider"
+          />
+        </label>
+      </div>
+      <p v-if="!dividerEdit && dividerAfter" class="dlg-hint">将插入在所选行下方。</p>
+      <template #foot>
+        <button class="btn ghost" type="button" @click="dividerOpen = false">取消</button>
+        <button
+          class="btn primary"
+          type="button"
+          :disabled="dividerSaving || !dividerTitle.trim()"
+          @click="saveDivider"
+        >
+          {{ dividerSaving ? '保存中…' : dividerEdit ? '保存' : '添加' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- MOD 组管理：勾选一批 MOD 批量加入/移出 -->
+    <Modal
+      :open="groupOpen"
+      wide
+      :layer="60"
+      :title="groupEdit ? `MOD 组 · ${groupEdit.name}` : '新建 MOD 组'"
+      @close="groupOpen = false"
+    >
+      <p class="dlg-hint">
+        勾选要加入这个组的 MOD（可搜索；已勾选的是当前成员，取消勾选即移出）。
+      </p>
+      <div class="edit-form">
+        <label class="fld">
+          <span>组名</span>
+          <input
+            v-model="groupName"
+            type="text"
+            placeholder="例如：基础前置 / 画质 / 正在测试"
+            spellcheck="false"
+          />
+        </label>
+      </div>
+      <div class="grp-tools">
+        <input
+          v-model="groupQ"
+          class="grp-search"
+          type="search"
+          placeholder="搜索 MOD 名字 / 作者 / 备注"
+          spellcheck="false"
+        />
+        <span class="grp-count">已选 {{ groupPick.length }} / {{ store.mods.length }}</span>
+        <button class="mini" type="button" @click="groupPickAll">全选当前</button>
+        <button class="mini" type="button" @click="groupPick = []">清空</button>
+      </div>
+      <div class="grp-list">
+        <div v-if="!groupCandidates.length" class="tree-more">没有匹配的 MOD</div>
+        <button
+          v-for="m in groupCandidates"
+          :key="m.id"
+          class="grp-row"
+          :class="{ on: groupPick.includes(m.id) }"
+          type="button"
+          @click="toggleGroupPick(m.id)"
+        >
+          <span class="pick" :class="{ on: groupPick.includes(m.id) }">{{
+            groupPick.includes(m.id) ? '✓' : ''
+          }}</span>
+          <span class="grp-name">{{ m.name }}</span>
+          <span class="grp-cat">{{ categoryNameOf(m) }}</span>
+          <span class="grp-state" :class="{ off: !m.enabled }">{{ m.enabled ? '启用中' : '已停用' }}</span>
+        </button>
+      </div>
+      <template #foot>
+        <button v-if="groupEdit" class="btn ghost grp-del" type="button" @click="deleteGroupDialog">
+          删除该组
+        </button>
+        <button class="btn ghost" type="button" @click="groupOpen = false">取消</button>
+        <button
+          class="btn primary"
+          type="button"
+          :disabled="groupSaving || !groupName.trim()"
+          @click="saveGroupDialog"
+        >
+          {{ groupSaving ? '保存中…' : `保存（${groupPick.length} 个）` }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- N 网依赖列表（GraphQL v2 · Requirements） -->
+    <Modal
+      :open="nxReqOpen"
+      wide
+      :layer="60"
+      :title="`N 网依赖 · ${nxReqTarget?.name ?? ''}`"
+      @close="nxReqOpen = false"
+    >
+      <p class="dlg-hint">
+        通过 N 网公开 GraphQL 读取这个 MOD 的 Requirements（不需要 API key）。勾选后写入本地「依赖声明」。
+      </p>
+      <div v-if="nxReqLoading" class="tree-more">正在读取 N 网依赖列表…</div>
+      <div v-else-if="nxReqError" class="warn-line">{{ nxReqError }}</div>
+      <template v-else-if="nxReqData">
+        <div v-if="!nxReqData.items.length" class="tree-more">N 网这个 MOD 没有列出任何依赖</div>
+        <div v-else class="nxreq-list">
+          <button
+            v-for="it in nxReqData.items"
+            :key="`${it.kind}:${it.name}`"
+            class="nxreq-row"
+            :class="{ on: nxReqPicked.includes(it.name) }"
+            type="button"
+            @click="toggleNxReqPick(it.name)"
+          >
+            <span class="pick" :class="{ on: nxReqPicked.includes(it.name) }">{{
+              nxReqPicked.includes(it.name) ? '✓' : ''
+            }}</span>
+            <span class="nxreq-main">
+              <span class="nxreq-name">{{ it.name }}</span>
+              <span v-if="it.notes" class="nxreq-notes">{{ it.notes }}</span>
+            </span>
+            <span class="nxreq-badges">
+              <span v-if="it.kind === 'dlc'" class="pill">DLC</span>
+              <span v-else-if="it.kind === 'external'" class="pill">外链</span>
+              <span v-else class="pill" :class="it.inLibrary ? (it.enabled ? 'ok' : 'warn') : 'danger'">
+                {{ it.inLibrary ? (it.enabled ? '已在库' : '已装未启用') : '未安装' }}
+              </span>
+            </span>
+          </button>
+        </div>
+      </template>
+      <template #foot>
+        <button
+          v-if="nxReqError"
+          class="btn ghost"
+          type="button"
+          @click="nxReqTarget && openNexusReq(nxReqTarget)"
+        >
+          重试
+        </button>
+        <button class="btn ghost" type="button" @click="nxReqOpen = false">取消</button>
+        <button
+          class="btn primary"
+          type="button"
+          :disabled="!nxReqData || !nxReqPicked.length"
+          @click="saveNexusReq"
+        >
+          写入依赖声明（{{ nxReqPicked.length }}）
+        </button>
+      </template>
+    </Modal>
 
     <!-- 编辑 MOD 元数据 -->
     <Modal :open="editOpen" title="编辑 MOD 信息" @close="editOpen = false">
@@ -2770,7 +3250,7 @@ function kb(n: number): string {
     <!-- 部署历史 -->
     <Modal :open="histOpen" wide :layer="60" title="部署历史" @close="histOpen = false">
       <p class="dlg-hint">
-        每条部署都会记下当时的「启用集合 + 优先级」。出问题可以回到那一次，比手动一个个改回来可靠。
+        每条部署都会记下当时的「启用集合 + 列表顺序」。出问题可以回到那一次，比手动一个个改回来可靠。
       </p>
       <div v-if="!hist.length" class="tree-more">还没有部署记录</div>
       <div v-for="h in hist" :key="h.id" class="scan-row">
@@ -2783,7 +3263,7 @@ function kb(n: number): string {
           class="mini"
           type="button"
           :disabled="!h.rollbackable || rollingBack === h.id"
-          :title="h.rollbackable ? '恢复这次部署的启用与优先级，并重新部署' : '这条没有快照（老版本记录）'"
+          :title="h.rollbackable ? '恢复这次部署的启用与列表顺序，并重新部署' : '这条没有快照（老版本记录）'"
           @click="doRollback(h.id)"
         >
           {{ rollingBack === h.id ? '回滚中…' : '回到这次' }}
@@ -2899,7 +3379,7 @@ function kb(n: number): string {
             </select>
           </div>
           <div class="req-options">
-            <div v-if="!store.items.length" class="tree-more">库里还没有 MOD</div>
+            <div v-if="!store.mods.length" class="tree-more">库里还没有 MOD</div>
             <div v-else-if="!reqCandidates.length" class="tree-more">没有匹配的 MOD</div>
             <button
               v-for="m in reqCandidates"
@@ -3214,7 +3694,7 @@ function kb(n: number): string {
       
       <div class="center-block">
         <div class="block-title">
-          Profile（启用集合 + 优先级快照）
+          Profile（启用集合 + 列表顺序快照）
           <span class="muted">· 仅 {{ store.settings?.gameName }}，各游戏分开存</span>
         </div>
         <div class="prof-row">
@@ -5443,8 +5923,8 @@ function kb(n: number): string {
 .list-head,
 .row {
   display: grid;
-  /* 拖动 34 | 优先级 64 | MOD 1fr | 分类 76 | 冲突 108 | 上移 34 | 下移 34 | 启用 40 */
-  grid-template-columns: 34px 64px minmax(0, 1fr) 76px 108px 34px 34px 40px;
+  /* 拖动 34 | 封面 64 | MOD 1fr | 冲突 108 | 上移 34 | 下移 34 | 启用 40 */
+  grid-template-columns: 34px 64px minmax(0, 1fr) 108px 34px 34px 40px;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;
@@ -6357,7 +6837,7 @@ function kb(n: number): string {
 .mods-page .list-head,
 .mods-page .row {
   display: grid;
-  grid-template-columns: 24px 42px minmax(0, 1fr) 50px 102px 24px 24px 40px;
+  grid-template-columns: 24px 42px minmax(0, 1fr) 102px 24px 24px 40px;
   align-items: center;
   column-gap: 8px;
 }
@@ -7379,6 +7859,306 @@ function kb(n: number): string {
   color: #fff;
 }
 
+/* ---- 分割线行：醒目的金色横条 ---- */
+.mods-page .row.divider-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 215, 94, 0.14) 0%,
+    rgba(255, 159, 67, 0.07) 50%,
+    rgba(255, 215, 94, 0.14) 100%
+  );
+  border: 1px solid rgba(255, 215, 94, 0.32);
+  border-radius: 9px;
+  cursor: grab;
+  user-select: none;
+}
+.mods-page .row.divider-row:hover {
+  border-color: rgba(255, 215, 94, 0.62);
+  background: linear-gradient(
+    90deg,
+    rgba(255, 215, 94, 0.2) 0%,
+    rgba(255, 159, 67, 0.1) 50%,
+    rgba(255, 215, 94, 0.2) 100%
+  );
+}
+.mods-page .divider-row .grip {
+  flex: none;
+  opacity: 0.75;
+}
+.mods-page .divider-rule {
+  flex: 1;
+  min-width: 24px;
+  height: 2px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, transparent, rgba(255, 215, 94, 0.82));
+  box-shadow: 0 0 10px rgba(255, 215, 94, 0.4);
+}
+.mods-page .divider-rule:last-of-type {
+  background: linear-gradient(90deg, rgba(255, 215, 94, 0.82), transparent);
+}
+.mods-page .divider-title {
+  flex: 0 1 auto;
+  max-width: 58%;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 215, 94, 0.38);
+  background: rgba(255, 215, 94, 0.13);
+  color: #ffe89a;
+  font: 700 12px/1.25 var(--ck-font);
+  letter-spacing: 0.08em;
+  text-shadow: 0 0 18px rgba(255, 215, 94, 0.4);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mods-page .divider-act {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--m-text-2);
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 140ms ease, background 140ms ease, color 140ms ease;
+}
+.mods-page .divider-row:hover .divider-act,
+.mods-page .divider-act:focus-visible {
+  opacity: 1;
+}
+.mods-page .divider-act:hover {
+  background: rgba(255, 215, 94, 0.14);
+  border-color: rgba(255, 215, 94, 0.35);
+  color: var(--m-gold);
+}
+.mods-page .divider-act.danger:hover {
+  background: rgba(255, 107, 149, 0.14);
+  border-color: rgba(255, 107, 149, 0.35);
+  color: #ff8aac;
+}
+
+/* ---- MOD 组：编辑按钮与新建按钮 ---- */
+.mods-page .group-edit {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--m-text-3);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 140ms ease, background 140ms ease, color 140ms ease;
+}
+.mods-page .group:hover .group-edit,
+.mods-page .group-edit:focus-visible {
+  opacity: 1;
+}
+.mods-page .group-edit:hover {
+  background: rgba(255, 215, 94, 0.12);
+  border-color: rgba(255, 215, 94, 0.35);
+  color: var(--m-gold);
+}
+.mods-page .tag-add {
+  flex: none;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px dashed rgba(255, 215, 94, 0.4);
+  background: rgba(255, 215, 94, 0.05);
+  color: var(--m-gold);
+  font-family: var(--ck-font);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.mods-page .tag-add:hover {
+  background: rgba(255, 215, 94, 0.16);
+  border-color: rgba(255, 215, 94, 0.75);
+  color: #fff3c9;
+}
+
+/* ---- MOD 组管理弹窗 ---- */
+.edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.grp-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 12px 0 8px;
+}
+.grp-search {
+  flex: 1 1 180px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  font-size: 12px;
+  outline: none;
+}
+.grp-search:focus {
+  border-color: var(--ck-accent);
+}
+.grp-count {
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+}
+.grp-list {
+  max-height: 46vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+}
+.grp-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 32px;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ck-on-surface);
+  font-family: var(--ck-font);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.grp-row:hover {
+  background: var(--ck-panel-hover);
+}
+.grp-row.on {
+  border-color: color-mix(in srgb, var(--ck-accent) 45%, transparent);
+  background: var(--ck-accent-soft);
+}
+.grp-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.grp-cat {
+  flex: none;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.grp-state {
+  flex: none;
+  font-size: 10px;
+  color: var(--ck-success);
+}
+.grp-state.off {
+  color: var(--ck-on-surface-3);
+}
+.grp-del {
+  color: var(--ck-danger);
+  margin-right: auto;
+}
+
+/* ---- N 网依赖弹窗 ---- */
+.nxreq-list {
+  max-height: 48vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+}
+.nxreq-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ck-on-surface);
+  font-family: var(--ck-font);
+  text-align: left;
+  cursor: pointer;
+}
+.nxreq-row:hover {
+  background: var(--ck-panel-hover);
+}
+.nxreq-row.on {
+  border-color: color-mix(in srgb, var(--ck-accent) 45%, transparent);
+  background: var(--ck-accent-soft);
+}
+.nxreq-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nxreq-name {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nxreq-notes {
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--ck-on-surface-3);
+  word-break: break-word;
+}
+.nxreq-badges {
+  flex: none;
+  display: flex;
+  gap: 4px;
+}
+.nxreq-badges .pill.ok {
+  color: var(--ck-success);
+  border-color: color-mix(in srgb, var(--ck-success) 35%, transparent);
+  background: color-mix(in srgb, var(--ck-success) 10%, transparent);
+}
+.nxreq-badges .pill.warn {
+  color: var(--ck-warning);
+  border-color: color-mix(in srgb, var(--ck-warning) 35%, transparent);
+  background: color-mix(in srgb, var(--ck-warning) 10%, transparent);
+}
+.nxreq-badges .pill.danger {
+  color: var(--ck-danger);
+  border-color: color-mix(in srgb, var(--ck-danger) 35%, transparent);
+  background: var(--ck-danger-soft);
+}
+
 /* 窄窗口收敛列宽，保证列表主列仍有空间 */
 @media (max-width: 1400px) {
   .mods-page .mods-split {
@@ -7391,7 +8171,7 @@ function kb(n: number): string {
   }
   .mods-page .list-head,
   .mods-page .row {
-    grid-template-columns: 22px 38px minmax(0, 1fr) 44px 84px 22px 22px 36px;
+    grid-template-columns: 22px 38px minmax(0, 1fr) 84px 22px 22px 36px;
     column-gap: 6px;
   }
   .mods-page .mh-count {
@@ -7401,7 +8181,7 @@ function kb(n: number): string {
 @media (max-width: 1040px) {
   .mods-page .list-head,
   .mods-page .row {
-    grid-template-columns: 22px 38px minmax(0, 1fr) 44px 22px 22px 36px;
+    grid-template-columns: 22px 38px minmax(0, 1fr) 22px 22px 36px;
   }
   .mods-page .list-head .col-conf,
   .mods-page .row .col-conf {

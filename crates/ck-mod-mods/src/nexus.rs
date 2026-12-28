@@ -482,6 +482,167 @@ pub fn fetch_image(url: &str) -> Result<(Vec<u8>, &'static str), KernelError> {
     Ok((buf, mime))
 }
 
+/// N 网 Requirements 里的一个依赖条目（`kind`: `mod` 站内 MOD / `external` 站外链接 / `dlc` 资料片）
+#[derive(Debug, Clone, PartialEq)]
+pub struct Requirement {
+    pub mod_id: Option<i64>,
+    pub name: String,
+    pub url: String,
+    pub notes: String,
+    pub kind: &'static str,
+}
+
+fn gql(api: &ureq::Agent, url: &str, api_key: &str, payload: &serde_json::Value) -> Result<serde_json::Value, KernelError> {
+    let body = serde_json::to_string(payload).map_err(|e| bad(format!("拼 GraphQL 请求失败：{e}")))?;
+    let mut req = api
+        .post(url)
+        .set("User-Agent", &ua())
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json");
+    if !api_key.trim().is_empty() {
+        req = req.set("apikey", api_key);
+    }
+    let resp = req.send_string(&body).map_err(|e| match e {
+        ureq::Error::Status(401, _) => bad("N 网拒绝了请求（401）：检查 API key 是否有效"),
+        ureq::Error::Status(403, _) => bad("N 网拒绝（403）：该 MOD 或依赖列表不可见"),
+        ureq::Error::Status(429, _) => bad("请求太频繁被限速（429），过几分钟再试"),
+        other => bad(format!("请求 N 网 GraphQL 失败：{other}")),
+    })?;
+    let v = resp
+        .into_json::<serde_json::Value>()
+        .map_err(|e| bad(format!("N 网返回的不是 JSON：{e}")))?;
+    if let Some(errs) = v.get("errors").and_then(|e| e.as_array()) {
+        if !errs.is_empty() {
+            let msg = errs
+                .iter()
+                .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(bad(format!("N 网 GraphQL 返回错误：{msg}")));
+        }
+    }
+    Ok(v)
+}
+
+/// 读一个 MOD 的依赖/Requirements（Nexus 公开 GraphQL v2，无需 API key 也能查公开 MOD）
+///
+/// 返回 `(mod_name, items)`；站内依赖带 `modId` 与链接，站外依赖/资料片也一并列出。
+pub fn requirements(
+    api_base: &str,
+    api_key: &str,
+    game: &str,
+    mod_id: i64,
+) -> Result<(String, Vec<Requirement>), KernelError> {
+    let gql_url = format!("{}/v2/graphql", api_base.trim_end_matches('/'));
+    let api = agent_for(&gql_url);
+    let game_q = serde_json::json!({
+        "query": "query($domain: String!){ game(domainName:$domain){ id name } }",
+        "variables": { "domain": game }
+    });
+    let gv = gql(&api, &gql_url, api_key, &game_q)?;
+    let gid = gv
+        .pointer("/data/game/id")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .ok_or_else(|| bad(format!("N 网上找不到游戏「{game}」")))?;
+
+    let req_q = serde_json::json!({
+        "query": "query($modId: ID!, $gameId: ID!){ mod(modId:$modId, gameId:$gameId){ name modRequirements(skipDisabledRequirements:true){ nexusRequirements(count:50, offset:0){ totalCount nodes{ modId gameId modName url externalRequirement notes } } dlcRequirements{ gameExpansion{ name } notes } } } }",
+        "variables": { "modId": mod_id.to_string(), "gameId": gid }
+    });
+    let rv = gql(&api, &gql_url, api_key, &req_q)?;
+    let m = rv
+        .pointer("/data/mod")
+        .ok_or_else(|| bad("N 网没有返回这个 MOD（可能已隐藏或删除）"))?;
+    let mod_name = m.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mut out = Vec::new();
+    let nodes = m
+        .pointer("/modRequirements/nexusRequirements/nodes")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for n in nodes {
+        let mid = n.get("modId").and_then(|x| {
+            x.as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| x.as_i64())
+        });
+        let mut name = n
+            .get("modName")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let notes = n
+            .get("notes")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let external = n
+            .get("externalRequirement")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let mut url = n
+            .get("url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if url.is_empty() {
+            if let Some(id) = mid {
+                url = format!("https://www.nexusmods.com/{game}/mods/{id}");
+            }
+        }
+        if name.is_empty() {
+            name = notes.clone();
+        }
+        if name.is_empty() && url.is_empty() {
+            continue;
+        }
+        out.push(Requirement {
+            mod_id: if external { None } else { mid },
+            name,
+            url,
+            notes,
+            kind: if external { "external" } else { "mod" },
+        });
+    }
+    let dlcs = m
+        .pointer("/modRequirements/dlcRequirements")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for d in dlcs {
+        let name = d
+            .pointer("/gameExpansion/name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let notes = d
+            .get("notes")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        out.push(Requirement {
+            mod_id: None,
+            name,
+            url: String::new(),
+            notes,
+            kind: "dlc",
+        });
+    }
+    Ok((mod_name, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

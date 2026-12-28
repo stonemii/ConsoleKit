@@ -1,7 +1,7 @@
 /**
  * MOD 管理域（v1：赛博朋克 2077）。
  *
- * 优先级语义与引擎一致：**数字小 = 靠前 = 优先**（CP2077 先加载者胜）。
+ * 列表顺序只做整理；冲突胜负由「覆盖规则」控制（无规则时按 MOD 名兜底）。
  * 规格：docs/15-mod-manager.md
  */
 import { defineComponent, h } from 'vue'

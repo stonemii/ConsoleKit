@@ -330,7 +330,8 @@ pub struct Plan {
 pub struct Candidate {
     pub mod_id: String,
     pub mod_name: String,
-    pub priority: i64,
+    /// 生效顺序下标（0 最早；由覆盖规则 + 名称基准决定，与列表展示顺序无关）
+    pub order: i64,
     pub src: PathBuf,
     pub size: u64,
     pub hash: String,

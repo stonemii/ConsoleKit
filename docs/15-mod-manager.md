@@ -603,3 +603,50 @@ pub struct GameProfile {
 ### 已知边界
 
 - `generic` 档不做 archive 解析（`.archive` 是 REDengine 的容器），它的资源级冲突恒为 0。
+
+
+---
+
+## 10.10 列表整理与冲突规则（v0.3.99）
+
+### 移除「优先级」：列表顺序只做整理
+
+- 迁移 15：`mods_item.priority` / `mods_profile_item.priority` 改名 `sort_order`，并新增
+  `kind` 列（`'mod'` 正常 MOD / `'divider'` 列表分割线）。
+- 冲突胜负**只由覆盖规则（`mods_override`）决定**；没有规则时按 MOD 名（忽略大小写、字典序）兜底，
+  与列表怎么排无关。`modlist.txt`、部署计划、冲突面板都按这套「覆盖规则 + 名称基准」的生效顺序计算。
+- UI 去掉了列表的「优先级」列、详情里的优先级输入、排序菜单里的「按优先级」与行内改数字；
+  排序下拉改为「手动顺序 / 名称 A→Z / 名称 Z→A / 最近安装 / 最早安装」。
+- 拖动与上移/下移只改列表展示顺序（`sort_order`），**不触发同步部署**；后端移除 `mod_set_priority` 命令。
+- Profile、部署快照、清单导入导出记录的是列表顺序；旧清单/旧快照里的 `priority` 字段仍兼容读取。
+
+### 新建空 MOD 移到右键菜单
+
+- 详情底部的「空 MOD 名称，回车创建」输入框已移除；改为在列表空白处或 MOD 行右键 →「新建空 MOD…」弹窗输入名称。
+
+### MOD 组：勾选批量加入 / 移出
+
+- 新增命令 `tag_set_members { tagId, modIds }`：整体替换某个 MOD 组的成员（只允许当前游戏的正常 MOD）。
+- 顶栏 MOD 组区域每个组新增 ✎ 按钮、末尾新增「＋ 组」按钮，打开组管理弹窗：
+  可改组名、搜索 MOD、勾选/取消成员（全选当前、清空）、保存后一次性写入；也支持删除该组。
+- 原有「多选 → 加入组」保留。
+
+### N 网依赖列表（GraphQL v2）
+
+- 新增命令 `nexus_requirements { id }`：对当前 MOD 的 N 网来源（`nexus_game/nexus_mod_id` 或 `source_url`）调用
+  公开 GraphQL v2 `https://api.nexusmods.com/v2/graphql`，查询 `mod.modRequirements`：
+  - `nexusRequirements.nodes`：站内依赖（`modId / modName / notes / externalRequirement`）与站外链接（`url`）
+  - `dlcRequirements`：资料片要求（`gameExpansion.name / notes`）
+- 先 `game(domainName)` 取数字 `gameId`，再查 `mod(modId, gameId)`；**公开 MOD 无需 API key**（填了 key 会附带 `apikey` 头）。
+- 返回 `{ game, modId, modName, items: [{ name, modId, url, notes, kind: mod|external|dlc, inLibrary, enabled, localId }] }`，
+  按 `mods_item.nexus_mod_id` 或名称标出「已在库 / 已装未启用 / 未安装」。
+- UI：MOD 详情「依赖」行与右键菜单（有 N 网来源时）新增「从 N 网获取」，弹窗勾选依赖后
+  「写入依赖声明」会合并到 `mods_require`，之后「依赖体检」即可检查缺失/停用。
+
+### 列表分割线
+
+- `divider_add { title, afterId? }` 新增一条 `kind='divider'` 的记录（`name` 即标题，`enabled=0`，不参与部署/冲突/统计/扫描）；
+  `mod_update` 改名、`mod_remove` 删除；列表空白处 / 行右键可「添加分割线…」「重命名分割线…」「删除分割线」。
+- 样式：金色双侧渐变连线 + 居中胶囊标题 + 柔和光晕，行高与普通行一致（虚拟列表按 54px 计）。
+- 只在「手动顺序 + 无分类/组/搜索筛选」时显示；切换到名称/时间排序或筛选时自动隐藏，避免干扰筛选结果。
+- 工具栏新增「＋ 分割线」按钮（默认插在当前选中 MOD 下方，未选中则追加到末尾）。
