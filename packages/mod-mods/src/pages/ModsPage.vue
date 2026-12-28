@@ -52,6 +52,8 @@ const emptyOpen = ref(false)
 const catDraft = ref('')
 /** 侧栏「标签管理」的新建输入框 */
 const sidebarTagDraft = ref('')
+/** 左侧栏管理页签：分类 / 标签（与列表的分类、标签两列对应） */
+const sideTab = ref<'cat' | 'tags'>('cat')
 /** 分类行内重命名（双击或点 ✎） */
 const renamingCat = ref('')
 const renameDraft = ref('')
@@ -1289,6 +1291,14 @@ async function createTag() {
   } catch (e) {
     store.flash('error', String(e))
   }
+}
+
+/** 标签列头的管理入口：把左侧栏切到「标签」页并滚回顶部 */
+function openTagManager() {
+  sideTab.value = 'tags'
+  void nextTick(() => {
+    document.querySelector<HTMLElement>('.cat-pane')?.scrollTo({ top: 0, behavior: 'smooth' })
+  })
 }
 
 /** 侧栏新建标签：建完直接打开成员管理弹窗，可顺手勾选成员 / 改名 / 删除 */
@@ -2597,141 +2607,175 @@ function kb(n: number): string {
             </div>
           </div>
         </div>
-        <div class="pane-title">CATEGORIES</div>
-        <button class="cat-row" :class="{ on: activeCat === 'all' }" type="button" @click="activeCat = 'all'">
-          <span>全部</span><span class="n">{{ store.mods.length }}</span>
-        </button>
-        <template v-for="c in store.categories" :key="c.id">
-          <div v-if="renamingCat === c.id" class="cat-row editing">
-            <input
-              v-model="renameDraft"
-              class="cat-rename"
-              type="text"
-              maxlength="40"
-              spellcheck="false"
-              aria-label="分类新名称"
-              @keydown.enter.prevent="commitRenameCategory(c)"
-              @keydown.esc.prevent="cancelRenameCategory"
-              @blur="commitRenameCategory(c)"
-            />
-          </div>
+        <div class="side-tabs" role="tablist" aria-label="分类与标签管理">
           <button
-            v-else
-            class="cat-row"
-            :class="{ on: activeCat === c.id }"
+            class="side-tab"
+            :class="{ on: sideTab === 'cat' }"
+            role="tab"
             type="button"
-            :title="`双击重命名「${c.name}」`"
-            @click="activeCat = c.id"
-            @dblclick.prevent="startRenameCategory(c)"
+            :aria-selected="sideTab === 'cat'"
+            title="管理分类：新建、重命名、删除"
+            @click="sideTab = 'cat'"
           >
-            <span class="cat-name">{{ c.name }}</span>
-            <span class="n">{{ store.byCategory[c.id] ?? 0 }}</span>
-            <span
+            <span>分类</span>
+            <span class="side-tab-n">{{ store.categories.length }}</span>
+          </button>
+          <button
+            class="side-tab"
+            :class="{ on: sideTab === 'tags' }"
+            role="tab"
+            type="button"
+            :aria-selected="sideTab === 'tags'"
+            title="管理标签：新建、改名、勾选成员、删除"
+            @click="sideTab = 'tags'"
+          >
+            <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+              <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+            </svg>
+            <span>标签</span>
+            <span class="side-tab-n">{{ store.tags.length }}</span>
+          </button>
+        </div>
+
+        <template v-if="sideTab === 'cat'">
+          <button class="cat-row" :class="{ on: activeCat === 'all' }" type="button" @click="activeCat = 'all'">
+            <span>全部</span><span class="n">{{ store.mods.length }}</span>
+          </button>
+          <template v-for="c in store.categories" :key="c.id">
+            <div v-if="renamingCat === c.id" class="cat-row editing">
+              <input
+                v-model="renameDraft"
+                class="cat-rename"
+                type="text"
+                maxlength="40"
+                spellcheck="false"
+                aria-label="分类新名称"
+                @keydown.enter.prevent="commitRenameCategory(c)"
+                @keydown.esc.prevent="cancelRenameCategory"
+                @blur="commitRenameCategory(c)"
+              />
+            </div>
+            <button
+              v-else
+              class="cat-row"
+              :class="{ on: activeCat === c.id }"
+              type="button"
+              :title="`双击重命名「${c.name}」`"
+              @click="activeCat = c.id"
+              @dblclick.prevent="startRenameCategory(c)"
+            >
+              <span class="cat-name">{{ c.name }}</span>
+              <span class="n">{{ store.byCategory[c.id] ?? 0 }}</span>
+              <span
+                class="cat-x cat-edit"
+                :title="`重命名分类 ${c.name}`"
+                :aria-label="`重命名分类 ${c.name}`"
+                @click.stop="startRenameCategory(c)"
+              >
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
+                </svg>
+              </span>
+              <span class="cat-x" :title="`删除分类 ${c.name}`" :aria-label="`删除分类 ${c.name}`" @click.stop="removeCategory(c.id)">✕</span>
+            </button>
+          </template>
+          <button
+            class="cat-row"
+            :class="{ on: activeCat === '' }"
+            type="button"
+            @click="activeCat = ''"
+          >
+            <span>未分类</span><span class="n">{{ store.uncategorized }}</span>
+          </button>
+          <input
+            v-model="catDraft"
+            class="cat-input"
+            type="text"
+            placeholder="新分类名，回车创建"
+            spellcheck="false"
+            @keydown.enter.prevent="createCategory"
+          />
+        </template>
+
+        <template v-else>
+          <div class="tag-pane-head">
+            <span class="tag-pane-hint">点标签筛选 · 行尾 ✎ 管理</span>
+            <button
+              class="pane-add"
+              type="button"
+              title="新建标签并勾选成员"
+              @click="openGroupDialog(null)"
+            >
+              ＋ 新建
+            </button>
+          </div>
+          <div
+            class="cat-row tag-nav-row"
+            :class="{ on: !tagFilter }"
+            role="button"
+            tabindex="0"
+            title="显示全部 MOD（清除标签筛选）"
+            @click="tagFilter = ''"
+            @keydown.enter.prevent="tagFilter = ''"
+            @keydown.space.prevent="tagFilter = ''"
+          >
+            <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+              <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+            </svg>
+            <span class="cat-name">全部标签</span>
+            <span class="n">{{ store.mods.length }}</span>
+          </div>
+          <div v-if="!store.tags.length" class="side-empty">还没有标签，输入名称回车创建</div>
+          <div
+            v-for="t in store.tags"
+            :key="t.id"
+            class="cat-row tag-nav-row"
+            :class="{ on: tagFilter === t.id }"
+            role="button"
+            tabindex="0"
+            :title="`${t.name}：启用 ${t.enabledCount} / 共 ${t.count} 个 MOD；点击按标签筛选`"
+            @click="tagFilter = tagFilter === t.id ? '' : t.id"
+            @keydown.enter.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
+            @keydown.space.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
+          >
+            <svg
+              class="tag-ico"
+              :style="tagStyle(t)"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
+              <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
+            </svg>
+            <span class="cat-name">{{ t.name }}</span>
+            <span class="n">{{ t.count }}</span>
+            <button
               class="cat-x cat-edit"
-              :title="`重命名分类 ${c.name}`"
-              :aria-label="`重命名分类 ${c.name}`"
-              @click.stop="startRenameCategory(c)"
+              type="button"
+              :title="`管理标签「${t.name}」：改名 / 勾选成员 / 删除`"
+              :aria-label="`管理标签 ${t.name}`"
+              @click.stop="openGroupDialog(t)"
             >
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
               </svg>
-            </span>
-            <span class="cat-x" :title="`删除分类 ${c.name}`" :aria-label="`删除分类 ${c.name}`" @click.stop="removeCategory(c.id)">✕</span>
-          </button>
+            </button>
+          </div>
+          <input
+            v-model="sidebarTagDraft"
+            class="cat-input tag-input-side"
+            type="text"
+            placeholder="新标签名，回车创建"
+            spellcheck="false"
+            @keydown.enter.prevent="createSidebarTag"
+          />
         </template>
-        <button
-          class="cat-row"
-          :class="{ on: activeCat === '' }"
-          type="button"
-          @click="activeCat = ''"
-        >
-          <span>未分类</span><span class="n">{{ store.uncategorized }}</span>
-        </button>
-        <input
-          v-model="catDraft"
-          class="cat-input"
-          type="text"
-          placeholder="新分类名，回车创建"
-          spellcheck="false"
-          @keydown.enter.prevent="createCategory"
-        />
-
-        <div class="pane-title tags-title">
-          <span>TAGS · 标签</span>
-          <button
-            class="pane-add"
-            type="button"
-            title="新建标签并勾选成员"
-            @click="openGroupDialog(null)"
-          >
-            ＋ 新建
-          </button>
-        </div>
-        <div
-          class="cat-row tag-nav-row"
-          :class="{ on: !tagFilter }"
-          role="button"
-          tabindex="0"
-          title="显示全部 MOD（清除标签筛选）"
-          @click="tagFilter = ''"
-          @keydown.enter.prevent="tagFilter = ''"
-          @keydown.space.prevent="tagFilter = ''"
-        >
-          <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
-            <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
-            <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
-          </svg>
-          <span class="cat-name">全部标签</span>
-          <span class="n">{{ store.mods.length }}</span>
-        </div>
-        <div v-if="!store.tags.length" class="side-empty">还没有标签，输入名称回车创建</div>
-        <div
-          v-for="t in store.tags"
-          :key="t.id"
-          class="cat-row tag-nav-row"
-          :class="{ on: tagFilter === t.id }"
-          role="button"
-          tabindex="0"
-          :title="`${t.name}：启用 ${t.enabledCount} / 共 ${t.count} 个 MOD；点击按标签筛选`"
-          @click="tagFilter = tagFilter === t.id ? '' : t.id"
-          @keydown.enter.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
-          @keydown.space.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
-        >
-          <svg
-            class="tag-ico"
-            :style="tagStyle(t)"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
-            <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
-          </svg>
-          <span class="cat-name">{{ t.name }}</span>
-          <span class="n">{{ t.count }}</span>
-          <button
-            class="cat-x cat-edit"
-            type="button"
-            :title="`管理标签「${t.name}」：改名 / 勾选成员 / 删除`"
-            :aria-label="`管理标签 ${t.name}`"
-            @click.stop="openGroupDialog(t)"
-          >
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
-            </svg>
-          </button>
-        </div>
-        <input
-          v-model="sidebarTagDraft"
-          class="cat-input tag-input-side"
-          type="text"
-          placeholder="新标签名，回车创建"
-          spellcheck="false"
-          @keydown.enter.prevent="createSidebarTag"
-        />
       </aside>
 
       <!-- 中：列表 -->
@@ -2907,6 +2951,18 @@ function kb(n: number): string {
               <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
             </svg>
             标签
+            <button
+              class="th-manage"
+              type="button"
+              title="管理标签：左侧栏切到「标签」页"
+              aria-label="管理标签"
+              @click.stop="openTagManager()"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4z" />
+                <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" />
+              </svg>
+            </button>
           </span>
           <span class="col-ov" title="覆盖选项：覆盖 / 被覆盖数量，点击设置谁覆盖谁">覆盖</span>
           <span class="col-conf" title="路径冲突：由「覆盖规则」决定谁覆盖谁">冲突</span>
@@ -8821,6 +8877,31 @@ function kb(n: number): string {
   height: 11px;
   color: var(--m-gold);
 }
+.mods-page .list-head .th-manage {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin-left: 1px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--m-text-3);
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.mods-page .list-head .th-manage svg {
+  width: 11px;
+  height: 11px;
+  display: block;
+}
+.mods-page .list-head .th-manage:hover {
+  color: var(--m-gold);
+  background: rgba(255, 215, 94, 0.12);
+  border-color: rgba(255, 215, 94, 0.38);
+}
 .mods-page .col-tags {
   display: flex;
   align-items: center;
@@ -9222,12 +9303,69 @@ function kb(n: number): string {
   opacity: 0.9;
 }
 
-/* ---- 侧栏：标签管理 ---- */
-.mods-page .tags-title {
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px solid var(--m-line);
+/* ---- 侧栏：分类 / 标签 页签 ---- */
+.mods-page .side-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  margin: 2px 0 8px;
+  border-radius: 9px;
+  border: 1px solid var(--m-line);
+  background: rgba(10, 8, 4, 0.55);
+}
+.mods-page .side-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 4px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--m-text-3);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.mods-page .side-tab .tag-ico {
+  width: 10px;
+  height: 10px;
+}
+.mods-page .side-tab:hover {
+  color: var(--m-text);
+  background: rgba(255, 255, 255, 0.04);
+}
+.mods-page .side-tab.on {
+  color: #fff0b8;
+  border-color: rgba(255, 215, 94, 0.42);
+  background: linear-gradient(90deg, rgba(255, 215, 94, 0.17), rgba(255, 215, 94, 0.05));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+.mods-page .side-tab-n {
+  font: 600 8.5px/1 var(--m-mono);
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--m-text-3);
+}
+.mods-page .side-tab.on .side-tab-n {
+  color: var(--m-gold);
+  background: rgba(255, 215, 94, 0.14);
+}
+.mods-page .tag-pane-head {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 6px;
+  margin: 0 2px 4px;
+}
+.mods-page .tag-pane-hint {
+  font-size: 9.5px;
+  color: var(--m-text-3);
+  line-height: 1.3;
 }
 .mods-page .pane-add {
   margin-left: auto;
