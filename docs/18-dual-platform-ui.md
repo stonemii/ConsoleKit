@@ -272,3 +272,15 @@ export function shortcut(kind: 'palette' | 'capture' | 'save' | 'undo' | 'redo' 
   - **设置** 成为独立按钮（齿轮图标 + 文案），直接打开 MOD 设置弹窗；
   - **多选** 移入列表工具栏快捷操作（`多选 / 退出多选` 胶囊按钮，开启时金色高亮），紧邻全部启用 / 全部停用 / 扫描磁盘；
 - 侧栏抽屉本身、MOD 金色主题与切换游戏入口保持不变。
+
+
+---
+
+## 10. 安装器图标修复（v0.3.94）
+
+- `ConsoleKit.exe` / 托盘 / 窗口图标来自 `bundle.icon` 里的 `icons/icon.ico`（C 环），本身已正确嵌入；
+- 但 NSIS 安装器（`ConsoleKit_*_x64-setup.exe`）默认使用 **NSIS 自带的下载地球图标**（不是 Tauri 默认图标），
+  因为之前没有配置 `bundle.windows.nsis.installerIcon`；
+- 现已在 `tauri.conf.json` 增加 `bundle.windows.nsis.installerIcon / uninstallerIcon = "icons/icon.ico"`，
+  安装器与卸载器也显示 C 图标；若本机桌面 / 任务栏仍显示旧图标，属于 Windows 图标缓存或旧快捷方式，
+  取消固定后重新固定 / 重建快捷方式（或清理 iconcache）即可。

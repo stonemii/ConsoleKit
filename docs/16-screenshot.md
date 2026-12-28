@@ -150,3 +150,19 @@ v0.3.77 中 `.ann-selection` 已用绝对 CSS 坐标定位，而内部 `.ann-han
 - 当前交互式截图抓取**主显示器**并铺满该屏（`display=0`）；多显示器下其它屏保持实时，后续可扩展为逐屏覆盖窗。
 - 远程桌面 / 无头会话中 `CGGetActiveDisplayList` 可能返回 0 个显示器，此时报错并提示改用「导入图片」。
 - 真机截屏自检：`cargo test -p ck-mod-screenshot -- --ignored`（需要有显示器与录屏权限）。
+
+
+## Windows 抓屏改用 WGC（v0.3.94）
+
+- **现象**：Windows 11 截图时，资源管理器 / 文件夹窗口在冻结帧里变成半透明或透明，能透出桌面。
+- **根因**：`xcap 0.10.1` 默认未启用 `wgc` 特性，Windows 抓屏走 `gdi.rs` 的
+  `BitBlt(GetWindowDC(GetDesktopWindow()), ..., SRCCOPY)` —— **没有带 `CAPTUREBLT`**，
+  且是 GDI 视角抓屏：分层窗口（`WS_EX_LAYERED`）与 DWM 合成 / 亚克力 / DirectComposition
+  的内容（Win11 资源管理器等）不会进入位图，被当成透明区域，冻结帧里就出现「窗口变透明」。
+- **修复**：
+  - Windows 目标为 `xcap` 启用 `wgc` 特性，改为 Windows Graphics Capture 直接抓 DWM 合成后的画面，
+    资源管理器、终端、浏览器等窗口与真实桌面一致；
+  - WGC 不可用时（老系统 / 远程会话 / 驱动异常）回退到自带 `gdi_capture_rect()`：
+    `BitBlt` 带上 `SRCCOPY | CAPTUREBLT`，仍能包含分层窗口；
+  - 抓帧后统一把 alpha 压成 255，避免合成帧 alpha 为 0 时 PNG 出现透明洞。
+- 新增 `windows`（`Win32_Graphics_Gdi`）作为 Windows 目标的直接依赖，仅用于 GDI 回退。

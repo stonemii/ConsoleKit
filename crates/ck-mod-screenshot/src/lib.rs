@@ -432,9 +432,44 @@ impl ScreenshotModule {
                 .get(want_display.saturating_sub(1))
                 .unwrap_or(&monitors[0])
         };
-        let img = monitor
-            .capture_image()
-            .map_err(|e| KernelError::Module(format!("截屏失败（macOS 需在「系统设置 → 隐私与安全性 → 屏幕录制」授权）: {e}")))?;
+        // Windows：xcap 启用 wgc 后走 Windows Graphics Capture，直接抓 DWM 合成结果，
+        // 资源管理器 / 终端 / Chrome 等分层或硬件合成窗口不会再被 GDI BitBlt 抠成透明；
+        // WGC 不可用（老系统 / 远程会话 / 显卡驱动异常）时回退到带 CAPTUREBLT 的 GDI 抓屏。
+        let mut img = match monitor.capture_image() {
+            Ok(img) => img,
+            Err(e) => {
+                #[cfg(windows)]
+                {
+                    let (mx, my, mw, mh) = (
+                        monitor.x().unwrap_or(0),
+                        monitor.y().unwrap_or(0),
+                        monitor.width().unwrap_or(0),
+                        monitor.height().unwrap_or(0),
+                    );
+                    match gdi_capture_rect(mx, my, mw, mh) {
+                        Ok(fallback) => {
+                            eprintln!("[screenshot] WGC 抓屏失败，已回退 GDI：{e}");
+                            fallback
+                        }
+                        Err(fb_err) => {
+                            return Err(KernelError::Module(format!(
+                                "截屏失败（WGC: {e}；GDI 回退: {fb_err}）"
+                            )));
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    return Err(KernelError::Module(format!(
+                        "截屏失败（macOS 需在「系统设置 → 隐私与安全性 → 屏幕录制」授权）: {e}"
+                    )));
+                }
+            }
+        };
+        // 部分合成抓帧的 alpha 通道可能为 0：统一压成不透明，避免后续 PNG 出现透明洞。
+        for px in img.pixels_mut() {
+            px.0[3] = 255;
+        }
         // macOS 未授予「屏幕录制」时 CGWindowListCreateImage 常返回全透明/全黑图而不报错：
         // 主动识别并给出明确指引，避免用户以为截到了一张黑图。
         if is_blank(&img) {
@@ -1095,6 +1130,80 @@ fn normalize_window_z(z: i32) -> i32 {
 #[cfg(not(target_os = "windows"))]
 fn normalize_window_z(z: i32) -> i32 {
     z
+}
+
+/// Windows GDI 回退抓屏：必须带 `CAPTUREBLT`，否则分层窗口（WS_EX_LAYERED）不会进入位图。
+/// 仅在 WGC 不可用时使用；正常路径是上面的 WGC。
+#[cfg(windows)]
+fn gdi_capture_rect(x: i32, y: i32, w: u32, h: u32) -> Result<RgbaImage, String> {
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+        ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
+        ROP_CODE, SRCCOPY,
+    };
+    if w == 0 || h == 0 {
+        return Err("显示器尺寸为 0".into());
+    }
+    let (wi, hi) = (w as i32, h as i32);
+    unsafe {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, wi, hi);
+        let old = SelectObject(mem, bmp.into());
+        let blt = BitBlt(
+            mem,
+            0,
+            0,
+            wi,
+            hi,
+            Some(screen),
+            x,
+            y,
+            ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
+        );
+        let result = match blt {
+            Ok(()) => {
+                let mut bi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: wi,
+                        biHeight: -hi,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biSizeImage: (w * h * 4) as u32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut buf = vec![0u8; (w * h * 4) as usize];
+                let lines = GetDIBits(
+                    mem,
+                    bmp,
+                    0,
+                    h,
+                    Some(buf.as_mut_ptr().cast()),
+                    &mut bi,
+                    DIB_RGB_COLORS,
+                );
+                if lines == 0 {
+                    Err("GetDIBits 失败".to_string())
+                } else {
+                    for px in buf.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                        px[3] = 255;
+                    }
+                    RgbaImage::from_raw(w, h, buf).ok_or_else(|| "RgbaImage 构造失败".to_string())
+                }
+            }
+            Err(e) => Err(format!("BitBlt 失败: {e}")),
+        };
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        result
+    }
 }
 
 fn is_blank(img: &RgbaImage) -> bool {

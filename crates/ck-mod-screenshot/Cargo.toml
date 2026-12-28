@@ -1,6 +1,6 @@
 [package]
 name = "ck-mod-screenshot"
-version = "0.3.93"
+version = "0.3.94"
 edition = "2021"
 
 [dependencies]
@@ -13,3 +13,10 @@ base64 = "0.22"
 chrono = "0.4"
 # 跨平台屏幕捕获（Windows GDI/DXGI · macOS ScreenCaptureKit · Linux X11/Wayland）
 xcap = "0.10.1"
+
+# Windows：启用 WGC（Windows Graphics Capture）抓取 DWM 合成结果，
+# 否则 xcap 走 GDI BitBlt 且不带 CAPTUREBLT，资源管理器等分层/亚克力窗口会被抓成透明。
+# windows 仅用于 WGC 不可用时的 GDI+CAPTUREBLT 回退。
+[target.'cfg(target_os = "windows")'.dependencies]
+xcap = { version = "0.10.1", features = ["wgc"] }
+windows = { version = "0.62", features = ["Win32_Graphics_Gdi"] }
