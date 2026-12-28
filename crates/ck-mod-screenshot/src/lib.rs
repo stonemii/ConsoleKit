@@ -1170,7 +1170,7 @@ fn gdi_capture_rect(x: i32, y: i32, w: u32, h: u32) -> Result<RgbaImage, String>
                         biHeight: -hi,
                         biPlanes: 1,
                         biBitCount: 32,
-                        biSizeImage: (w * h * 4) as u32,
+                        biSizeImage: w * h * 4,
                         biCompression: BI_RGB.0,
                         ..Default::default()
                     },
@@ -1189,7 +1189,7 @@ fn gdi_capture_rect(x: i32, y: i32, w: u32, h: u32) -> Result<RgbaImage, String>
                 if lines == 0 {
                     Err("GetDIBits 失败".to_string())
                 } else {
-                    for px in buf.chunks_exact_mut(4) {
+                    for px in buf.as_chunks_mut::<4>().0 {
                         px.swap(0, 2);
                         px[3] = 255;
                     }
