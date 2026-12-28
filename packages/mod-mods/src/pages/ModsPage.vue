@@ -2800,6 +2800,7 @@ function kb(n: number): string {
           <span class="col-drag" title="按住拖动调整列表顺序（只改展示顺序）">拖动</span>
           <span class="col-cover" aria-hidden="true" />
           <span class="col-name">MOD</span>
+          <span class="col-cat" title="MOD 分类（左侧可新建/重命名）">分类</span>
           <span class="col-tags" title="MOD 组标签：一个 MOD 可属于多个组">
             <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
               <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
@@ -2807,6 +2808,7 @@ function kb(n: number): string {
             </svg>
             标签
           </span>
+          <span class="col-ov" title="覆盖选项：覆盖 / 被覆盖数量，点击设置谁覆盖谁">覆盖</span>
           <span class="col-conf" title="路径冲突：由「覆盖规则」决定谁覆盖谁">冲突</span>
           <span class="col-up" title="列表上移">上移</span>
           <span class="col-down" title="列表下移">下移</span>
@@ -2938,15 +2940,14 @@ function kb(n: number): string {
               <span class="meta-row">
                 <span v-if="it.version" class="ver">v{{ it.version }}</span>
                 <span v-if="it.author" class="author">{{ it.author }}</span>
-                <span class="cat-tag">{{ categoryNameOf(it) }}</span>
-                <span
-                  v-if="it.overrideOut || it.overrideIn"
-                  class="tag-chip rule"
-                  :title="`覆盖规则：覆盖 ${it.overrideOut} 个 / 被 ${it.overrideIn} 个覆盖（右键可改）`"
-                >
-                  ⇄{{ it.overrideOut }}/{{ it.overrideIn }}
-                </span>
               </span>
+            </span>
+            <span
+              class="col-cat"
+              :class="{ none: !it.categoryId }"
+              :title="`分类：${categoryNameOf(it)}`"
+            >
+              {{ categoryNameOf(it) }}
             </span>
             <span
               class="col-tags"
@@ -2968,6 +2969,25 @@ function kb(n: number): string {
                 </span>
                 <span v-if="it.tags.length > 2" class="tag-more">+{{ it.tags.length - 2 }}</span>
               </template>
+            </span>
+            <span class="col-ov">
+              <button
+                class="ov-btn"
+                :class="{ on: it.overrideOut || it.overrideIn }"
+                type="button"
+                :title="`覆盖选项：覆盖 ${it.overrideOut} 个 / 被 ${it.overrideIn} 个覆盖 · 点击设置谁覆盖谁`"
+                :aria-label="`设置 ${it.name} 的覆盖选项`"
+                @click.stop="openOverride(it)"
+              >
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 5.2h9.4M10.1 2.8 12.5 5.2 10.1 7.6" />
+                  <path d="M13 10.8H3.6M5.9 8.4 3.5 10.8l2.4 2.4" />
+                </svg>
+                <span v-if="it.overrideOut || it.overrideIn" class="ov-count">
+                  {{ it.overrideOut }}/{{ it.overrideIn }}
+                </span>
+                <span v-else class="ov-none">—</span>
+              </button>
             </span>
             <span class="col-conf">
               <button
@@ -6402,8 +6422,8 @@ function kb(n: number): string {
 .list-head,
 .row {
   display: grid;
-  /* 拖动 34 | 封面 64 | MOD 1fr | 标签 118 | 冲突 108 | 上移 34 | 下移 34 | 启用 40 */
-  grid-template-columns: 34px 64px minmax(0, 1fr) 118px 108px 34px 34px 40px;
+  /* 拖动 34 | 封面 64 | MOD 1fr | 分类 96 | 标签 118 | 覆盖 64 | 冲突 108 | 上移 34 | 下移 34 | 启用 40 */
+  grid-template-columns: 34px 64px minmax(0, 1fr) 96px 118px 64px 108px 34px 34px 40px;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;
@@ -7316,7 +7336,7 @@ function kb(n: number): string {
 .mods-page .list-head,
 .mods-page .row {
   display: grid;
-  grid-template-columns: 24px 42px minmax(0, 1fr) 112px 102px 24px 24px 40px;
+  grid-template-columns: 24px 42px minmax(0, 1fr) 76px 104px 54px 96px 24px 24px 40px;
   align-items: center;
   column-gap: 8px;
 }
@@ -7532,16 +7552,66 @@ function kb(n: number): string {
   text-overflow: ellipsis;
   color: var(--m-text-2);
 }
-.mods-page .meta-row .cat-tag {
-  flex: none;
-  padding: 0 6px;
-  height: 15px;
-  line-height: 15px;
-  border-radius: 999px;
-  border: 1px solid var(--m-line);
-  background: rgba(255, 255, 255, 0.03);
+/* 分类独立一列：纯文本，不套标签外壳 */
+.mods-page .col-cat {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
   color: var(--m-text-2);
+  font-size: 10.5px;
+}
+.mods-page .col-cat.none {
+  color: var(--m-text-3);
+  opacity: 0.72;
+}
+.mods-page .col-ov {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+}
+.mods-page .ov-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 24px;
+  min-width: 36px;
+  max-width: 100%;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--m-text-3);
+  font: 600 9px/1 var(--m-mono);
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.mods-page .ov-btn svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+.mods-page .ov-btn.on {
+  color: var(--m-amber);
+  background: rgba(255, 209, 102, 0.1);
+  border-color: rgba(255, 209, 102, 0.26);
+}
+.mods-page .ov-btn:hover {
+  color: var(--m-gold);
+  background: rgba(255, 215, 94, 0.13);
+  border-color: rgba(255, 215, 94, 0.4);
+}
+.mods-page .ov-count {
+  font-family: var(--m-mono);
   font-size: 9px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.mods-page .ov-none {
+  opacity: 0.65;
 }
 .mods-page .tag-chip {
   padding: 1px 6px;
@@ -9064,7 +9134,7 @@ function kb(n: number): string {
   }
   .mods-page .list-head,
   .mods-page .row {
-    grid-template-columns: 22px 38px minmax(0, 1fr) 92px 84px 22px 22px 36px;
+    grid-template-columns: 22px 38px minmax(0, 1fr) 64px 86px 46px 80px 22px 22px 36px;
     column-gap: 6px;
   }
   .mods-page .mh-count {
@@ -9074,7 +9144,7 @@ function kb(n: number): string {
 @media (max-width: 1040px) {
   .mods-page .list-head,
   .mods-page .row {
-    grid-template-columns: 22px 38px minmax(0, 1fr) 22px 22px 36px;
+    grid-template-columns: 22px 38px minmax(0, 1fr) 64px 46px 22px 22px 36px;
   }
   .mods-page .list-head .col-conf,
   .mods-page .row .col-conf,
