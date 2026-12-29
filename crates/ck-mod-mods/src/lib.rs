@@ -4306,7 +4306,7 @@ impl ModsHandle {
         let snap = self.snapshot_state().unwrap_or_else(|_| "[]".into());
         self.log_deploy_snapshot("deploy", failed == 0, &detail, &snap);
         if failed == 0 {
-            self.clear_deploy_dirty(&self.active_game().id);
+            self.clear_deploy_dirty(self.active_game().id);
         }
         self.changed("deploy");
         Ok(json!({

@@ -917,11 +917,16 @@ impl CommandHandle {
                 if let Some(p) = pid {
                     kill_process_tree(p);
                 }
-                if let Ok(entry) = self.runs.pty.lock().map(|m| m.get(&(run_id as u64)).cloned()) {
-                    if let Some(e) = entry {
-                        if let Ok(mut guard) = e.lock() {
-                            let _ = guard.killer.kill();
-                        }
+                let entry = self
+                    .runs
+                    .pty
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&(run_id as u64)).cloned());
+                if let Some(e) = entry {
+                    let guard = e.lock();
+                    if let Ok(mut guard) = guard {
+                        let _ = guard.killer.kill();
                     }
                 }
             }

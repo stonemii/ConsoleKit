@@ -1160,6 +1160,7 @@ struct MonitorShot {
 ///
 /// - `min_x / min_y`：虚拟桌面联合包围盒原点（可为负，副屏在主屏左边/上边）；
 /// - `frame_scale`：原生坐标 → 冻结帧像素的倍率（Windows/Linux 为 1，macOS 为逻辑点 × 主屏 DPI）。
+///
 /// 显示器与显示器之间若存在虚拟空隙（非矩形排布），空隙填深色底。
 fn compose_desktop_frame(
     shots: &[MonitorShot],
