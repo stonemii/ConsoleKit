@@ -758,15 +758,17 @@ fn create_overlay_window(
         .build()
         .map_err(|e| format!("创建截图覆盖层窗口失败: {e}"))?;
 
-    // 按显示器几何精确铺满目标显示器：Windows 用物理像素，macOS 用逻辑点（CGDisplayBounds）
+    // 按虚拟桌面联合几何精确铺满所有显示器：Windows 用物理像素，macOS 用逻辑点。
+    // 多屏时窗口可能跨越不同 DPI 的显示器：先落位再设尺寸，避免移动过程中触发
+    // WM_DPICHANGED 建议矩形把刚刚设好的联合尺寸改回单屏大小。
     #[cfg(windows)]
     {
         use tauri::{PhysicalPosition, PhysicalSize};
         let _ = (mon_w, mon_h);
-        win.set_size(PhysicalSize::new(frame_w.round() as u32, frame_h.round() as u32))
-            .map_err(|e| format!("设置覆盖层尺寸失败: {e}"))?;
         win.set_position(PhysicalPosition::new(mon_x.round() as i32, mon_y.round() as i32))
             .map_err(|e| format!("设置覆盖层位置失败: {e}"))?;
+        win.set_size(PhysicalSize::new(frame_w.round() as u32, frame_h.round() as u32))
+            .map_err(|e| format!("设置覆盖层尺寸失败: {e}"))?;
     }
     #[cfg(not(windows))]
     {

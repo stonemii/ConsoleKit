@@ -405,36 +405,9 @@ impl ScreenshotModule {
             .and_then(|v| serde_json::to_string(v).ok())
     }
 
-    /// 抓取目标显示器的冻结帧，并一并返回该显示器的原生几何与 DPI 缩放。
-    ///
-    /// 坐标系差异（重要）：
-    /// - macOS：`xcap` 的 x/y/width/height 是点（逻辑像素），capture_image 是像素（×2）；
-    /// - Windows：`xcap` 的 x/y/width/height 是物理像素（dmPosition/dmPelsWidth），
-    ///   `scale_factor()` 才是 DPI 缩放（125% → 1.25）。
-    ///
-    /// 因此窗口定位用原生几何，CSS 视口尺寸统一用 `capture 物理像素 / dpi 缩放`。
-    fn grab_monitor(want_display: usize) -> Result<GrabbedMonitor, KernelError> {
-        let monitors = xcap::Monitor::all()
-            .map_err(|e| KernelError::Module(format!("无法枚举显示器（请检查屏幕录制权限）: {e}")))?;
-        if monitors.is_empty() {
-            return Err(KernelError::Module(
-                "未检测到可用显示器（远程会话 / 无头环境无法截屏，可用「导入图片」）".into(),
-            ));
-        }
-        // display=0 时优先主屏；否则按索引取
-        let monitor = if want_display == 0 {
-            monitors
-                .iter()
-                .find(|m| m.is_primary().unwrap_or(false))
-                .unwrap_or(&monitors[0])
-        } else {
-            monitors
-                .get(want_display.saturating_sub(1))
-                .unwrap_or(&monitors[0])
-        };
-        // Windows：xcap 启用 wgc 后走 Windows Graphics Capture，直接抓 DWM 合成结果，
-        // 资源管理器 / 终端 / Chrome 等分层或硬件合成窗口不会再被 GDI BitBlt 抠成透明；
-        // WGC 不可用（老系统 / 远程会话 / 显卡驱动异常）时回退到带 CAPTUREBLT 的 GDI 抓屏。
+    /// 抓取单个显示器的原始像素：Windows 优先 WGC，失败回退带 CAPTUREBLT 的 GDI；
+    /// 统一把 alpha 压成不透明，并拦截全透明/全黑未授权帧。
+    fn capture_monitor_image(monitor: &xcap::Monitor) -> Result<RgbaImage, KernelError> {
         let mut img = match monitor.capture_image() {
             Ok(img) => img,
             Err(e) => {
@@ -477,6 +450,37 @@ impl ScreenshotModule {
                 "截屏结果为空白：请在「系统设置 → 隐私与安全性 → 屏幕录制」授权 ConsoleKit 后重启应用".into(),
             ));
         }
+        Ok(img)
+    }
+
+    /// 抓取指定显示器的冻结帧，并一并返回该显示器的原生几何与 DPI 缩放。
+    ///
+    /// 坐标系差异（重要）：
+    /// - macOS：`xcap` 的 x/y/width/height 是点（逻辑像素），capture_image 是像素（×2）；
+    /// - Windows：`xcap` 的 x/y/width/height 是物理像素（dmPosition/dmPelsWidth），
+    ///   `scale_factor()` 才是 DPI 缩放（125% → 1.25）。
+    ///
+    /// 因此窗口定位用原生几何，CSS 视口尺寸统一用 `capture 物理像素 / dpi 缩放`。
+    fn grab_monitor(want_display: usize) -> Result<GrabbedMonitor, KernelError> {
+        let monitors = xcap::Monitor::all()
+            .map_err(|e| KernelError::Module(format!("无法枚举显示器（请检查屏幕录制权限）: {e}")))?;
+        if monitors.is_empty() {
+            return Err(KernelError::Module(
+                "未检测到可用显示器（远程会话 / 无头环境无法截屏，可用「导入图片」）".into(),
+            ));
+        }
+        // display=0 时优先主屏；否则按索引取
+        let monitor = if want_display == 0 {
+            monitors
+                .iter()
+                .find(|m| m.is_primary().unwrap_or(false))
+                .unwrap_or(&monitors[0])
+        } else {
+            monitors
+                .get(want_display.saturating_sub(1))
+                .unwrap_or(&monitors[0])
+        };
+        let img = Self::capture_monitor_image(monitor)?;
         let dpi = monitor.scale_factor().unwrap_or(1.0).max(0.1);
         Ok(GrabbedMonitor {
             img,
@@ -489,29 +493,85 @@ impl ScreenshotModule {
         })
     }
 
-    /// 所有显示器逻辑坐标的联合包围盒：覆盖层窗口据此铺满整个虚拟桌面
-    fn desktop_bounds() -> (i32, i32, u32, u32) {
-        let monitors = xcap::Monitor::all().unwrap_or_default();
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
+    /// 抓取整个虚拟桌面（所有显示器拼成一张冻结帧），让框选与标注可以跨副屏。
+    ///
+    /// 坐标与像素密度：
+    /// - Windows/Linux：xcap 的显示器坐标/尺寸都是物理像素 → 直接按虚拟桌面坐标 1:1 拼接；
+    /// - macOS：xcap 的坐标/尺寸是逻辑点，截图是背板像素（Retina ×2）→ 以主屏 DPI 为基准
+    ///   把每块屏缩放到统一像素密度后拼接，覆盖层窗口仍按逻辑点铺满整个桌面。
+    fn grab_desktop() -> Result<GrabbedMonitor, KernelError> {
+        let monitors = xcap::Monitor::all()
+            .map_err(|e| KernelError::Module(format!("无法枚举显示器（请检查屏幕录制权限）: {e}")))?;
+        if monitors.is_empty() {
+            return Err(KernelError::Module(
+                "未检测到可用显示器（远程会话 / 无头环境无法截屏，可用「导入图片」）".into(),
+            ));
+        }
+        if monitors.len() == 1 {
+            return Self::grab_monitor(0);
+        }
+        let primary = monitors
+            .iter()
+            .find(|m| m.is_primary().unwrap_or(false))
+            .unwrap_or(&monitors[0]);
+        let base_scale = primary.scale_factor().unwrap_or(1.0).max(0.1);
+
+        let mut shots: Vec<MonitorShot> = Vec::new();
+        let mut first_err: Option<KernelError> = None;
         for m in &monitors {
-            let (Ok(x), Ok(y), Ok(w), Ok(h)) = (m.x(), m.y(), m.width(), m.height()) else {
+            let (Ok(mx), Ok(my), Ok(mw), Ok(mh)) = (m.x(), m.y(), m.width(), m.height()) else {
                 continue;
             };
-            if w == 0 || h == 0 {
+            if mw == 0 || mh == 0 {
                 continue;
             }
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x + w as i32);
-            max_y = max_y.max(y + h as i32);
+            match Self::capture_monitor_image(m) {
+                Ok(image) => shots.push(MonitorShot {
+                    x: mx,
+                    y: my,
+                    width: mw,
+                    height: mh,
+                    image,
+                }),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
         }
-        if max_x <= min_x || max_y <= min_y {
-            return (0, 0, 1920, 1080);
+        if shots.is_empty() {
+            return Err(first_err.unwrap_or_else(|| {
+                KernelError::Module("没有可截取的显示器（请检查屏幕录制权限）".into())
+            }));
         }
-        (min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32)
+        let min_x = shots.iter().map(|s| s.x).min().unwrap_or(0);
+        let min_y = shots.iter().map(|s| s.y).min().unwrap_or(0);
+        let max_x = shots
+            .iter()
+            .map(|s| s.x + s.width as i32)
+            .max()
+            .unwrap_or(min_x + 1);
+        let max_y = shots
+            .iter()
+            .map(|s| s.y + s.height as i32)
+            .max()
+            .unwrap_or(min_y + 1);
+        // Windows/Linux：物理坐标 1:1；macOS：逻辑点 × 主屏 DPI 得到统一像素密度
+        #[cfg(target_os = "macos")]
+        let frame_scale = base_scale as f64;
+        #[cfg(not(target_os = "macos"))]
+        let frame_scale = 1.0f64;
+        let img = compose_desktop_frame(&shots, min_x, min_y, frame_scale);
+        Ok(GrabbedMonitor {
+            img,
+            x: min_x,
+            y: min_y,
+            width: (max_x - min_x).max(1) as u32,
+            height: (max_y - min_y).max(1) as u32,
+            dpi_x: base_scale,
+            dpi_y: base_scale,
+        })
     }
 
     /// 直接抓主显示器全屏入库（兼容旧调用与真机自检；交互式截图走 prepare/commit）
@@ -525,7 +585,13 @@ impl ScreenshotModule {
 
     /// 抓一帧冻结画面并枚举可见窗口（壳层启动覆盖层与旧 prepare 共用）
     fn capture_frame(&self, want_display: usize) -> Result<PreparedFrame, KernelError> {
-        let grabbed = Self::grab_monitor(want_display)?;
+        // display=0：交互式截图抓「整个虚拟桌面」（含所有副屏，支持跨屏框选）；
+        // display=N：只抓第 N 块屏（兼容旧调用/定向抓屏）。
+        let grabbed = if want_display == 0 {
+            Self::grab_desktop()?
+        } else {
+            Self::grab_monitor(want_display)?
+        };
         let GrabbedMonitor { img, x: mon_x, y: mon_y, width: mon_w, height: mon_h, dpi_x, dpi_y } = grabbed;
         let (w, h) = (img.width(), img.height());
         // 窗口边界 → 冻结帧物理像素：mac 窗口坐标是点（×2），Windows 窗口坐标已是物理像素（×1）
@@ -570,7 +636,7 @@ impl ScreenshotModule {
         }
         // 归一化为「z 值小的在上层」，前端命中时按面积小的优先
         windows.sort_by_key(|v| v.z);
-        let (dx, dy, dw, dh) = Self::desktop_bounds();
+        let (dx, dy, dw, dh) = (mon_x, mon_y, mon_w, mon_h);
         Ok(PreparedFrame {
             img, w, h, mon_x, mon_y, mon_w, mon_h, dpi_x, dpi_y,
             display_w, display_h, dx, dy, dw, dh, windows,
@@ -1081,6 +1147,75 @@ impl DomainModule for ScreenshotModule {
     }
 }
 
+/// 一块显示器的截图及其在虚拟桌面原生坐标系里的包围盒
+struct MonitorShot {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    image: RgbaImage,
+}
+
+/// 把多块显示器截图按虚拟桌面坐标拼成一张冻结帧（纯函数，便于单测）。
+///
+/// - `min_x / min_y`：虚拟桌面联合包围盒原点（可为负，副屏在主屏左边/上边）；
+/// - `frame_scale`：原生坐标 → 冻结帧像素的倍率（Windows/Linux 为 1，macOS 为逻辑点 × 主屏 DPI）。
+/// 显示器与显示器之间若存在虚拟空隙（非矩形排布），空隙填深色底。
+fn compose_desktop_frame(
+    shots: &[MonitorShot],
+    min_x: i32,
+    min_y: i32,
+    frame_scale: f64,
+) -> RgbaImage {
+    let max_x = shots
+        .iter()
+        .map(|s| s.x + s.width as i32)
+        .max()
+        .unwrap_or(min_x + 1);
+    let max_y = shots
+        .iter()
+        .map(|s| s.y + s.height as i32)
+        .max()
+        .unwrap_or(min_y + 1);
+    let frame_w = (((max_x - min_x) as f64) * frame_scale).round().max(1.0) as u32;
+    let frame_h = (((max_y - min_y) as f64) * frame_scale).round().max(1.0) as u32;
+    let mut canvas = RgbaImage::from_pixel(frame_w, frame_h, xcap::image::Rgba([18, 18, 22, 255]));
+    for s in shots {
+        let x0 = (((s.x - min_x) as f64) * frame_scale).round() as i64;
+        let y0 = (((s.y - min_y) as f64) * frame_scale).round() as i64;
+        let x1 = (((s.x + s.width as i32 - min_x) as f64) * frame_scale).round() as i64;
+        let y1 = (((s.y + s.height as i32 - min_y) as f64) * frame_scale).round() as i64;
+        let tw = (x1 - x0).max(1) as u32;
+        let th = (y1 - y0).max(1) as u32;
+        let resized;
+        let src: &RgbaImage = if s.image.dimensions() == (tw, th) {
+            &s.image
+        } else {
+            resized = xcap::image::imageops::resize(
+                &s.image,
+                tw,
+                th,
+                xcap::image::imageops::FilterType::Triangle,
+            );
+            &resized
+        };
+        for dy in 0..th {
+            let fy = y0 + dy as i64;
+            if fy < 0 || fy >= frame_h as i64 {
+                continue;
+            }
+            for dx in 0..tw {
+                let fx = x0 + dx as i64;
+                if fx < 0 || fx >= frame_w as i64 {
+                    continue;
+                }
+                canvas.put_pixel(fx as u32, fy as u32, *src.get_pixel(dx, dy));
+            }
+        }
+    }
+    canvas
+}
+
 /// 把 xcap 的窗口全局坐标换算到目标显示器冻结帧内（物理像素），并裁掉显示器外部分
 fn window_to_frame(
     tf: &FrameTransform,
@@ -1293,6 +1428,38 @@ mod tests {
         // 副屏在右侧，窗口坐标换算正确
         let right = FrameTransform { mon_x: 1920, mon_y: 0, sx: 1.0, sy: 1.0, frame_w: 1920, frame_h: 1080 };
         assert_eq!(window_to_frame(&right, 2000, 40, 300, 200), Some((80, 40, 300, 200)));
+    }
+
+    #[test]
+    fn compose_desktop_frame_handles_negative_coords_and_mixed_scale() {
+        use xcap::image::Rgba;
+        // 左副屏 (-800,0) 800x600，主屏 (0,0) 1000x700（2x Retina 抓出 2000x1400 像素）
+        let left = RgbaImage::from_pixel(800, 600, Rgba([255, 0, 0, 255]));
+        let main = RgbaImage::from_pixel(2000, 1400, Rgba([0, 255, 0, 255]));
+        let shots = vec![
+            MonitorShot { x: -800, y: 0, width: 800, height: 600, image: left },
+            MonitorShot { x: 0, y: 0, width: 1000, height: 700, image: main },
+        ];
+        let frame = compose_desktop_frame(&shots, -800, 0, 2.0);
+        assert_eq!((frame.width(), frame.height()), (3600, 1400), "虚拟桌面 1800×700 逻辑点 ×2");
+        let p_left = frame.get_pixel(10, 10).0;
+        assert_eq!(p_left[0], 255, "左副屏（放大到 2x）内容应在最左侧");
+        assert_eq!(p_left[1], 0);
+        let p_main = frame.get_pixel(2000, 10).0;
+        assert_eq!(p_main[1], 255, "主屏内容应从 x = 1600 开始拼接");
+        assert_eq!(p_main[0], 0);
+
+        // Windows 物理像素 1:1 拼接：左副屏 1920x1080 + 右主屏 2560x1440
+        let a = RgbaImage::from_pixel(1920, 1080, Rgba([1, 2, 3, 255]));
+        let b = RgbaImage::from_pixel(2560, 1440, Rgba([4, 5, 6, 255]));
+        let shots2 = vec![
+            MonitorShot { x: -1920, y: 0, width: 1920, height: 1080, image: a },
+            MonitorShot { x: 0, y: 0, width: 2560, height: 1440, image: b },
+        ];
+        let f2 = compose_desktop_frame(&shots2, -1920, 0, 1.0);
+        assert_eq!((f2.width(), f2.height()), (4480, 1440));
+        assert_eq!(f2.get_pixel(0, 1079).0, [1, 2, 3, 255]);
+        assert_eq!(f2.get_pixel(3000, 1400).0, [4, 5, 6, 255]);
     }
 
     #[test]

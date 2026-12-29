@@ -5,7 +5,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { PageHeader, ConfirmDialog } from '@ck/ui'
+import { PageHeader, ConfirmDialog, ToastStack } from '@ck/ui'
 import { useCommandStore } from '../store'
 import type { CommandRow } from '../store'
 
@@ -13,6 +13,7 @@ const router = useRouter()
 const route = useRoute()
 const store = useCommandStore()
 const confirmStop = ref<CommandRow | null>(null)
+const toasts = ref<InstanceType<typeof ToastStack> | null>(null)
 
 /**
  * 三个视图：运行中 / 最近失败 / 全部历史。
@@ -39,7 +40,10 @@ function switchTab(t: RunTab) {
   void router.replace({ path: '/command/runs', query: t === 'running' ? {} : { tab: t } })
 }
 
-onMounted(() => void store.init())
+onMounted(async () => {
+  await store.init()
+  for (const r of store.runningList) void store.syncRunOutput(r.runId)
+})
 
 const runningCards = computed(() =>
   store.runningList.map(({ itemId, runId }) => ({
@@ -61,8 +65,19 @@ const historyRows = computed(() =>
 const failedRows = computed(() => store.failedList)
 
 async function confirmStopYes() {
-  if (confirmStop.value) await store.stop(confirmStop.value.id)
+  const it = confirmStop.value
   confirmStop.value = null
+  if (!it) return
+  try {
+    const ok = await store.stop(it.id)
+    toasts.value?.pushToast(
+      ok
+        ? { tone: 'success', title: `已终止「${it.name}」`, subtitle: '已杀死整个进程树（含子进程）' }
+        : { tone: 'info', title: '该命令已不在运行' }
+    )
+  } catch (e) {
+    toasts.value?.pushToast({ tone: 'error', title: '终止失败', subtitle: String(e) })
+  }
 }
 
 function fmtTime(ms: number | null): string {
@@ -181,6 +196,7 @@ function fmtTime(ms: number | null): string {
       @confirm="confirmStopYes"
       @cancel="confirmStop = null"
     />
+    <ToastStack ref="toasts" />
   </div>
 </template>
 

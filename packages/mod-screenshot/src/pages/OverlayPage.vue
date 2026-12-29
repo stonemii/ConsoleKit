@@ -42,6 +42,7 @@ import {
   type BrushAnn,
   type ToolId,
 } from '../annotation'
+import { shotIcon } from '../icons'
 import {
   clampRect,
   cssToFrame,
@@ -208,7 +209,7 @@ function floatBarStyle(halfWidth: number, height: number) {
   return { left: `${center}px`, top: `${top}px` }
 }
 const miniBarStyle = computed(() => floatBarStyle(110, 40))
-const annBarStyle = computed(() => floatBarStyle(300, 118))
+const annBarStyle = computed(() => floatBarStyle(340, 44))
 
 /** 四块遮罩替代 9999px box-shadow：选区镂空等价于四块压暗矩形，避免每次移动鼠标全屏重绘 */
 const maskPieces = computed(() => {
@@ -1003,8 +1004,10 @@ onBeforeUnmount(() => {
 
       <!-- 选区操作条：贴近选区，确认后进入标注 -->
       <div v-if="hasSelection" class="mini-bar" :style="miniBarStyle" @pointerdown.stop>
-        <button type="button" class="mini-x" title="取消选区重新框选" @click="clearSelection">✕</button>
-        <button type="button" class="mini-ok" title="确定区域并进入标注 (Enter / 双击)" @click="enterAnnotate">确定并标注 ✓</button>
+        <button type="button" class="mini-x ico-btn" title="取消选区重新框选" aria-label="取消选区"
+          @click="clearSelection"><span class="ic" v-html="shotIcon('x', 15)"></span></button>
+        <button type="button" class="mini-ok ico-btn" title="确定区域并进入标注 (Enter / 双击)" aria-label="确定并标注"
+          @click="enterAnnotate"><span class="ic" v-html="shotIcon('check', 16)"></span></button>
       </div>
 
       <div class="hint" :style="{ left: `${viewport.w / 2}px`, top: '12px' }">
@@ -1012,16 +1015,19 @@ onBeforeUnmount(() => {
       </div>
       <div class="select-bar" :style="{ left: `${viewport.w / 2}px`, top: `${viewport.h - 50}px` }"
         @pointerdown.stop>
-        <button type="button" :class="{ on: autoWindow }" @click="autoWindow = !autoWindow">
-          窗口识别 {{ autoWindow ? '开' : '关' }}
-        </button>
-        <button type="button" @click="autoDetectContent">智能识别内容</button>
-        <button type="button" @click="selectFull">全屏</button>
+        <button type="button" class="ico-btn" :class="{ on: autoWindow }"
+          :title="`窗口识别：${autoWindow ? '开' : '关'}（点击切换）`" :aria-label="`窗口识别${autoWindow ? '开' : '关'}`"
+          @click="autoWindow = !autoWindow"><span class="ic" v-html="shotIcon('window')"></span></button>
+        <button type="button" class="ico-btn" title="智能识别内容区域" aria-label="智能识别内容"
+          @click="autoDetectContent"><span class="ic" v-html="shotIcon('sparkle')"></span></button>
+        <button type="button" class="ico-btn" title="全屏（整个虚拟桌面）" aria-label="全屏"
+          @click="selectFull"><span class="ic" v-html="shotIcon('maximize')"></span></button>
         <span class="sep" />
         <button type="button" class="dim-btn" :class="{ on: !!sizeEdit }"
           title="点击输入自定义选区尺寸（宽 × 高，像素）" @click="openSizeEdit">{{ sizeText }} ✎</button>
         <span class="sep" />
-        <button type="button" @click="cancel">退出截图</button>
+        <button type="button" class="ico-btn" title="退出截图 (Esc)" aria-label="退出截图"
+          @click="cancel"><span class="ic" v-html="shotIcon('x')"></span></button>
       </div>
       <div v-if="sizeEdit" class="size-editor" :style="{ left: `${viewport.w / 2}px`, top: `${viewport.h - 96}px` }"
         @pointerdown.stop>
@@ -1061,30 +1067,42 @@ onBeforeUnmount(() => {
           :style="h.css" :title="`拖动调整 (${h.id})`" @pointerdown="onAnnHandleDown($event, h.id)" />
       </div>
 
-      <div class="ann-bar" :style="annBarStyle" @pointerdown.stop>
-        <div class="ann-row">
-          <button v-for="t in TOOLS" :key="t.id" type="button" class="tool-btn" :class="{ active: tool === t.id }"
-            :title="`${t.label} (${t.key})：${t.hint}`" @click="chooseTool(t.id)">{{ t.label }}</button>
-          <span class="sep" />
-          <button type="button" :disabled="!undoStack.length" :title="`撤销 (${shortcut('undo')})`" @click="undo">撤销</button>
-          <button type="button" :disabled="!redoStack.length" :title="`重做 (${shortcut('redo')})`" @click="redo">重做</button>
-        </div>
-        <div class="ann-row">
-          <span class="row-label">颜色</span>
-          <span v-for="c in COLORS" :key="c" class="swatch" :class="{ active: color === c }"
-            :style="{ background: c }" :title="c" @click="setColor(c)" />
-          <input class="custom-color" type="color" :value="color" title="自定义颜色"
-            @change="setColor(($event.target as HTMLInputElement).value)" />
-          <span class="sep" />
-          <button v-if="tool === 'number'" type="button" title="下一个序号起始值"
-            @click="cycleNumberStart">序号从 {{ numStart }}</button>
-          <button v-else type="button" @click="backToSelect">重选区域</button>
-          <button type="button" @click="cancel">放弃</button>
-          <button type="button" @click="finish('copy')">复制</button>
-          <button type="button" @click="finish('pin')">钉图</button>
-          <button type="button" class="primary" :disabled="busy" @click="finish('save')">完成 ✓</button>
-        </div>
-        <div class="ann-tip">{{ toolHint }} · 点已有标注可直接拖动 / 拖控制点缩放 · Alt+点击叠加 · Del 删除 · Esc 退出</div>
+      <div class="ann-bar" :style="annBarStyle" :title="`${toolHint} · 点已有标注可拖动/缩放 · Alt+点击叠加 · Del 删除 · Esc 退出`" @pointerdown.stop>
+        <button v-for="t in TOOLS" :key="t.id" type="button" class="tool-btn ico-btn"
+          :class="{ active: tool === t.id }" :title="`${t.label} (${t.key})：${t.hint}`"
+          :aria-label="t.label" @click="chooseTool(t.id)">
+          <span class="ic" v-html="shotIcon(t.id)"></span>
+        </button>
+        <span class="sep" />
+        <button type="button" class="ico-btn" :disabled="!undoStack.length"
+          :title="`撤销 (${shortcut('undo')})`" aria-label="撤销" @click="undo">
+          <span class="ic" v-html="shotIcon('undo')"></span>
+        </button>
+        <button type="button" class="ico-btn" :disabled="!redoStack.length"
+          :title="`重做 (${shortcut('redo')})`" aria-label="重做" @click="redo">
+          <span class="ic" v-html="shotIcon('redo')"></span>
+        </button>
+        <span class="sep" />
+        <span v-for="c in COLORS" :key="c" class="swatch" :class="{ active: color === c }"
+          :style="{ background: c }" :title="c" @click="setColor(c)" />
+        <input class="custom-color" type="color" :value="color" title="自定义颜色" aria-label="自定义颜色"
+          @change="setColor(($event.target as HTMLInputElement).value)" />
+        <span class="sep" />
+        <button v-if="tool === 'number'" type="button" class="ico-btn num-ico"
+          :title="`序号起始值：${numStart}（点击切换）`" aria-label="切换序号起始值"
+          @click="cycleNumberStart">
+          <span class="ic" v-html="shotIcon('numberStart')"></span><b class="num-badge">{{ numStart }}</b>
+        </button>
+        <button type="button" class="ico-btn" title="重选区域 (C)" aria-label="重选区域"
+          @click="backToSelect"><span class="ic" v-html="shotIcon('crop')"></span></button>
+        <button type="button" class="ico-btn" title="放弃截图 (Esc)" aria-label="放弃"
+          @click="cancel"><span class="ic" v-html="shotIcon('x')"></span></button>
+        <button type="button" class="ico-btn" title="复制到剪贴板" aria-label="复制"
+          @click="finish('copy')"><span class="ic" v-html="shotIcon('copy')"></span></button>
+        <button type="button" class="ico-btn" title="钉图到桌面" aria-label="钉图"
+          @click="finish('pin')"><span class="ic" v-html="shotIcon('pin')"></span></button>
+        <button type="button" class="ico-btn primary" :disabled="busy" title="完成并保存 (Enter)"
+          aria-label="完成" @click="finish('save')"><span class="ic" v-html="shotIcon('check')"></span></button>
       </div>
     </template>
 
@@ -1260,6 +1278,32 @@ html, body, #app {
   font-size: 11px;
   font-family: inherit;
   cursor: pointer;
+  flex: none;
+}
+.select-bar button.ico-btn, .ann-bar button.ico-btn, .mini-bar button.ico-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  min-width: 28px;
+  padding: 0;
+}
+.ann-bar .ico-btn .ic, .select-bar .ico-btn .ic, .mini-bar .ico-btn .ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+}
+.ann-bar button.num-ico {
+  width: auto;
+  min-width: 40px;
+  gap: 3px;
+  padding: 0 6px;
+}
+.num-badge {
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
 }
 .select-bar button:hover, .ann-bar button:hover { background: rgba(255, 255, 255, 0.17); }
 .select-bar button.on, .ann-bar button.active { border-color: #4da3ff; color: #8cc8ff; background: rgba(77, 163, 255, 0.18); }
@@ -1311,12 +1355,13 @@ html, body, #app {
 }
 .size-editor button.primary { background: #2d8cf0; color: #fff; font-weight: 600; }
 .ann-bar {
-  flex-direction: column;
-  align-items: stretch;
+  flex-direction: row;
+  align-items: center;
   gap: 4px;
-  padding: 6px 8px;
+  padding: 5px 7px;
   cursor: default;
   max-width: calc(100vw - 16px);
+  flex-wrap: wrap;
 }
 .ann-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .row-label { font-size: 11px; color: rgba(232, 232, 238, 0.65); padding: 0 2px; }

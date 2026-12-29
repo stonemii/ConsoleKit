@@ -147,7 +147,7 @@ v0.3.77 中 `.ann-selection` 已用绝对 CSS 坐标定位，而内部 `.ann-han
 ## 权限与限制
 
 - macOS 首次截屏需在「系统设置 → 隐私与安全性 → 屏幕录制」给 ConsoleKit 授权；xcap 0.10 在 macOS 走 CoreGraphics `CGWindowListCreateImage`。
-- 当前交互式截图抓取**主显示器**并铺满该屏（`display=0`）；多显示器下其它屏保持实时，后续可扩展为逐屏覆盖窗。
+- 交互式截图默认抓取**整个虚拟桌面**（所有显示器拼成一张冻结帧）并创建一个铺满虚拟桌面联合区域的覆盖层，支持跨副屏框选与标注；`display=N` 仍可只抓指定单屏（兼容旧调用）。
 - 远程桌面 / 无头会话中 `CGGetActiveDisplayList` 可能返回 0 个显示器，此时报错并提示改用「导入图片」。
 - 真机截屏自检：`cargo test -p ck-mod-screenshot -- --ignored`（需要有显示器与录屏权限）。
 
@@ -166,3 +166,15 @@ v0.3.77 中 `.ann-selection` 已用绝对 CSS 坐标定位，而内部 `.ann-han
     `BitBlt` 带上 `SRCCOPY | CAPTUREBLT`，仍能包含分层窗口；
   - 抓帧后统一把 alpha 压成 255，避免合成帧 alpha 为 0 时 PNG 出现透明洞。
 - 新增 `windows`（`Win32_Graphics_Gdi`）作为 Windows 目标的直接依赖，仅用于 GDI 回退。
+
+
+## 工具栏图标化与跨副屏截图（v0.4.6）
+
+- **截图工具栏全部改为图标**：覆盖层标注条 / 选区操作条 / 选区确认条，以及历史编辑 `ShotEditor` 顶栏与底栏，
+  全部用内联 SVG 图标（`packages/mod-screenshot/src/icons.ts`），语义保留在 `title` / `aria-label` 中；
+  覆盖层标注条合并为单行（工具、撤销重做、色板、序号起始、重选、放弃、复制、钉图、完成），窄窗口才自动换行。
+- **跨副屏**：`ck-mod-screenshot` 新增 `grab_desktop()`，把 `xcap::Monitor::all()` 的所有显示器截图按虚拟桌面坐标拼成一张冻结帧：
+  - Windows/Linux 按物理像素 1:1 拼接（支持负坐标副屏 / 非矩形排布，空隙填深色底）；
+  - macOS 以主屏 backing scale 为基准统一像素密度后拼接，覆盖层仍按逻辑点几何铺设；
+  - `capture_frame(display=0)` 走虚拟桌面拼接，`display=N` 保留单屏抓取；`desktop.bounds` 与窗口几何均改为联合包围盒，
+    窗口枚举换算同步使用联合原点与缩放；壳层先落位再设物理尺寸，避免跨 DPI 显示器时 `WM_DPICHANGED` 改回单屏大小。

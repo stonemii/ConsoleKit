@@ -2,10 +2,10 @@
 //! 运行期事件全部走 EventBus（R7）：`command.run.*`、`command.chain.*`。
 //! 前端要听的任何状态变化都必须能从事件流推出来——不存在跨域轮询接口。
 
-use std::collections::HashMap;
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,36 +22,153 @@ struct PtyEntry {
     /// 杀进程专用句柄（wait 线程持有 child 本体，kill 走这里）
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     writer: Box<dyn Write + Send>,
+    /// 根进程 pid：Windows 用 taskkill /T 杀整棵进程树，Unix 杀进程组
+    pid: Option<u32>,
 }
 
 #[derive(Default)]
 struct RunRegistry {
     pipe: Mutex<HashMap<u64, Arc<Mutex<Child>>>>,
     pty: Mutex<HashMap<u64, Arc<Mutex<PtyEntry>>>>,
+    /// item_id → 当前正在运行的 run_id（同一条命令不允许并发启动两份）
+    active: Mutex<HashMap<i64, i64>>,
+    /// 已被 stop 请求的 run：spawn 前后都检查，避免「刚点运行就点停止」漏杀
+    cancelled: Mutex<HashSet<u64>>,
 }
 
 impl RunRegistry {
-    fn insert_pipe(&self, run_id: u64, child: Arc<Mutex<Child>>) {
+    fn insert_pipe(&self, run_id: u64, item_id: i64, child: Arc<Mutex<Child>>) {
         self.pipe.lock().unwrap().insert(run_id, child);
+        self.active.lock().unwrap().insert(item_id, run_id as i64);
     }
-    fn insert_pty(&self, run_id: u64, entry: PtyEntry) {
+    fn insert_pty(&self, run_id: u64, item_id: i64, entry: PtyEntry) {
         self.pty.lock().unwrap().insert(run_id, Arc::new(Mutex::new(entry)));
+        self.active.lock().unwrap().insert(item_id, run_id as i64);
+    }
+    fn mark_active(&self, item_id: i64, run_id: i64) {
+        self.active.lock().unwrap().insert(item_id, run_id);
+    }
+    fn active_run_of(&self, item_id: i64) -> Option<i64> {
+        self.active.lock().unwrap().get(&item_id).copied()
     }
     fn remove(&self, run_id: u64) {
         self.pipe.lock().unwrap().remove(&run_id);
         self.pty.lock().unwrap().remove(&run_id);
+        self.cancelled.lock().unwrap().remove(&run_id);
+        // active 表按 run_id 反查清理（不依赖调用方是否记得 item_id）
+        self.active.lock().unwrap().retain(|_, v| *v != run_id as i64);
     }
+    fn is_cancelled(&self, run_id: u64) -> bool {
+        self.cancelled.lock().unwrap().contains(&run_id)
+    }
+    /// 终止一次运行：杀掉整棵进程树（shell + 它启动的子进程），保留句柄到 wait 线程收尸。
     fn kill(&self, run_id: u64) -> bool {
-        if let Some(entry) = self.pty.lock().unwrap().remove(&run_id) {
-            let _ = entry.lock().unwrap().killer.kill();
-            return true;
+        let pipe = self.pipe.lock().unwrap().get(&run_id).cloned();
+        let pty = self.pty.lock().unwrap().get(&run_id).cloned();
+        let active = self
+            .active
+            .lock()
+            .unwrap()
+            .values()
+            .any(|v| *v == run_id as i64);
+        if pipe.is_none() && pty.is_none() && !active {
+            return false;
         }
-        if let Some(child) = self.pipe.lock().unwrap().remove(&run_id) {
-            let _ = child.lock().unwrap().kill();
-            return true;
+        self.cancelled.lock().unwrap().insert(run_id);
+        if let Some(entry) = pty {
+            let pid = entry.lock().ok().and_then(|e| e.pid);
+            if let Some(pid) = pid {
+                kill_process_tree(pid);
+            }
+            if let Ok(mut e) = entry.lock() {
+                // 兜底：ConPTY/PTY 根进程本身再 kill 一次
+                let _ = e.killer.kill();
+            }
         }
-        false
+        if let Some(child) = pipe {
+            let pid = child.lock().ok().map(|c| c.id());
+            if let Some(pid) = pid {
+                kill_process_tree(pid);
+            }
+            if let Ok(mut c) = child.lock() {
+                let _ = c.kill();
+            }
+        }
+        true
     }
+}
+
+/// 杀掉进程树：Windows 用 taskkill /T /F（连同子孙进程），Unix 杀进程组 + 进程本身。
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(unix)]
+fn kill_process_tree(pid: u32) {
+    let p = pid as i32;
+    unsafe {
+        // pipe 模式 setpgid(0,0) / PTY 模式 setsid()：pid 同时是进程组组长
+        let _ = libc::kill(-p, libc::SIGKILL);
+        let _ = libc::kill(p, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn kill_process_tree(_pid: u32) {}
+
+/// 运行输出缓冲：事件流之外再留一份（按 runId），避免前端订阅晚到/页面切换时丢行；
+/// 同时给 Terminal 页提供 `run_output` 补拉入口。
+const RUN_OUTPUT_LIMIT: usize = 4000;
+const RUN_OUTPUT_RUNS: usize = 40;
+
+#[derive(Default)]
+struct OutputStore {
+    lines: HashMap<i64, Vec<serde_json::Value>>,
+    order: VecDeque<i64>,
+}
+
+impl OutputStore {
+    fn push(&mut self, run_id: i64, stream: &str, line: String) -> serde_json::Value {
+        let payload = serde_json::json!({ "runId": run_id, "stream": stream, "line": line });
+        if !self.lines.contains_key(&run_id) {
+            self.order.push_back(run_id);
+            while self.order.len() > RUN_OUTPUT_RUNS {
+                if let Some(old) = self.order.pop_front() {
+                    self.lines.remove(&old);
+                }
+            }
+        }
+        let entry = self.lines.entry(run_id).or_default();
+        entry.push(payload.clone());
+        if entry.len() > RUN_OUTPUT_LIMIT {
+            let drop = entry.len() - RUN_OUTPUT_LIMIT;
+            entry.drain(0..drop);
+        }
+        payload
+    }
+    fn get(&self, run_id: i64) -> Vec<serde_json::Value> {
+        self.lines.get(&run_id).cloned().unwrap_or_default()
+    }
+}
+
+fn publish_output(
+    bus: &EventBus,
+    outputs: &Mutex<OutputStore>,
+    run_id: i64,
+    stream: &str,
+    line: String,
+) {
+    let payload = outputs.lock().unwrap().push(run_id, stream, line);
+    bus.publish("command.run.output", &payload);
 }
 
 // ---------------- 数据模型 ----------------
@@ -283,15 +400,21 @@ fn shell_parts_for(body: &str, shell: &str) -> (String, Vec<String>) {
     } else {
         s.as_str()
     };
+    // Windows 下 PowerShell / cmd 默认按系统代码页（中文 Windows 为 GBK）输出，
+    // 终端按 UTF-8 解码会乱码；统一在启动脚本前切到 UTF-8 再执行用户命令。
+    let ps_utf8 = format!(
+        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; $OutputEncoding = [Console]::OutputEncoding; {body}"
+    );
+    let cmd_utf8 = format!("chcp 65001>nul & {body}");
     match pick {
-        "cmd" => ("cmd".into(), vec!["/C".into(), body.to_string()]),
+        "cmd" => ("cmd".into(), vec!["/C".into(), cmd_utf8.clone()]),
         "powershell" | "pwsh" => (
-            "powershell".into(),
+            if pick == "pwsh" { "pwsh".into() } else { "powershell".into() },
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
                 "-Command".into(),
-                body.to_string(),
+                ps_utf8.clone(),
             ],
         ),
         "zsh" => ("zsh".into(), vec!["-c".into(), body.to_string()]),
@@ -304,7 +427,7 @@ fn shell_parts_for(body: &str, shell: &str) -> (String, Vec<String>) {
                         "-NoProfile".into(),
                         "-NonInteractive".into(),
                         "-Command".into(),
-                        body.to_string(),
+                        ps_utf8,
                     ],
                 )
             } else {
@@ -321,6 +444,7 @@ struct CommandHandle {
     db: Arc<KernelDb>,
     bus: Arc<EventBus>,
     runs: Arc<RunRegistry>,
+    outputs: Arc<Mutex<OutputStore>>,
 }
 
 impl CommandHandle {
@@ -776,23 +900,39 @@ impl CommandHandle {
                 .try_clone_reader()
                 .map_err(|e| KernelError::Module(format!("pty reader: {e}")))?;
             let killer = child.clone_killer();
+            let pid = child.process_id();
             let writer = pair
                 .master
                 .take_writer()
                 .map_err(|e| KernelError::Module(format!("pty writer: {e}")))?;
+
             self.runs.insert_pty(
                 run_id as u64,
-                PtyEntry { master: pair.master, killer, writer },
+                item_id,
+                PtyEntry { master: pair.master, killer, writer, pid },
             );
             drop(pair.slave);
+            if self.runs.is_cancelled(run_id as u64) {
+                // spawn 与 stop 相撞：落地后立刻补杀
+                if let Some(p) = pid {
+                    kill_process_tree(p);
+                }
+                if let Ok(entry) = self.runs.pty.lock().map(|m| m.get(&(run_id as u64)).cloned()) {
+                    if let Some(e) = entry {
+                        if let Ok(mut guard) = e.lock() {
+                            let _ = guard.killer.kill();
+                        }
+                    }
+                }
+            }
 
             self.bus.publish(
                 "command.run.started",
                 &serde_json::json!({ "runId": run_id, "itemId": item_id, "name": name, "mode": "pty" }),
             );
 
-            // 输出泵：PTY 字节流 → 逐行事件
-            let (bus2, rid) = (self.bus.clone(), run_id);
+            // 输出泵：PTY 字节流 → 逐行事件（同时写入缓冲，供补拉）
+            let (bus2, out2, rid) = (self.bus.clone(), self.outputs.clone(), run_id);
             std::thread::spawn(move || {
                 let mut buf: Vec<u8> = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -808,20 +948,14 @@ impl CommandHandle {
                                     line.pop();
                                 }
                                 let text = strip_ansi(&String::from_utf8_lossy(&line));
-                                bus2.publish(
-                                    "command.run.output",
-                                    &serde_json::json!({ "runId": rid, "stream": "pty", "line": text }),
-                                );
+                                publish_output(&bus2, &out2, rid, "pty", text);
                             }
                         }
                     }
                 }
                 if !buf.is_empty() {
                     let text = strip_ansi(&String::from_utf8_lossy(&buf));
-                    bus2.publish(
-                        "command.run.output",
-                        &serde_json::json!({ "runId": rid, "stream": "pty", "line": text }),
-                    );
+                    publish_output(&bus2, &out2, rid, "pty", text);
                 }
             });
 
@@ -857,44 +991,74 @@ impl CommandHandle {
             if !workdir.is_empty() {
                 command.current_dir(&workdir);
             }
+            // Unix：让 shell 成为独立进程组组长，终止时可以整组 SIGKILL
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
             let mut child = command
                 .spawn()
                 .map_err(|e| KernelError::Module(format!("spawn \"{name}\": {e}")))?;
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let child = Arc::new(Mutex::new(child));
-            self.runs.insert_pipe(run_id as u64, child.clone());
+            self.runs.insert_pipe(run_id as u64, item_id, child.clone());
+            if self.runs.is_cancelled(run_id as u64) {
+                // spawn 与 stop 相撞：落地后立刻补杀
+                let pid = child.lock().ok().map(|c| c.id());
+                if let Some(p) = pid {
+                    kill_process_tree(p);
+                }
+                if let Ok(mut c) = child.lock() {
+                    let _ = c.kill();
+                }
+            }
 
             self.bus.publish(
                 "command.run.started",
                 &serde_json::json!({ "runId": run_id, "itemId": item_id, "name": name, "mode": "pipe" }),
             );
 
-            if let Some(out) = stdout {
-                let (bus2, rid) = (self.bus.clone(), run_id);
+            // 逐行读字节并按 UTF-8 有损解码：不能用 `.lines()`，遇到非 UTF-8（中文 Windows
+            // 下 GBK 输出 / 二进制进度）会 Err 并 map_while 终止整条管道，表现为「没有输出」。
+            for (reader, stream) in [
+                (stdout.map(|r| Box::new(r) as Box<dyn Read + Send>), "out"),
+                (stderr.map(|r| Box::new(r) as Box<dyn Read + Send>), "err"),
+            ] {
+                let Some(reader) = reader else { continue };
+                let (bus2, out2, rid) = (self.bus.clone(), self.outputs.clone(), run_id);
                 std::thread::spawn(move || {
-                    for line in BufReader::new(out).lines().map_while(Result::ok) {
-                        bus2.publish(
-                            "command.run.output",
-                            &serde_json::json!({ "runId": rid, "stream": "out", "line": line }),
-                        );
-                    }
-                });
-            }
-            if let Some(err) = stderr {
-                let (bus2, rid) = (self.bus.clone(), run_id);
-                std::thread::spawn(move || {
-                    for line in BufReader::new(err).lines().map_while(Result::ok) {
-                        bus2.publish(
-                            "command.run.output",
-                            &serde_json::json!({ "runId": rid, "stream": "err", "line": line }),
-                        );
+                    let mut br = BufReader::new(reader);
+                    let mut buf: Vec<u8> = Vec::new();
+                    loop {
+                        buf.clear();
+                        match br.read_until(b'\n', &mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
+                                    buf.pop();
+                                }
+                                let line = String::from_utf8_lossy(&buf).to_string();
+                                publish_output(&bus2, &out2, rid, stream, line);
+                            }
+                        }
                     }
                 });
             }
 
-            let exit = child.lock().unwrap().wait();
-            let code: Option<i64> = exit.ok().and_then(|s| s.code()).map(i64::from);
+            // 不能持锁 wait（stop 需要同一把锁去 kill 会死锁）：短轮询 try_wait
+            let code: Option<i64> = loop {
+                let status = match child.lock() {
+                    Ok(mut c) => c.try_wait(),
+                    Err(_) => break None,
+                };
+                match status {
+                    Ok(Some(s)) => break s.code().map(i64::from),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(_) => break None,
+                }
+            };
             self.finish_run(run_id, item_id, code);
             Ok(code)
         }
@@ -1051,9 +1215,20 @@ impl CommandHandle {
         let params = args.get("params").cloned().unwrap_or(serde_json::json!({}));
         let pty = args.get("pty").and_then(|v| v.as_bool()).unwrap_or(false);
 
+        // 同一条命令已在运行：拒绝并发启动（避免悄悄多跑一份、前一份还停不掉）
+        if let Some(existing) = self.runs.active_run_of(id) {
+            return Err(KernelError::Module(format!(
+                "命令已在运行中（运行 #{existing}），请先停止或打开它的终端"
+            )));
+        }
         let run_id = self.start_run(id)?;
+        self.runs.mark_active(id, run_id);
         let handle = self.clone();
         std::thread::spawn(move || {
+            if handle.runs.is_cancelled(run_id as u64) {
+                handle.finish_run(run_id, id, None);
+                return;
+            }
             // 失败必须冒泡成事件：早先 `let _ = execute(...)` 把错误吞了，
             // 前端永远停在「等待输出…」，用户看到的就是「运行没用」。
             if let Err(e) = handle.execute(run_id, id, &params, pty) {
@@ -1065,13 +1240,12 @@ impl CommandHandle {
                 // 自动改用管道重跑同一个 run：用户点的是「运行」，不该因为终端后端
                 // 不支持就什么都不出。runId 不变，终端页仍然接得上。
                 if pty {
-                    handle.bus.publish(
-                        "command.run.output",
-                        &serde_json::json!({
-                            "runId": run_id,
-                            "stream": "err",
-                            "line": format!("[提示] 交互式终端在本机启动失败（{msg}），已自动改用管道模式重跑。"),
-                        }),
+                    publish_output(
+                        &handle.bus,
+                        &handle.outputs,
+                        run_id,
+                        "err",
+                        format!("[提示] 交互式终端在本机启动失败（{msg}），已自动改用管道模式重跑。"),
                     );
                     match handle.execute(run_id, id, &params, false) {
                         Ok(_) => return,
@@ -1080,21 +1254,24 @@ impl CommandHandle {
                                 KernelError::Module(s) => s,
                                 other => other.to_string(),
                             };
-                            handle.bus.publish(
-                                "command.run.output",
-                                &serde_json::json!({
-                                    "runId": run_id, "stream": "err",
-                                    "line": format!("[启动失败] {m2}"),
-                                }),
+                            publish_output(
+                                &handle.bus,
+                                &handle.outputs,
+                                run_id,
+                                "err",
+                                format!("[启动失败] {m2}"),
                             );
                             handle.finish_run(run_id, id, None);
                             return;
                         }
                     }
                 }
-                handle.bus.publish(
-                    "command.run.output",
-                    &serde_json::json!({ "runId": run_id, "stream": "err", "line": format!("[启动失败] {msg}") }),
+                publish_output(
+                    &handle.bus,
+                    &handle.outputs,
+                    run_id,
+                    "err",
+                    format!("[启动失败] {msg}"),
                 );
                 handle.finish_run(run_id, id, None);
             }
@@ -1249,7 +1426,18 @@ impl DomainModule for CommandModule {
                         .get("runId")
                         .and_then(|v| v.as_u64())
                         .ok_or_else(|| KernelError::Module("stop: missing runId".into()))?;
-                    Ok(serde_json::json!({ "stopped": m.runs.kill(run_id) }))
+                    Ok(serde_json::json!({ "stopped": m.runs.kill(run_id), "runId": run_id }))
+                }
+            }),
+            wrap("run_output", {
+                let m = self.handle.clone();
+                move |args| {
+                    let run_id = args
+                        .get("runId")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| KernelError::Module("run_output: missing runId".into()))?;
+                    let lines = m.outputs.lock().unwrap().get(run_id);
+                    Ok(serde_json::json!({ "runId": run_id, "lines": lines }))
                 }
             }),
             wrap("pty_input", {
@@ -1306,6 +1494,7 @@ impl CommandModule {
                 db,
                 bus,
                 runs: Arc::new(RunRegistry::default()),
+                outputs: Arc::new(Mutex::new(OutputStore::default())),
             },
         }
     }
@@ -1495,6 +1684,62 @@ mod tests {
         assert_eq!(runs[0]["name"], "echo");
     }
 
+    /// 管道输出：中文/非 UTF-8 字节不能截断输出；已产生的输出可被 run_output 补拉
+    #[test]
+    fn pipe_output_buffers_utf8_and_supports_late_fetch() {
+        let (db, bus, registry) = setup();
+        let (tx, rx) = mpsc::channel::<(String, serde_json::Value)>();
+        bus.subscribe_all(Box::new(move |topic, payload| {
+            let _ = tx.send((topic.to_string(), payload.clone()));
+        }));
+        let id = create(&registry, &db, "中文输出", None);
+        #[cfg(windows)]
+        let body = "Write-Output '你好，命令模块'";
+        #[cfg(not(windows))]
+        let body = "printf '你好，命令模块\\n'";
+        registry
+            .call(
+                &db,
+                DomainId::Command,
+                "upsert",
+                serde_json::json!({ "id": id, "name": "中文输出", "body": body }),
+            )
+            .unwrap();
+        let r = registry
+            .call(&db, DomainId::Command, "run", serde_json::json!({ "id": id, "pty": false }))
+            .unwrap();
+        let run_id = r["runId"].as_i64().unwrap();
+        let mut lines: Vec<String> = Vec::new();
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Ok((topic, payload)) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                if topic == "command.run.output" && payload["runId"].as_i64() == Some(run_id) {
+                    lines.push(payload["line"].as_str().unwrap_or("").to_string());
+                }
+                if topic == "command.run.finished" && payload["runId"].as_i64() == Some(run_id) {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        assert!(finished, "pipe run did not finish");
+        assert!(
+            lines.iter().any(|l| l.contains("你好，命令模块")),
+            "中文输出不能丢：{lines:?}"
+        );
+        let buffered = registry
+            .call(&db, DomainId::Command, "run_output", serde_json::json!({ "runId": run_id }))
+            .unwrap();
+        let got: Vec<String> = buffered["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["line"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(got.iter().any(|l| l.contains("你好，命令模块")), "补拉输出缺失：{got:?}");
+    }
+
     /// M1.5 批量执行：传递依赖自动并入 + 拓扑序（依赖先行）
     #[test]
     fn batch_runs_in_topo_order() {
@@ -1558,4 +1803,133 @@ mod tests {
         let r = registry.call(&db, DomainId::Command, "batch", serde_json::json!({ "ids": [x, y] }));
         assert!(r.is_err(), "cycle must be rejected");
     }
+    /// PTY 运行：输出必须进事件流，也要落缓冲供晚订阅/重进终端页补拉。
+    /// ⚠ ConPTY 在部分 Windows 环境（无真实控制台/受限会话）会挂起子进程，默认运行走管道模式；
+    /// 该用例保留为真机交互终端自检：cargo test -p ck-mod-command -- --ignored
+    #[test]
+    #[ignore]
+    fn pty_run_streams_output_and_buffers_for_late_subscribers() {
+        let (db, bus, registry) = setup();
+        let (tx, rx) = mpsc::channel::<(String, serde_json::Value)>();
+        bus.subscribe_all(Box::new(move |topic, payload| {
+            let _ = tx.send((topic.to_string(), payload.clone()));
+        }));
+        let id = create(&registry, &db, "pty-echo", None);
+        registry
+            .call(
+                &db,
+                DomainId::Command,
+                "upsert",
+                serde_json::json!({ "id": id, "name": "pty-echo", "body": "echo PTY-HELLO" }),
+            )
+            .unwrap();
+        let r = registry
+            .call(&db, DomainId::Command, "run", serde_json::json!({ "id": id, "pty": true }))
+            .unwrap();
+        let run_id = r["runId"].as_i64().unwrap();
+        let mut lines: Vec<String> = Vec::new();
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if let Ok((topic, payload)) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                if topic == "command.run.output" && payload["runId"].as_i64() == Some(run_id) {
+                    lines.push(payload["line"].as_str().unwrap_or("").to_string());
+                }
+                if topic == "command.run.finished" && payload["runId"].as_i64() == Some(run_id) {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        assert!(finished, "pty run did not finish");
+        assert!(
+            lines.iter().any(|l| l.contains("PTY-HELLO")),
+            "pty output missing: {lines:?}"
+        );
+        // 晚订阅也能通过 run_output 补拉已产生的输出
+        let buffered = registry
+            .call(&db, DomainId::Command, "run_output", serde_json::json!({ "runId": run_id }))
+            .unwrap();
+        let got: Vec<String> = buffered["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["line"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(got.iter().any(|l| l.contains("PTY-HELLO")), "buffered output missing: {got:?}");
+    }
+
+    /// 同一条命令运行中再次运行要明确拒绝；stop 要能立刻杀干净进程树并释放运行态
+    #[test]
+    fn duplicate_run_rejected_and_stop_kills_cleanly() {
+        let (db, bus, registry) = setup();
+        let (tx, rx) = mpsc::channel::<(String, serde_json::Value)>();
+        bus.subscribe_all(Box::new(move |topic, payload| {
+            let _ = tx.send((topic.to_string(), payload.clone()));
+        }));
+        let id = create(&registry, &db, "sleeper", None);
+        #[cfg(windows)]
+        let body = "Start-Sleep -Seconds 30";
+        #[cfg(not(windows))]
+        let body = "sleep 30";
+        registry
+            .call(
+                &db,
+                DomainId::Command,
+                "upsert",
+                serde_json::json!({ "id": id, "name": "sleeper", "body": body }),
+            )
+            .unwrap();
+
+        let r = registry
+            .call(&db, DomainId::Command, "run", serde_json::json!({ "id": id, "pty": false }))
+            .unwrap();
+        let run_id = r["runId"].as_i64().unwrap();
+        // 等它真的启动
+        let mut started = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Ok((topic, payload)) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                if topic == "command.run.started" && payload["runId"].as_i64() == Some(run_id) {
+                    started = true;
+                    break;
+                }
+            }
+        }
+        assert!(started, "run did not start");
+
+        // 运行中再次点运行 → 明确拒绝，不再悄悄多跑一份
+        let dup = registry.call(&db, DomainId::Command, "run", serde_json::json!({ "id": id, "pty": false }));
+        assert!(dup.is_err(), "重复运行应被拒绝");
+        let msg = dup.unwrap_err().to_string();
+        assert!(msg.contains("已在运行中"), "报错应提示已在运行中：{msg}");
+
+        let stop = registry
+            .call(&db, DomainId::Command, "stop", serde_json::json!({ "runId": run_id }))
+            .unwrap();
+        assert_eq!(stop["stopped"], true, "{stop}");
+
+        // wait 线程不能被锁卡住：finished 事件必须很快到来
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            if let Ok((topic, payload)) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                if topic == "command.run.finished" && payload["runId"].as_i64() == Some(run_id) {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        assert!(finished, "stop 后 wait 线程没有收尾（可能死锁或进程未退出）");
+
+        // 运行态已释放：同一条命令可以再次启动
+        let again = registry
+            .call(&db, DomainId::Command, "run", serde_json::json!({ "id": id, "pty": false }));
+        assert!(again.is_ok(), "结束后应允许重新运行：{again:?}");
+        if let Ok(v) = again {
+            let rid2 = v["runId"].as_i64().unwrap();
+            let _ = registry.call(&db, DomainId::Command, "stop", serde_json::json!({ "runId": rid2 }));
+        }
+    }
+
 }

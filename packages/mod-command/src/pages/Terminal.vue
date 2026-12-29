@@ -1,12 +1,14 @@
 <script setup lang="ts">
 /**
- * R-02 终端（M1.5）：PTY 会话。
+ * R-02 终端（M1.5）：运行输出视图。
  * ⚠ brief 定稿：整屏写死深色、主题无关（暗色版与亮色版像素相同），唯一允许常驻深色的区域。
- * 路由 /command/terminal?runId=N；输入行逐行发送（回车），输出来自 command.run.output(stream=pty)。
+ * 路由 /command/terminal?runId=N；输出来自 command:run:output 事件流，进入/切会话时再用
+ * command__run_output 补拉后端缓冲，避免晚订阅或切页丢输出。
+ * 命令默认走管道模式（只读实时输出）；保留 PTY 输入行代码以兼容显式交互模式。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { PageHeader } from '@ck/ui'
+import { PageHeader, ToastStack } from '@ck/ui'
 import { useCommandStore } from '../store'
 
 const route = useRoute()
@@ -47,14 +49,27 @@ const isPty = computed(() => store.runModes[runId.value] === 'pty')
 const input = ref('')
 const outEl = ref<HTMLElement | null>(null)
 const autoScroll = ref(true)
+const toasts = ref<InstanceType<typeof ToastStack> | null>(null)
+
+/** 进入/切换会话时先从后端补拉已产生的输出，避免事件订阅前/切页期间的行丢失 */
+async function syncOutput(id: number) {
+  if (id) await store.syncRunOutput(id)
+}
 
 onMounted(async () => {
   await store.init()
   if (!queryRunId.value && runId.value) {
     void router.replace({ path: '/command/terminal', query: { runId: String(runId.value) } })
   }
-  if (runId.value) void store.ptyResize(runId.value, 24, 100)
-  // 输出事件是 store 全局订阅的，这里只负责滚动
+  if (runId.value) {
+    void store.ptyResize(runId.value, 24, 100)
+    await syncOutput(runId.value)
+  }
+  // 输出事件是 store 全局订阅的，这里只负责滚动与补拉兜底
+})
+
+watch(runId, (id) => {
+  if (id) void syncOutput(id)
 })
 
 onBeforeUnmount(() => {
@@ -85,7 +100,21 @@ async function send() {
 }
 
 async function stopSession() {
-  await store.stopRun(runId.value)
+  if (!runId.value) return
+  try {
+    const stopped = await store.stopRun(runId.value)
+    if (stopped) {
+      toasts.value?.pushToast({
+        tone: 'success',
+        title: '已终止运行',
+        subtitle: '已杀死整个进程树（含子进程）',
+      })
+    } else {
+      toasts.value?.pushToast({ tone: 'info', title: '会话已结束', subtitle: '没有正在运行的进程需要终止' })
+    }
+  } catch (e) {
+    toasts.value?.pushToast({ tone: 'error', title: '终止失败', subtitle: String(e) })
+  }
 }
 </script>
 
@@ -117,8 +146,9 @@ async function stopSession() {
         />
       </div>
       <div v-else class="pipe-hint">
-        管道模式：只读输出（批量运行走管道；单条命令的「运行」是可输入的伪终端）
+        管道模式：实时只读输出（已产生的输出会自动补拉，切页/重进不丢）
       </div>
+      <ToastStack ref="toasts" />
     </div>
   </div>
 </template>

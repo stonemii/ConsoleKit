@@ -26,6 +26,7 @@ import {
   type ToolId,
 } from '../annotation'
 import { useScreenshotStore, type ShotItem } from '../store'
+import { shotIcon } from '../icons'
 
 const props = defineProps<{
   dataUrl: string
@@ -486,13 +487,14 @@ onBeforeUnmount(() => {
         <button
           v-for="t in TOOLS"
           :key="t.id"
-          class="ed-tool"
+          class="ed-tool ico"
           :class="{ active: tool === t.id }"
           type="button"
           :title="`${t.label}（${t.key}）— ${t.hint}`"
+          :aria-label="t.label"
           @click="setTool(t.id)"
         >
-          {{ t.label }}
+          <span class="ic" v-html="shotIcon(t.id, 17)"></span>
         </button>
         <span class="ed-sep" />
         <button
@@ -509,16 +511,25 @@ onBeforeUnmount(() => {
           <input v-model="color" type="color" @change="setColor(color)" />
           <span>＋</span>
         </label>
-      </div>
-      <div class="ed-row ed-row-2">
-        <label class="ed-field">粗细 <input v-model.number="stroke" type="range" min="1" max="18" /></label>
-        <label class="ed-field">字号 <input v-model.number="fontSize" type="range" min="12" max="60" /></label>
-        <label class="ed-field">马赛克 <input v-model.number="mosaicBlock" type="range" min="4" max="36" /></label>
-        <label class="ed-field">序号起始 <input v-model.number="numberStart" class="ed-num" type="number" min="1" max="999" /></label>
         <span class="ed-sep" />
-        <span class="ed-hint">{{ toolHint }}</span>
+        <label class="ed-field" title="标注粗细">
+          <span class="ic" v-html="shotIcon('stroke', 15)"></span>
+          <input v-model.number="stroke" type="range" min="1" max="18" aria-label="粗细" />
+        </label>
+        <label class="ed-field" title="字号">
+          <span class="ic" v-html="shotIcon('fontSize', 15)"></span>
+          <input v-model.number="fontSize" type="range" min="12" max="60" aria-label="字号" />
+        </label>
+        <label class="ed-field" title="马赛克块大小">
+          <span class="ic" v-html="shotIcon('mosaic', 15)"></span>
+          <input v-model.number="mosaicBlock" type="range" min="4" max="36" aria-label="马赛克" />
+        </label>
+        <label class="ed-field" title="序号起始值">
+          <span class="ic" v-html="shotIcon('number', 15)"></span>
+          <input v-model.number="numberStart" class="ed-num" type="number" min="1" max="999" aria-label="序号起始" />
+        </label>
         <span class="ed-spacer" />
-        <span class="ed-hint">{{ cropInfo }}</span>
+        <span class="ed-hint" :title="toolHint">{{ cropInfo }}</span>
       </div>
     </div>
 
@@ -554,26 +565,50 @@ onBeforeUnmount(() => {
 
     <!-- 底栏：历史 / 视图 / 输出 -->
     <div class="ed-bottom">
-      <button class="ed-btn" type="button" :disabled="!undoStack.length" @click="undo">撤销</button>
-      <button class="ed-btn" type="button" :disabled="!redoStack.length" @click="redo">重做</button>
-      <button class="ed-btn" type="button" :disabled="!anns.length" @click="deleteSelected">
-        删除选中
+      <button class="ed-btn ico" type="button" :disabled="!undoStack.length" title="撤销 (Ctrl+Z)" aria-label="撤销" @click="undo">
+        <span class="ic" v-html="shotIcon('undo', 16)"></span>
       </button>
-      <button class="ed-btn" type="button" @click="clearAll">清空标注</button>
-      <button class="ed-btn" type="button" @click="resetCrop">重置裁剪</button>
+      <button class="ed-btn ico" type="button" :disabled="!redoStack.length" title="重做 (Ctrl+Shift+Z)" aria-label="重做" @click="redo">
+        <span class="ic" v-html="shotIcon('redo', 16)"></span>
+      </button>
+      <button class="ed-btn ico" type="button" :disabled="!anns.length" title="删除选中标注 (Del)" aria-label="删除选中" @click="deleteSelected">
+        <span class="ic" v-html="shotIcon('trash', 16)"></span>
+      </button>
+      <button class="ed-btn ico" type="button" title="清空标注" aria-label="清空标注" @click="clearAll">
+        <span class="ic" v-html="shotIcon('eraser', 16)"></span>
+      </button>
+      <button class="ed-btn ico" type="button" title="重置裁剪" aria-label="重置裁剪" @click="resetCrop">
+        <span class="ic" v-html="shotIcon('crop', 16)"></span>
+      </button>
       <span class="ed-sep" />
-      <button class="ed-btn" type="button" @click="zoomBy(-0.15)">－</button>
-      <button class="ed-btn" type="button" @click="zoom = 1; recomputeFit()">适应</button>
-      <button class="ed-btn" type="button" @click="zoomBy(0.15)">＋</button>
-      <span class="ed-spacer" />
-      <button class="ed-btn" type="button" :disabled="busy" @click="copyImage">复制</button>
-      <button class="ed-btn" type="button" :disabled="busy" @click="exportPng">导出 PNG</button>
-      <button class="ed-btn" type="button" :disabled="busy" @click="saveAsNew">另存为新图</button>
-      <button class="ed-btn accent" type="button" :disabled="busy" @click="pin">钉图</button>
-      <button class="ed-btn primary" type="button" :disabled="busy || !item" @click="save">
-        {{ busy ? '处理中…' : '保存' }}
+      <button class="ed-btn ico" type="button" title="缩小" aria-label="缩小" @click="zoomBy(-0.15)">
+        <span class="ic" v-html="shotIcon('zoomOut', 16)"></span>
       </button>
-      <button class="ed-btn" type="button" @click="emit('close')">取消</button>
+      <button class="ed-btn ico" type="button" title="适应窗口" aria-label="适应窗口" @click="zoom = 1; recomputeFit()">
+        <span class="ic" v-html="shotIcon('fit', 16)"></span>
+      </button>
+      <button class="ed-btn ico" type="button" title="放大" aria-label="放大" @click="zoomBy(0.15)">
+        <span class="ic" v-html="shotIcon('zoomIn', 16)"></span>
+      </button>
+      <span class="ed-spacer" />
+      <button class="ed-btn ico" type="button" :disabled="busy" title="复制到剪贴板" aria-label="复制" @click="copyImage">
+        <span class="ic" v-html="shotIcon('copy', 16)"></span>
+      </button>
+      <button class="ed-btn ico" type="button" :disabled="busy" title="导出 PNG" aria-label="导出 PNG" @click="exportPng">
+        <span class="ic" v-html="shotIcon('download', 16)"></span>
+      </button>
+      <button class="ed-btn ico" type="button" :disabled="busy" title="另存为新图" aria-label="另存为新图" @click="saveAsNew">
+        <span class="ic" v-html="shotIcon('saveAs', 16)"></span>
+      </button>
+      <button class="ed-btn accent ico" type="button" :disabled="busy" title="钉图到桌面" aria-label="钉图" @click="pin">
+        <span class="ic" v-html="shotIcon('pin', 16)"></span>
+      </button>
+      <button class="ed-btn primary ico" type="button" :disabled="busy || !item" :title="busy ? '处理中…' : '保存 (Ctrl+S)'" aria-label="保存" @click="save">
+        <span class="ic" v-html="shotIcon('save', 16)"></span>
+      </button>
+      <button class="ed-btn ico" type="button" title="取消并关闭 (Esc)" aria-label="取消" @click="emit('close')">
+        <span class="ic" v-html="shotIcon('x', 16)"></span>
+      </button>
     </div>
   </div>
 </template>
@@ -593,19 +628,19 @@ onBeforeUnmount(() => {
   background: var(--ck-panel);
   color: var(--ck-on-surface);
   border-bottom: 1px solid var(--ck-line);
-  padding: 8px 14px;
+  padding: 6px 12px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 5px;
 }
 .ed-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
 }
 .ed-name {
-  width: 180px;
+  width: 150px;
   height: 28px;
   padding: 0 9px;
   border: 1px solid var(--ck-line);
@@ -637,6 +672,19 @@ onBeforeUnmount(() => {
   font-size: 12px;
   font-family: var(--ck-font);
   cursor: pointer;
+}
+.ed-tool.ico {
+  width: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
 }
 .ed-tool:hover {
   background: var(--ck-panel-sunken);
@@ -688,11 +736,11 @@ onBeforeUnmount(() => {
   color: var(--ck-on-surface-3);
 }
 .ed-field input[type='range'] {
-  width: 80px;
+  width: 64px;
   accent-color: var(--ck-accent);
 }
 .ed-num {
-  width: 54px;
+  width: 46px;
   height: 24px;
   border: 1px solid var(--ck-line);
   border-radius: 6px;
@@ -775,6 +823,13 @@ onBeforeUnmount(() => {
   font-size: 12px;
   font-family: var(--ck-font);
   cursor: pointer;
+}
+.ed-btn.ico {
+  width: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .ed-btn:hover:not(:disabled) {
   border-color: var(--ck-line-strong);

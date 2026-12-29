@@ -1,6 +1,6 @@
 [package]
 name = "ck-mod-command"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2021"
 
 [dependencies]
@@ -9,3 +9,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
 portable-pty = "0.9"
+
+[target.'cfg(unix)'.dependencies]
+# 终止时按进程组 SIGKILL（pipe 模式 process_group(0) / PTY 模式 setsid）
+libc = "0.2"

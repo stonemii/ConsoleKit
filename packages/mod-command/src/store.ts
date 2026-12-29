@@ -69,6 +69,12 @@ interface OutputPayload {
   line: string
 }
 
+export interface OutputLine {
+  runId: number
+  stream: 'out' | 'err' | 'pty'
+  line: string
+}
+
 interface FinishedPayload extends RunPayload {
   exitCode: number | null
 }
@@ -81,7 +87,8 @@ export function stripAnsi(line: string): string {
     .replace(/\x1b[()][012AB]/g, '')
 }
 
-let subscribed = false
+/** 事件订阅只注册一次；run()/init() 都会等它完成后再启动进程，避免首批输出事件丢在订阅前 */
+let eventsPromise: Promise<void> | null = null
 
 export const useCommandStore = defineStore('command', {
   state: () => ({
@@ -134,12 +141,16 @@ export const useCommandStore = defineStore('command', {
   },
 
   actions: {
+    /** 确保事件订阅已注册（幂等；所有启动运行前也要先 await 它） */
+    async ensureEvents() {
+      if (!isTauri()) return
+      if (!eventsPromise) eventsPromise = this.subscribeEvents()
+      await eventsPromise
+    },
+
     /** 页面 onMounted 调用；幂等 */
     async init() {
-      if (!subscribed && isTauri()) {
-        subscribed = true
-        void this.subscribeEvents()
-      }
+      await this.ensureEvents()
       await this.load()
     },
 
@@ -218,6 +229,12 @@ export const useCommandStore = defineStore('command', {
     },
 
     async run(item: CommandRow, params?: Record<string, string>, pty = false) {
+      const existing = this.running[item.id]
+      if (existing != null) {
+        throw new Error(`命令「${item.name}」已在运行中（#${existing}）`)
+      }
+      // 先确保输出事件订阅完成，再启动进程：否则首几行输出会在订阅前发掉
+      await this.ensureEvents()
       const r = await ipc<{ runId: number }>('command', 'run', {
         id: item.id,
         params: params ?? {},
@@ -229,6 +246,24 @@ export const useCommandStore = defineStore('command', {
       this.outputs[r.runId] ??= []
       this.runModes[r.runId] = pty ? 'pty' : 'pipe'
       return r.runId
+    },
+
+    /** 补拉某次运行的后端输出缓冲（事件流之外兜底：晚订阅 / 重进终端页不丢输出） */
+    async syncRunOutput(runId: number) {
+      if (!runId) return
+      try {
+        const r = await ipc<{ runId: number; lines: OutputLine[] }>('command', 'run_output', {
+          runId,
+        })
+        const fetched = (r.lines ?? []).map((l) =>
+          l.stream === 'pty' ? stripAnsi(l.line) : l.line
+        )
+        const cur = this.outputs[runId] ?? []
+        // 事件流已经收到更新（或等长）就保留现状；否则用后端完整缓冲覆盖
+        if (fetched.length >= cur.length) this.outputs[runId] = fetched
+      } catch {
+        // 补拉失败不打断终端页；事件流仍会继续更新
+      }
     },
 
     async batchRun(failFast: boolean) {
@@ -243,14 +278,15 @@ export const useCommandStore = defineStore('command', {
       else this.batch.selected.push(id)
     },
 
-    async stopRun(runId: number) {
-      await ipc('command', 'stop', { runId })
+    async stopRun(runId: number): Promise<boolean> {
+      const r = await ipc<{ stopped: boolean }>('command', 'stop', { runId })
+      return !!r.stopped
     },
 
-    async stop(itemId: number) {
+    async stop(itemId: number): Promise<boolean> {
       const runId = this.running[itemId]
-      if (runId == null) return
-      await this.stopRun(runId)
+      if (runId == null) return false
+      return await this.stopRun(runId)
     },
 
     async ptyInput(runId: number, data: string) {

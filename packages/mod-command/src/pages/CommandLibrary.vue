@@ -5,7 +5,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { PageHeader, FilterBar, ConfirmDialog, CloseButton } from '@ck/ui'
+import { PageHeader, FilterBar, ConfirmDialog, CloseButton, ToastStack } from '@ck/ui'
 import { usePlatform } from '@ck/kernel'
 import { useCommandStore } from '../store'
 import type { CommandRow } from '../store'
@@ -14,6 +14,7 @@ const router = useRouter()
 const route = useRoute()
 const store = useCommandStore()
 const { isMac } = usePlatform()
+const toasts = ref<InstanceType<typeof ToastStack> | null>(null)
 
 /** 分类 pill：全部 + 后端分类表（可增删改） */
 const categories = computed(() => ['全部', ...store.categories.map((c) => c.name)])
@@ -366,15 +367,55 @@ async function runSelected() {
   await runInTerminal()
 }
 
-/** 应用内终端运行并跳转
- *
- *  统一走 PTY：既能看输出，也能输入（`npm init` / `az login` 这类命令在管道模式下会
- *  直接卡死）。ConPTY 在少数机器上起不来（0xC0000142 / openpty 失败），后端会自动
- *  用同一个 runId 改用管道重跑并写一行提示，所以这里不需要用户再手动切换模式。 */
+function toastAlreadyRunning(it: CommandRow) {
+  const rid = store.running[it.id]
+  toasts.value?.pushToast({
+    tone: 'info',
+    title: `「${it.name}」已在运行中`,
+    subtitle: rid ? `运行 #${rid} · 请先在终端或运行中心停止它，再重新运行` : '请先停止当前运行',
+  })
+}
+
+/** 应用内终端运行并跳转：统一走管道模式（实时输出、可终止整棵进程树、不依赖 ConPTY） */
+
 async function runInTerminal() {
-  if (!selected.value) return
-  const runId = await store.run(selected.value, undefined, true)
-  void router.push({ path: '/command/terminal', query: { runId: String(runId) } })
+  const it = selected.value
+  if (!it) return
+  if (store.isRunning(it.id)) {
+    toastAlreadyRunning(it)
+    return
+  }
+  try {
+    // 命令执行统一走管道模式：输出实时可见、终止能杀干净进程树
+    const runId = await store.run(it, undefined, false)
+    void router.push({ path: '/command/terminal', query: { runId: String(runId) } })
+  } catch (e) {
+    const msg = String((e as { message?: string })?.message ?? e)
+    if (msg.includes('已在运行中')) toastAlreadyRunning(it)
+    else toasts.value?.pushToast({ tone: 'error', title: '启动失败', subtitle: msg })
+  }
+}
+
+async function stopItem(it: CommandRow) {
+  try {
+    const wasRunning = store.isRunning(it.id)
+    const ok = await store.stop(it.id)
+    if (ok) {
+      toasts.value?.pushToast({
+        tone: 'success',
+        title: `已终止「${it.name}」`,
+        subtitle: '已杀死整个进程树（含子进程）',
+      })
+    } else {
+      toasts.value?.pushToast({
+        tone: 'info',
+        title: wasRunning ? '终止请求已发出' : '该命令已不在运行',
+        subtitle: wasRunning ? '进程正在退出…' : '',
+      })
+    }
+  } catch (e) {
+    toasts.value?.pushToast({ tone: 'error', title: '终止失败', subtitle: String(e) })
+  }
 }
 
 /** 用户可选：改用系统终端打开 */
@@ -441,8 +482,18 @@ async function saveForm() {
  * 事件流的，用户不主动打开终端页就「什么都看不到」，看着像没运行。
  */
 async function runAndShow(it: CommandRow, params?: Record<string, string>) {
-  const runId = await store.run(it, params)
-  void router.push({ path: '/command/terminal', query: { runId: String(runId) } })
+  if (store.isRunning(it.id)) {
+    toastAlreadyRunning(it)
+    return
+  }
+  try {
+    const runId = await store.run(it, params, false)
+    void router.push({ path: '/command/terminal', query: { runId: String(runId) } })
+  } catch (e) {
+    const msg = String((e as { message?: string })?.message ?? e)
+    if (msg.includes('已在运行中')) toastAlreadyRunning(it)
+    else toasts.value?.pushToast({ tone: 'error', title: '启动失败', subtitle: msg })
+  }
 }
 
 /** 试运行：带参数执行当前表单对应实体 */
@@ -544,7 +595,8 @@ function fmtTime(ms: number | null): string {
             v-if="store.isRunning(it.id)"
             class="btn icon sm danger"
             type="button"
-            @click.stop="store.stop(it.id)"
+            title="停止运行（终止整个进程树）"
+            @click.stop="stopItem(it)"
           >
             ■
           </button>
@@ -681,6 +733,7 @@ function fmtTime(ms: number | null): string {
           <div class="insp-head">
             <h2>{{ selected.name }}</h2>
             <span class="badge">{{ selected.category || '未分类' }}</span>
+            <span v-if="store.isRunning(selected.id)" class="run-badge">● 运行中 #{{ store.running[selected.id] }}</span>
             <span class="spacer" />
             <button class="link" type="button" @click="openEditor(selected)">编辑命令</button>
             <button class="link danger" type="button" @click="confirmDelete = selected.id">删除</button>
@@ -705,12 +758,21 @@ function fmtTime(ms: number | null): string {
             <button class="btn primary wide" type="button" @click="runSelected">
               ▶ 运行
             </button>
+            <button
+              v-if="store.isRunning(selected.id)"
+              class="btn danger"
+              type="button"
+              title="终止当前运行（杀死整个进程树）"
+              @click="stopItem(selected)"
+            >
+              ■ 停止
+            </button>
             <button class="btn ghost" type="button" @click="runInSystemTerminal" title="在系统终端窗口里打开（应用外）">
               系统终端
             </button>
           </div>
           <div class="hint run-explain">
-            运行 = 在应用内终端页执行（伪终端，能中途输入），ConPTY 不可用时自动退到管道；
+            运行 = 在应用内终端页执行并实时看输出（同一命令运行中会提示，不能重复启动；停止会杀死整个进程树）；
             系统终端 = 交给系统终端窗口，在应用外执行。
           </div>
         </template>
@@ -870,6 +932,7 @@ function fmtTime(ms: number | null): string {
     </Teleport>
 
     <!-- 命令删除确认 -->
+    <ToastStack ref="toasts" />
     <ConfirmDialog
       :open="confirmDelete !== null"
       :title="`删除命令「${store.items.find((c) => c.id === confirmDelete)?.name ?? ''}」？`"
@@ -1200,6 +1263,11 @@ function fmtTime(ms: number | null): string {
   font-size: 11px;
   color: var(--ck-on-surface-2);
   line-height: 18px;
+}
+.run-badge {
+  font-size: 11px;
+  color: var(--ck-accent);
+  white-space: nowrap;
 }
 .link {
   border: none;
