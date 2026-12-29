@@ -43,7 +43,62 @@ const route = useRoute()
 const store = useModsStore()
 const { shortcut } = usePlatform()
 
-const activeCat = ref<string>('all')
+/** 分类筛选（多选；'' 表示未分类；空数组 = 全部） */
+const activeCats = ref<string[]>([])
+/** 左侧分类栏宽度（可拖动，持久化到本地） */
+const LEFT_W_KEY = 'ck.mods.leftPaneWidth'
+const LEFT_W_DEFAULT = 208
+function clampLeftW(w: number): number {
+  return Math.min(440, Math.max(168, Math.round(w)))
+}
+const leftPaneW = ref(LEFT_W_DEFAULT)
+try {
+  const savedW = Number(localStorage.getItem(LEFT_W_KEY))
+  if (Number.isFinite(savedW) && savedW > 0) leftPaneW.value = clampLeftW(savedW)
+} catch {
+  /* 忽略存储异常 */
+}
+const splitEl = ref<HTMLElement | null>(null)
+function startLeftResize(e: PointerEvent) {
+  if (e.button !== 0) return
+  e.preventDefault()
+  const startX = e.clientX
+  const startW = leftPaneW.value
+  const onMove = (ev: PointerEvent) => {
+    leftPaneW.value = clampLeftW(startW + ev.clientX - startX)
+  }
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    try {
+      localStorage.setItem(LEFT_W_KEY, String(leftPaneW.value))
+    } catch {
+      /* 持久化失败不影响本次拖动 */
+    }
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+}
+function resetLeftWidth() {
+  leftPaneW.value = LEFT_W_DEFAULT
+  try {
+    localStorage.setItem(LEFT_W_KEY, String(LEFT_W_DEFAULT))
+  } catch {
+    /* ignore */
+  }
+}
+function toggleIn(arr: string[], id: string): string[] {
+  return arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]
+}
+function toggleCat(id: string) {
+  activeCats.value = toggleIn(activeCats.value, id)
+}
+function toggleTagFilter(id: string) {
+  tagFilters.value = toggleIn(tagFilters.value, id)
+}
+function toggleLabelFilter(id: string) {
+  labelFilters.value = toggleIn(labelFilters.value, id)
+}
 const selectedId = ref('')
 const settingsOpen = ref(false)
 const form = ref({ gameDir: '', modsDir: '', installKind: 'hardlink' as 'hardlink' | 'copy' })
@@ -580,10 +635,10 @@ const dragFrom = ref(-1)
 const dragTo = ref(-1)
 const dragging = ref(false)
 const confirmUninstallOpen = ref(false)
-/** MOD 组筛选（对应 store.tags / mods_tag） */
-const tagFilter = ref('')
-/** 标签筛选（对应 store.labels / mods_label，与 MOD 组完全独立） */
-const labelFilter = ref('')
+/** MOD 组筛选（多选；对应 store.tags / mods_tag；空数组 = 全部） */
+const tagFilters = ref<string[]>([])
+/** 标签筛选（多选；对应 store.labels / mods_label，与 MOD 组完全独立） */
+const labelFilters = ref<string[]>([])
 /**
  * 排序只是看的方式，不改任何数据：
  * - 'order' = 手动顺序（列表顺序，可拖拽/上移下移，只在内存库里作为展示顺序）
@@ -625,24 +680,33 @@ const filtered = computed(() => {
   // 分割线只在「手动顺序 + 无筛选/搜索」时显示，避免干扰过滤结果
   const hideDividers =
     sortMode.value !== 'order' ||
-    activeCat.value !== 'all' ||
-    !!tagFilter.value ||
-    !!labelFilter.value ||
+    activeCats.value.length > 0 ||
+    tagFilters.value.length > 0 ||
+    labelFilters.value.length > 0 ||
     !!kw
   let list = store.items
-  if (activeCat.value === '') list = list.filter((it) => it.kind === 'mod' && !it.categoryId)
-  else if (activeCat.value !== 'all') {
-    list = list.filter((it) => it.kind === 'mod' && it.categoryId === activeCat.value)
-  }
-  if (tagFilter.value) {
+  if (activeCats.value.length) {
+    // 选了一级分类时连带它下面的二级分类；选「未分类」匹配没有分类的 MOD
+    const want = new Set<string>()
+    for (const id of activeCats.value) {
+      want.add(id)
+      for (const c of store.categories) {
+        if (c.parentId === id) want.add(c.id)
+      }
+    }
     list = list.filter(
-      (it) => it.kind === 'mod' && it.tags.some((t) => t.id === tagFilter.value)
+      (it) =>
+        it.kind === 'mod' &&
+        (it.categoryId ? want.has(it.categoryId) : activeCats.value.includes(''))
     )
   }
-  if (labelFilter.value) {
-    list = list.filter(
-      (it) => it.kind === 'mod' && it.labels.some((l) => l.id === labelFilter.value)
-    )
+  if (tagFilters.value.length) {
+    const sel = new Set(tagFilters.value)
+    list = list.filter((it) => it.kind === 'mod' && it.tags.some((t) => sel.has(t.id)))
+  }
+  if (labelFilters.value.length) {
+    const sel = new Set(labelFilters.value)
+    list = list.filter((it) => it.kind === 'mod' && it.labels.some((l) => sel.has(l.id)))
   }
   if (kw) {
     list = list.filter(
@@ -692,22 +756,10 @@ const topCategories = computed(() => store.categories.filter((c) => !c.parentId)
 function childrenOf(parentId: string): typeof store.categories {
   return store.categories.filter((c) => c.parentId === parentId)
 }
-/** 侧栏分类树扁平列表：一级在前、二级紧跟其后（depth 用于缩进） */
-const sideCategories = computed(() => {
-  const out: Array<{ c: (typeof store.categories)[number]; depth: number }> = []
-  const seen = new Set<string>()
-  for (const top of topCategories.value) {
-    out.push({ c: top, depth: 0 })
-    seen.add(top.id)
-    for (const kid of childrenOf(top.id)) {
-      out.push({ c: kid, depth: 1 })
-      seen.add(kid.id)
-    }
-  }
-  for (const c of store.categories) {
-    if (!seen.has(c.id)) out.push({ c, depth: c.parentId ? 1 : 0 })
-  }
-  return out
+/** 侧栏分类树：一级分类 + 其下挂的二级分类（无父级/父级丢失的当一级处理） */
+const sideTree = computed(() => {
+  const tops = store.categories.filter((c) => !c.parentId || !catMap.value.has(c.parentId))
+  return tops.map((c) => ({ c, children: childrenOf(c.id) }))
 })
 function catLabel(catId: string | null | undefined): string {
   if (!catId) return '未分类'
@@ -731,9 +783,9 @@ function secStyle(color?: number): Record<string, string> {
 const grouped = computed(
   () =>
     sortMode.value === 'order' &&
-    activeCat.value === 'all' &&
-    !tagFilter.value &&
-    !labelFilter.value &&
+    activeCats.value.length === 0 &&
+    tagFilters.value.length === 0 &&
+    labelFilters.value.length === 0 &&
     !q.value.trim()
 )
 const displayRows = computed<ModRowView[]>(() => {
@@ -1007,7 +1059,7 @@ async function createEmpty() {
   try {
     const r = await store.createEmpty(
       name,
-      activeCat.value === 'all' || activeCat.value === '' ? null : activeCat.value
+      activeCats.value.length === 1 && activeCats.value[0] !== '' ? activeCats.value[0] : null
     )
     newEmptyName.value = ''
     emptyOpen.value = false
@@ -1070,6 +1122,12 @@ async function removeDivider(it: ModRow) {
   closeCtx()
   try {
     await store.remove(it.id)
+    // 被删分类（含它的二级）如果还在筛选里，移出
+    if (activeCats.value.length) {
+      activeCats.value = activeCats.value.filter(
+        (x) => x === '' || store.categories.some((c) => c.id === x)
+      )
+    }
     store.flash('info', `已删除分割线「${it.name}」`)
   } catch (e) {
     store.flash('error', String(e))
@@ -1158,11 +1216,11 @@ async function deleteMemberDialog() {
   try {
     if (memberKind.value === 'group') {
       await store.removeTag(it.id)
-      if (tagFilter.value === it.id) tagFilter.value = ''
+      if (tagFilters.value.includes(it.id)) tagFilters.value = tagFilters.value.filter((x) => x !== it.id)
       store.flash('info', `已删除 MOD 组「${it.name}」`)
     } else {
       await store.removeLabel(it.id)
-      if (labelFilter.value === it.id) labelFilter.value = ''
+      if (labelFilters.value.includes(it.id)) labelFilters.value = labelFilters.value.filter((x) => x !== it.id)
       store.flash('info', `已删除标签「${it.name}」`)
     }
     memberOpen.value = false
@@ -1185,7 +1243,10 @@ async function createCategory() {
 async function removeCategory(id: string) {
   try {
     const r = await store.removeCategory(id)
-    if (activeCat.value === id) activeCat.value = 'all'
+    // 被删分类（及其二级）如果正被筛选，一并移出
+    activeCats.value = activeCats.value.filter(
+      (x) => x !== id && catMap.value.get(x)?.parentId !== id
+    )
     store.flash('info', `分类已删除，${r.movedToUncategorized} 个 MOD 移到未分类`)
   } catch (e) {
     store.flash('error', String(e))
@@ -1538,7 +1599,7 @@ async function createSidebarTag() {
       store.labels.find((t) => t.id === r.id) ??
       ({ id: r.id, name, color: 0, count: 0 } as LabelRow)
     if (r.existing) {
-      labelFilter.value = tag.id
+      labelFilters.value = [tag.id]
       store.flash('info', `标签「${name}」已存在，点行尾 ✎ 可管理成员`)
     } else {
       openMemberDialog('label', tag)
@@ -1563,7 +1624,7 @@ async function createSidebarGroup() {
         color: number
       })
     if (r.existing) {
-      tagFilter.value = group.id
+      tagFilters.value = [group.id]
       store.flash('info', `MOD 组「${name}」已存在，点行尾 ✎ 可管理成员`)
     } else {
       openMemberDialog('group', group)
@@ -1679,7 +1740,8 @@ async function addPaths(paths: string[]) {
   }))
   pending.value = [...pending.value.filter((p) => p.status !== 'error'), ...added]
   if (installCat.value === null) {
-    installCat.value = activeCat.value === 'all' ? null : activeCat.value
+    installCat.value =
+      activeCats.value.length === 1 && activeCats.value[0] !== '' ? activeCats.value[0] : null
   }
   await Promise.all(
     pending.value
@@ -2565,9 +2627,9 @@ function jumpToModId(id: string) {
   conflictsOpen.value = false
   selMode.value = false
   // 从关系图跳过去时把筛选清掉，保证目标 MOD 一定出现在列表里
-  activeCat.value = 'all'
-  tagFilter.value = ''
-  labelFilter.value = ''
+  activeCats.value = []
+  tagFilters.value = []
+  labelFilters.value = []
   q.value = ''
   selectedId.value = hit.id
   treeQ.value = ''
@@ -2875,7 +2937,16 @@ function kb(n: number): string {
 
     <Skeleton v-if="store.loading && !store.mods.length" :rows="6" />
 
-    <div v-else class="mods-split">
+    <div v-else ref="splitEl" class="mods-split" :style="{ '--cat-w': leftPaneW + 'px' }">
+      <span
+        class="cat-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整左侧栏宽度"
+        title="拖动调整左侧栏宽度（双击恢复默认）"
+        @pointerdown="startLeftResize"
+        @dblclick="resetLeftWidth"
+      />
       <!-- 左：分类 -->
       <aside class="cat-pane">
         <div class="cat-stats">
@@ -2939,11 +3010,11 @@ function kb(n: number): string {
         </div>
 
         <template v-if="sideTab === 'cat'">
-          <button class="cat-row" :class="{ on: activeCat === 'all' }" type="button" @click="activeCat = 'all'">
+          <button class="cat-row" :class="{ on: activeCats.length === 0 }" type="button" title="显示全部分类" @click="activeCats = []">
             <span>全部</span><span class="n">{{ store.mods.length }}</span>
           </button>
-          <template v-for="node in sideCategories" :key="node.c.id">
-            <div v-if="renamingCat === node.c.id" class="cat-row editing" :class="{ 'cat-child': node.depth > 0 }">
+          <template v-for="node in sideTree" :key="node.c.id">
+            <div v-if="renamingCat === node.c.id" class="cat-row editing">
               <input
                 v-model="renameDraft"
                 class="cat-rename"
@@ -2959,16 +3030,15 @@ function kb(n: number): string {
             <button
               v-else
               class="cat-row"
-              :class="{ on: activeCat === node.c.id, 'cat-child': node.depth > 0 }"
+              :class="{ on: activeCats.includes(node.c.id) }"
               type="button"
-              :title="`双击重命名「${catLabel(node.c.id)}」`"
-              @click="activeCat = node.c.id"
+              :title="`点击多选筛选「${catLabel(node.c.id)}」，再点取消 · 双击重命名`"
+              @click="toggleCat(node.c.id)"
               @dblclick.prevent="startRenameCategory(node.c)"
             >
               <span class="cat-name">{{ node.c.name }}</span>
               <span class="n">{{ store.byCategory[node.c.id] ?? 0 }}</span>
               <span
-                v-if="!node.c.parentId"
                 class="cat-x cat-sub-btn"
                 :title="`在「${node.c.name}」下新建二级分割线`"
                 :aria-label="`新建二级分类 ${node.c.name}`"
@@ -2986,12 +3056,53 @@ function kb(n: number): string {
               </span>
               <span class="cat-x" :title="`删除分类 ${node.c.name}`" :aria-label="`删除分类 ${node.c.name}`" @click.stop="removeCategory(node.c.id)">✕</span>
             </button>
+            <div v-if="node.children.length" class="cat-children">
+              <template v-for="kid in node.children" :key="kid.id">
+                <div v-if="renamingCat === kid.id" class="cat-row editing cat-child">
+                  <input
+                    v-model="renameDraft"
+                    class="cat-rename"
+                    type="text"
+                    maxlength="40"
+                    spellcheck="false"
+                    aria-label="分类新名称"
+                    @keydown.enter.prevent="commitRenameCategory(kid)"
+                    @keydown.esc.prevent="cancelRenameCategory"
+                    @blur="commitRenameCategory(kid)"
+                  />
+                </div>
+                <button
+                  v-else
+                  class="cat-row cat-child"
+                  :class="{ on: activeCats.includes(kid.id) }"
+                  type="button"
+                  :title="`点击多选筛选「${catLabel(kid.id)}」，再点取消 · 双击重命名`"
+                  @click="toggleCat(kid.id)"
+                  @dblclick.prevent="startRenameCategory(kid)"
+                >
+                  <span class="cat-name">{{ kid.name }}</span>
+                  <span class="n">{{ store.byCategory[kid.id] ?? 0 }}</span>
+                  <span
+                    class="cat-x cat-edit"
+                    :title="`重命名分类 ${kid.name}`"
+                    :aria-label="`重命名分类 ${kid.name}`"
+                    @click.stop="startRenameCategory(kid)"
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
+                    </svg>
+                  </span>
+                  <span class="cat-x" :title="`删除分类 ${kid.name}`" :aria-label="`删除分类 ${kid.name}`" @click.stop="removeCategory(kid.id)">✕</span>
+                </button>
+              </template>
+            </div>
           </template>
           <button
             class="cat-row"
-            :class="{ on: activeCat === '' }"
+            :class="{ on: activeCats.includes('') }"
             type="button"
-            @click="activeCat = ''"
+            title="点击筛选未分类，再点取消"
+            @click="toggleCat('')"
           >
             <span>未分类</span><span class="n">{{ store.uncategorized }}</span>
           </button>
@@ -3018,13 +3129,13 @@ function kb(n: number): string {
           </div>
           <div
             class="cat-row tag-nav-row"
-            :class="{ on: !labelFilter }"
+            :class="{ on: labelFilters.length === 0 }"
             role="button"
             tabindex="0"
             title="显示全部 MOD（清除标签筛选）"
-            @click="labelFilter = ''"
-            @keydown.enter.prevent="labelFilter = ''"
-            @keydown.space.prevent="labelFilter = ''"
+            @click="labelFilters = []"
+            @keydown.enter.prevent="labelFilters = []"
+            @keydown.space.prevent="labelFilters = []"
           >
             <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
                 <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
@@ -3038,13 +3149,13 @@ function kb(n: number): string {
             v-for="t in store.labels"
             :key="t.id"
             class="cat-row tag-nav-row"
-            :class="{ on: labelFilter === t.id }"
+            :class="{ on: labelFilters.includes(t.id) }"
             role="button"
             tabindex="0"
-            :title="`${t.name}：${t.count} 个 MOD；点击按标签筛选`"
-            @click="labelFilter = labelFilter === t.id ? '' : t.id"
-            @keydown.enter.prevent="labelFilter = labelFilter === t.id ? '' : t.id"
-            @keydown.space.prevent="labelFilter = labelFilter === t.id ? '' : t.id"
+            :title="`${t.name}：${t.count} 个 MOD；点击多选筛选标签，再点取消`"
+            @click="toggleLabelFilter(t.id)"
+            @keydown.enter.prevent="toggleLabelFilter(t.id)"
+            @keydown.space.prevent="toggleLabelFilter(t.id)"
           >
             <svg class="tag-ico"
               :style="tagStyle(t)" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
@@ -3089,13 +3200,13 @@ function kb(n: number): string {
           </div>
           <div
             class="cat-row tag-nav-row"
-            :class="{ on: !tagFilter }"
+            :class="{ on: tagFilters.length === 0 }"
             role="button"
             tabindex="0"
             title="显示全部 MOD（清除 MOD 组筛选）"
-            @click="tagFilter = ''"
-            @keydown.enter.prevent="tagFilter = ''"
-            @keydown.space.prevent="tagFilter = ''"
+            @click="tagFilters = []"
+            @keydown.enter.prevent="tagFilters = []"
+            @keydown.space.prevent="tagFilters = []"
           >
             <svg class="grp-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
                 <path d="M8 2.2 13.8 5.4 8 8.6 2.2 5.4z" />
@@ -3110,13 +3221,13 @@ function kb(n: number): string {
             v-for="t in store.tags"
             :key="t.id"
             class="cat-row tag-nav-row group-nav-row"
-            :class="{ on: tagFilter === t.id }"
+            :class="{ on: tagFilters.includes(t.id) }"
             role="button"
             tabindex="0"
-            :title="`${t.name}：启用 ${t.enabledCount} / 共 ${t.count} 个 MOD；点击按 MOD 组筛选`"
-            @click="tagFilter = tagFilter === t.id ? '' : t.id"
-            @keydown.enter.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
-            @keydown.space.prevent="tagFilter = tagFilter === t.id ? '' : t.id"
+            :title="`${t.name}：启用 ${t.enabledCount} / 共 ${t.count} 个 MOD；点击多选筛选 MOD 组，再点取消`"
+            @click="toggleTagFilter(t.id)"
+            @keydown.enter.prevent="toggleTagFilter(t.id)"
+            @keydown.space.prevent="toggleTagFilter(t.id)"
           >
             <svg class="grp-ico"
               :style="tagStyle(t)" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
@@ -3250,9 +3361,14 @@ function kb(n: number): string {
             v-for="t in store.tags"
             :key="t.id"
             class="group"
-            :class="{ mixed: groupState(t) === 'mixed', on: tagFilter === t.id }"
+            :class="{ mixed: groupState(t) === 'mixed', on: tagFilters.includes(t.id) }"
           >
-            <button class="group-name" type="button" @click="tagFilter = tagFilter === t.id ? '' : t.id">
+            <button
+              class="group-name"
+              type="button"
+              :title="`点击多选筛选 MOD 组「${t.name}」，再点取消`"
+              @click="toggleTagFilter(t.id)"
+            >
               <svg class="tag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
                 <path d="M2.2 2.2h5.1l6.5 6.5-5.1 5.1-6.5-6.5V2.2z" />
                 <circle cx="5.1" cy="5.1" r="1" fill="currentColor" stroke="none" />
@@ -3387,14 +3503,14 @@ function kb(n: number): string {
               <button class="link" type="button" @click="q = ''">清空搜索</button>
             </p>
           </template>
-          <template v-else-if="labelFilter">
-            这个标签下还没有 MOD
+          <template v-else-if="labelFilters.length">
+            所选标签下还没有 MOD
             <p class="empty-sub">
               在详情里点标签可以把 MOD 打上标签，或在左侧栏「标签」里勾选成员。
             </p>
           </template>
-          <template v-else-if="tagFilter">
-            这个 MOD 组里还没有 MOD
+          <template v-else-if="tagFilters.length">
+            所选 MOD 组里还没有 MOD
             <p class="empty-sub">
               在详情里点 MOD 组可以把 MOD 加进组，或在左侧栏「MOD组」里勾选成员。
             </p>
@@ -3444,11 +3560,28 @@ function kb(n: number): string {
               :aria-expanded="!it._collapsed"
               @click.stop="toggleCollapse(it)"
               @pointerdown.stop
+              @dblclick.stop.prevent
             >
               {{ it._collapsed ? '▸' : '▾' }}
             </button>
             <span class="grip" title="按住拖动调整分割线位置（分割线就是分类，拖到哪段就归哪个分类）">⋮⋮</span>
             <span class="divider-rule" aria-hidden="true" />
+            <span
+              class="divider-lv"
+              :class="it._level === 2 ? 'lv2' : 'lv1'"
+              :title="it._level === 2 ? '二级分割线（二级分类）' : '一级分割线（一级分类）'"
+              aria-hidden="true"
+            >
+              <svg v-if="it._level === 2" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4.6 2.8v6a3 3 0 0 0 3 3h5.2" />
+                <path d="M10.6 9.3 12.9 11.8 10.6 14.3" />
+              </svg>
+              <svg v-else viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 2.3 13.8 5.2 8 8.1 2.2 5.2z" />
+                <path d="M2.2 8.1 8 11l5.8-2.9" />
+                <path d="M2.2 11 8 13.9l5.8-2.9" />
+              </svg>
+            </span>
             <span class="divider-title" :title="it.name">{{ it.name }}</span>
             <span v-if="it._collapsed" class="divider-muted">已收起</span>
             <span class="divider-rule" aria-hidden="true" />
@@ -3458,6 +3591,8 @@ function kb(n: number): string {
               title="重命名分割线"
               aria-label="重命名分割线"
               @click.stop="openDividerRename(it)"
+              @pointerdown.stop
+              @dblclick.stop
             >
               ✎
             </button>
@@ -3467,6 +3602,8 @@ function kb(n: number): string {
               title="删除分割线"
               aria-label="删除分割线"
               @click.stop="removeDivider(it)"
+              @pointerdown.stop
+              @dblclick.stop
             >
               ✕
             </button>
@@ -4022,7 +4159,7 @@ function kb(n: number): string {
     >
       <p class="dlg-hint">
         新建分割线 = 新建分类：分割线下的 MOD 自动归入该分类，并用该分类的颜色底框框住；
-        不参与启用、部署与冲突。二级分割线命名为「一级>二级」。
+        不参与启用、部署与冲突。选了所属一级分割线即为二级分割线（只显示自己的名称，带层级图标）。
       </p>
       <div class="edit-form">
         <label class="fld">
@@ -6971,11 +7108,39 @@ function kb(n: number): string {
   cursor: pointer;
 }
 .mods-split {
+  position: relative;
   display: grid;
-  grid-template-columns: 176px minmax(0, 1fr) 244px;
+  grid-template-columns: var(--cat-w, 208px) minmax(0, 1fr) 244px;
   gap: 12px;
   flex: 1;
   min-height: 0;
+}
+/* 左侧栏宽度可拖动：拖柄贴在分类栏右边缘（绝对定位在栏间距上，不影响内容布局） */
+.mods-page .cat-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--cat-w, 208px) - 6px);
+  width: 14px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  touch-action: none;
+}
+.mods-page .cat-resizer::after {
+  content: '';
+  width: 2px;
+  height: 34px;
+  border-radius: 2px;
+  background: rgba(255, 215, 94, 0.24);
+  transition: background 0.15s ease, height 0.15s ease;
+}
+.mods-page .cat-resizer:hover::after,
+.mods-page .cat-resizer:active::after {
+  height: 64px;
+  background: var(--m-gold);
 }
 .cat-pane,
 .list-pane,
@@ -7030,8 +7195,12 @@ function kb(n: number): string {
 }
 .cat-x {
   display: none;
+  flex: none;
   font-size: 11.5px;
   color: var(--ck-on-surface-3);
+}
+.cat-row .n {
+  flex: none;
 }
 .cat-row:hover .cat-x {
   display: inline;
@@ -7702,7 +7871,7 @@ function kb(n: number): string {
 
 /* ---- 三栏骨架 ---- */
 .mods-page .mods-split {
-  grid-template-columns: 196px minmax(0, 1fr) 308px;
+  grid-template-columns: var(--cat-w, 208px) minmax(0, 1fr) 308px;
   gap: 10px;
 }
 .mods-page .cat-pane,
@@ -9967,12 +10136,12 @@ function kb(n: number): string {
 /* 窄窗口收敛列宽，保证列表主列仍有空间 */
 @media (max-width: 1400px) {
   .mods-page .mods-split {
-    grid-template-columns: 184px minmax(0, 1fr) 292px;
+    grid-template-columns: var(--cat-w, 208px) minmax(0, 1fr) 292px;
   }
 }
 @media (max-width: 1200px) {
   .mods-page .mods-split {
-    grid-template-columns: 170px minmax(0, 1fr) 268px;
+    grid-template-columns: var(--cat-w, 208px) minmax(0, 1fr) 268px;
   }
   .mods-page .list-head,
   .mods-page .row {
@@ -10017,8 +10186,6 @@ function kb(n: number): string {
   background: hsl(var(--sec-h, 42) 78% 58% / 0.2);
 }
 .mods-page .row.mod-in-sec.sec-l2 {
-  width: calc(100% - 22px);
-  margin-left: 22px;
   box-shadow: inset 3px 0 0 hsl(var(--sec-h, 42) 82% 62% / 0.4);
 }
 .mods-page .row.mod-in-sec.sec-first {
@@ -10043,8 +10210,8 @@ function kb(n: number): string {
   border-color: hsl(var(--sec-h, 42) 82% 62% / 0.72);
 }
 .mods-page .row.divider-row.sec-l2 {
-  width: calc(100% - 22px);
-  margin-left: 22px;
+  /* 与一级对齐，不做缩进错位；用层级图标与稍浅底色区分 */
+  background: hsl(var(--sec-h, 42) 78% 58% / 0.09);
 }
 .mods-page .row.divider-row.collapsed {
   margin-bottom: 6px;
@@ -10053,7 +10220,7 @@ function kb(n: number): string {
   background: linear-gradient(90deg, transparent, hsl(var(--sec-h, 42) 82% 64% / 0.82));
   box-shadow: 0 0 10px hsl(var(--sec-h, 42) 82% 64% / 0.4);
 }
-.mods-page .divider-row .divider-rule:last-of-type {
+.mods-page .divider-row .divider-title ~ .divider-rule {
   background: linear-gradient(90deg, hsl(var(--sec-h, 42) 82% 64% / 0.82), transparent);
 }
 .mods-page .divider-row .divider-title {
@@ -10082,19 +10249,53 @@ function kb(n: number): string {
   color: hsl(var(--sec-h, 42) 40% 68%);
   opacity: 0.85;
 }
+/* 一/二级标识图标：一级是层叠（顶层分类），二级是折线箭头（子分类） */
+.mods-page .divider-lv {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  border-radius: 7px;
+  color: hsl(var(--sec-h, 42) 85% 74%);
+  background: hsl(var(--sec-h, 42) 78% 58% / 0.12);
+  border: 1px solid hsl(var(--sec-h, 42) 82% 64% / 0.32);
+}
+.mods-page .divider-lv svg {
+  width: 14px;
+  height: 14px;
+}
+.mods-page .divider-lv.lv2 {
+  color: #fff;
+  background: hsl(var(--sec-h, 42) 78% 58% / 0.26);
+  border-color: hsl(var(--sec-h, 42) 82% 64% / 0.55);
+}
 
-/* 侧栏分类树：二级缩进 + 一级上的「＋」建二级 */
+/* 侧栏分类树：一级分类下挂二级分类，用树线与分支横线表达层级（不再用字符） */
+.mods-page .cat-children {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 14px;
+  padding-left: 12px;
+  border-left: 1px solid rgba(255, 215, 94, 0.24);
+}
 .mods-page .cat-row.cat-child {
-  padding-left: 20px;
-  font-size: 14.5px;
+  position: relative;
+  padding-left: 6px;
+  font-size: 13px;
   color: var(--ck-on-surface-2);
 }
 .mods-page .cat-row.cat-child::before {
-  content: '└';
-  flex: none;
-  color: var(--ck-on-surface-3);
-  font-size: 12.5px;
-  line-height: 1;
+  content: '';
+  position: absolute;
+  left: -12px;
+  top: 50%;
+  width: 10px;
+  height: 1px;
+  background: rgba(255, 215, 94, 0.24);
 }
 .mods-page .cat-row .cat-sub-btn {
   font-weight: 700;

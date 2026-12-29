@@ -540,7 +540,7 @@ fn sync_divider_labels(
     };
     for (did, cid) in dividers {
         let Some(cid) = cid else { continue };
-        let label = cat_full_label(&cats, &cid);
+        let label = cats.get(&cid).map(|c| c.name.clone()).unwrap_or_default();
         if label.is_empty() {
             continue;
         }
@@ -789,7 +789,7 @@ fn group_mods_by_category(conn: &rusqlite::Connection, gid: &str) -> Result<(), 
         }
     }
     for cid in &ordered {
-        let label = cat_full_label(&cats, cid);
+        let label = cats.get(cid).map(|c| c.name.clone()).unwrap_or_default();
         order += 1;
         let did = new_id("div");
         let now = now_millis();
@@ -1353,7 +1353,7 @@ impl ModsHandle {
                     .map_err(|e| KernelError::Db(e.to_string()))?;
                     // 分割线就是分类：同步插入一条分割线行并放到正确位置
                     let cats2 = load_cat_map(conn, gid)?;
-                    let label = cat_full_label(&cats2, &id);
+                    let label = name.clone();
                     let order: i64 = conn
                         .query_row(
                             "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM mods_item WHERE game_id=?1",
@@ -1735,7 +1735,7 @@ impl ModsHandle {
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
             let cats2 = load_cat_map(conn, gid)?;
-            let label = cat_full_label(&cats2, &cat_id);
+            let label = title.clone();
             let order: i64 = conn
                 .query_row(
                     "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM mods_item WHERE game_id=?1",
@@ -8400,7 +8400,7 @@ mod tests {
             json!({ "title": "人物", "afterId": b, "parentId": top_cat }),
         )
         .unwrap();
-        assert_eq!(sub["name"], "美术>人物");
+        assert_eq!(sub["name"], "人物", "二级分割线只显示二级名称");
         let sub_cat = sub["categoryId"].as_str().unwrap().to_string();
 
         let cats = call(&db, &reg, "category_list", json!({})).unwrap();
@@ -8427,7 +8427,7 @@ mod tests {
         assert_eq!(by(&b)["categoryId"], top_cat.as_str());
         assert_eq!(by(&c)["categoryId"], sub_cat.as_str(), "二级分割线下方的 C 归二级分类");
 
-        // 父级改名后：二级显示名自动变成「画面>人物」
+        // 父级改名：二级分割线仍只显示自己的名称，但分类全名跟着变成「画面>人物」
         call(&db, &reg, "category_save", json!({ "id": top_cat, "name": "画面" })).unwrap();
         let list = call(&db, &reg, "mod_list", json!({})).unwrap();
         let sub_row = list["items"]
@@ -8436,7 +8436,15 @@ mod tests {
             .iter()
             .find(|x| x["id"] == sub["id"])
             .unwrap();
-        assert_eq!(sub_row["name"], "画面>人物");
+        assert_eq!(sub_row["name"], "人物");
+        let cats = call(&db, &reg, "category_list", json!({})).unwrap();
+        let sub_cat_row = cats["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == sub_cat.as_str())
+            .unwrap();
+        assert_eq!(sub_cat_row["fullName"], "画面>人物");
 
         // 删父级：子分类、两条分割线一起删掉，MOD 不删
         call(&db, &reg, "category_remove", json!({ "id": top_cat })).unwrap();
