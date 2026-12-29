@@ -124,6 +124,10 @@ export interface LabelRow {
 export interface CategoryRow {
   id: string
   name: string
+  /** 二级分类的父分类 id；一级分类为空串 */
+  parentId?: string
+  /** 显示名：一级 = 名称；二级 = 一级>二级 */
+  fullName?: string
   sort: number
   color: number
   count: number
@@ -411,7 +415,7 @@ export const useModsStore = defineStore('mods', {
       await this.saveSettings({ gameId })
     },
 
-    async saveCategory(payload: { id?: string; name: string; color?: number }) {
+    async saveCategory(payload: { id?: string; name: string; color?: number; parentId?: string }) {
       await ipc('mods', 'category_save', payload as Record<string, unknown>)
       await this.load()
     },
@@ -609,11 +613,12 @@ export const useModsStore = defineStore('mods', {
       return r
     },
 
-    /** 新增列表分割线（标题必填；afterId 给出时插在它后面） */
-    async addDivider(title: string, afterId?: string | null) {
-      const r = await ipc<{ id: string }>('mods', 'divider_add', {
+    /** 新增分割线 = 新建分类（分割线下的 MOD 自动归入该分类）；parentId 给出时建二级 */
+    async addDivider(title: string, afterId?: string | null, parentId?: string | null) {
+      const r = await ipc<{ id: string; categoryId: string; name: string }>('mods', 'divider_add', {
         title,
         afterId: afterId ?? undefined,
+        parentId: parentId ?? undefined,
       })
       await this.load()
       return r

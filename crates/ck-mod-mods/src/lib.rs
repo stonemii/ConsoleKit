@@ -245,6 +245,14 @@ const MIGRATIONS: &[(i64, &str)] = &[(
             at      INTEGER NOT NULL DEFAULT 0
          );",
     ),
+    (
+        17,
+        // 分割线与分类统一：分割线就是分类（分割线下的 MOD 自动归为该分类）；
+        // 分类支持两级（parent_id 指向一级分类）；分割线行用 category_id 绑定分类。
+        "ALTER TABLE mods_category ADD COLUMN parent_id TEXT NOT NULL DEFAULT '';
+         CREATE INDEX IF NOT EXISTS idx_mods_category_parent ON mods_category(game_id, parent_id);
+         CREATE INDEX IF NOT EXISTS idx_mods_item_divider ON mods_item(game_id, kind, category_id);",
+    ),
 ];
 
 /// 标准 base64 编码（封面只有一张，够用，不为此引依赖）
@@ -463,6 +471,434 @@ pub struct ModsHandle {
     /// 仅测试用：每个文件之间的延时（微秒），用来制造"部署进行中"的窗口
     #[cfg(test)]
     deploy_delay_us: std::sync::atomic::AtomicU64,
+}
+
+/// 分类与分割线统一后的辅助函数 -------------------------------------------------
+#[derive(Clone, Default)]
+struct CatInfo {
+    name: String,
+    parent_id: String,
+    color: i64,
+    sort: i64,
+}
+
+fn load_cat_map(
+    conn: &rusqlite::Connection,
+    gid: &str,
+) -> Result<std::collections::HashMap<String, CatInfo>, KernelError> {
+    let mut stmt = conn
+        .prepare("SELECT id, name, parent_id, color, sort FROM mods_category WHERE game_id=?1")
+        .map_err(|e| KernelError::Db(e.to_string()))?;
+    let rows = stmt
+        .query_map([gid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                CatInfo {
+                    name: r.get::<_, String>(1)?,
+                    parent_id: r.get::<_, String>(2)?,
+                    color: r.get::<_, i64>(3)?,
+                    sort: r.get::<_, i64>(4)?,
+                },
+            ))
+        })
+        .map_err(|e| KernelError::Db(e.to_string()))?
+        .collect::<Result<std::collections::HashMap<_, _>, _>>()
+        .map_err(|e| KernelError::Db(e.to_string()))?;
+    Ok(rows)
+}
+
+/// 分类显示名：一级就是本身；二级是「一级>二级」
+fn cat_full_label(cats: &std::collections::HashMap<String, CatInfo>, id: &str) -> String {
+    let Some(c) = cats.get(id) else {
+        return String::new();
+    };
+    if c.parent_id.is_empty() {
+        return c.name.clone();
+    }
+    match cats.get(&c.parent_id) {
+        Some(p) => format!("{}>{}", p.name, c.name),
+        None => c.name.clone(),
+    }
+}
+
+/// 把所有分割线行的标题按分类重新同步（改名 / 父级改名后调用）
+fn sync_divider_labels(
+    conn: &rusqlite::Connection,
+    gid: &str,
+) -> Result<(), KernelError> {
+    let cats = load_cat_map(conn, gid)?;
+    let dividers: Vec<(String, Option<String>)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, category_id FROM mods_item WHERE game_id=?1 AND kind='divider'")
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+        let rows = stmt
+            .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+            .map_err(|e| KernelError::Db(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+        rows
+    };
+    for (did, cid) in dividers {
+        let Some(cid) = cid else { continue };
+        let label = cat_full_label(&cats, &cid);
+        if label.is_empty() {
+            continue;
+        }
+        conn.execute(
+            "UPDATE mods_item SET name=?1 WHERE id=?2 AND game_id=?3",
+            params![label, did, gid],
+        )
+        .map_err(|e| KernelError::Db(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// 按列表顺序重算分类：MOD 归属于它上方最近一条分割线对应的分类（没有分割线则为未分类）。
+fn resync_categories_by_order(
+    conn: &rusqlite::Connection,
+    gid: &str,
+) -> Result<usize, KernelError> {
+    let cats = load_cat_map(conn, gid)?;
+    let rows: Vec<(String, String, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, category_id FROM mods_item WHERE game_id=?1 ORDER BY sort_order, name",
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+        let rows = stmt
+            .query_map([gid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|e| KernelError::Db(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+        rows
+    };
+    let mut current: Option<String> = None;
+    let mut changed = 0usize;
+    for (id, kind, cat) in rows {
+        if kind == "divider" {
+            current = cat.filter(|c| cats.contains_key(c));
+            continue;
+        }
+        if cat != current {
+            conn.execute(
+                "UPDATE mods_item SET category_id=?1 WHERE id=?2 AND game_id=?3",
+                params![current, id, gid],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// 把一条分割线放到列表的指定位置：
+/// after 给定时放到它后面；parent 给定时放到该一级分类区段末尾；否则放最后。
+fn place_divider(
+    conn: &rusqlite::Connection,
+    gid: &str,
+    div_id: &str,
+    after: Option<&str>,
+    parent: Option<&str>,
+    cats: &std::collections::HashMap<String, CatInfo>,
+) -> Result<(), KernelError> {
+    let rows: Vec<(String, i64, String, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, sort_order, kind, category_id FROM mods_item WHERE game_id=?1 ORDER BY sort_order, name",
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+        let rows = stmt
+            .query_map([gid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|e| KernelError::Db(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+        rows
+    };
+    let rest: Vec<(String, i64)> = rows
+        .iter()
+        .filter(|r| r.0 != div_id)
+        .map(|r| (r.0.clone(), r.1))
+        .collect();
+    let mut target = rest.len();
+    if let Some(a) = after {
+        if let Some(pos) = rest.iter().position(|(id, _)| id == a) {
+            target = pos + 1;
+        }
+    } else if let Some(p) = parent {
+        let parent_pos = rows
+            .iter()
+            .position(|r| r.2 == "divider" && r.3.as_deref() == Some(p));
+        if let Some(pdi) = parent_pos {
+            // 父分割线后的位置：扫描到下一个「一级分割线」为止
+            let mut seen_top = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let rid = &rest[i].0;
+                let is_top_div = seen_top
+                    && rows
+                        .iter()
+                        .find(|r| &r.0 == rid)
+                        .map(|r| {
+                            r.2 == "divider"
+                                && r.3
+                                    .as_ref()
+                                    .map(|c| cats.get(c).map(|x| x.parent_id.is_empty()).unwrap_or(true))
+                                    .unwrap_or(true)
+                        })
+                        .unwrap_or(false);
+                if is_top_div {
+                    break;
+                }
+                if i == pdi {
+                    seen_top = true;
+                }
+                i += 1;
+            }
+            target = i;
+        } else {
+            target = rest.len();
+        }
+    }
+    ModsHandle::place_at(conn, gid, div_id, &rest, target)?;
+    Ok(())
+}
+
+/// 把 MOD 挪到目标分类的分割线下方（空 = 列表最前 = 未分类）；调用后需 resync。
+fn relocate_mod_into_category(
+    conn: &rusqlite::Connection,
+    gid: &str,
+    mod_id: &str,
+    cat: Option<&str>,
+) -> Result<(), KernelError> {
+    let rows: Vec<(String, i64, String, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, sort_order, kind, category_id FROM mods_item WHERE game_id=?1 ORDER BY sort_order, name",
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+        let rows = stmt
+            .query_map([gid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|e| KernelError::Db(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+        rows
+    };
+    if !rows.iter().any(|r| r.0 == mod_id) {
+        return Ok(());
+    }
+    let rest: Vec<(String, i64)> = rows
+        .iter()
+        .filter(|r| r.0 != mod_id)
+        .map(|r| (r.0.clone(), r.1))
+        .collect();
+    let target = match cat {
+        None => 0,
+        Some(c) => rows
+            .iter()
+            .position(|r| r.2 == "divider" && r.3.as_deref() == Some(c))
+            .map(|di| {
+                rest.iter()
+                    .position(|(id, _)| id == &rows[di].0)
+                    .map(|p| p + 1)
+                    .unwrap_or(rest.len())
+            })
+            .unwrap_or(rest.len()),
+    };
+    ModsHandle::place_at(conn, gid, mod_id, &rest, target)?;
+    Ok(())
+}
+
+/// 按分类重建列表段落：未分类在最前，其后每个分类 = 一条分割线 + 归属该分类的 MOD。
+/// 分类顺序：一级按 sort/name，二级紧跟其父级之后。用于迁移与清单导入。
+fn group_mods_by_category(conn: &rusqlite::Connection, gid: &str) -> Result<(), KernelError> {
+    let cats = load_cat_map(conn, gid)?;
+    let mods: Vec<(String, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, category_id FROM mods_item WHERE game_id=?1 AND kind='mod' ORDER BY sort_order, name",
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+        let rows = stmt
+            .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+            .map_err(|e| KernelError::Db(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+        rows
+    };
+    conn.execute(
+        "DELETE FROM mods_item WHERE game_id=?1 AND kind='divider'",
+        [gid],
+    )
+    .map_err(|e| KernelError::Db(e.to_string()))?;
+
+    let mut tops: Vec<(String, i64, String)> = cats
+        .iter()
+        .filter(|(_, c)| c.parent_id.is_empty() || !cats.contains_key(&c.parent_id))
+        .map(|(id, c)| (id.clone(), c.sort, c.name.clone()))
+        .collect();
+    tops.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+    let mut ordered: Vec<String> = Vec::new();
+    for (tid, _, _) in &tops {
+        ordered.push(tid.clone());
+        let mut kids: Vec<(String, i64, String)> = cats
+            .iter()
+            .filter(|(_, c)| &c.parent_id == tid)
+            .map(|(id, c)| (id.clone(), c.sort, c.name.clone()))
+            .collect();
+        kids.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+        for (kid, _, _) in kids {
+            ordered.push(kid);
+        }
+    }
+    let mut order = 0i64;
+    let set_order = |id: &str, order: i64| -> Result<(), KernelError> {
+        conn.execute(
+            "UPDATE mods_item SET sort_order=?1 WHERE id=?2 AND game_id=?3",
+            params![order, id, gid],
+        )
+        .map_err(|e| KernelError::Db(e.to_string()))?;
+        Ok(())
+    };
+    // 未分类（含指向已删分类的）放最前
+    let known: std::collections::HashSet<&str> = cats.keys().map(|s| s.as_str()).collect();
+    for (id, cat) in &mods {
+        let orphan = cat.as_deref().map(|c| !known.contains(c)).unwrap_or(true);
+        if orphan {
+            order += 1;
+            set_order(id, order)?;
+        }
+    }
+    for cid in &ordered {
+        let label = cat_full_label(&cats, cid);
+        order += 1;
+        let did = new_id("div");
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO mods_item
+               (id, name, category_id, empty, sort_order, install_kind, created_at, updated_at, game_id, kind, enabled)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?6, ?7, 'divider', 0)",
+            params![did, label, cid, order, DEPLOY_HARDLINK, now, gid],
+        )
+        .map_err(|e| KernelError::Db(e.to_string()))?;
+        for (id, cat) in &mods {
+            if cat.as_deref() == Some(cid.as_str()) {
+                order += 1;
+                set_order(id, order)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// v17 数据整理：旧分割线 → 分类；旧分类 → 分割线；按分类重建列表段落并给颜色去重。
+fn migrate_v17_data(db: &KernelDb) -> Result<(), KernelError> {
+    db.with_conn(|conn| {
+        let mut games: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT game_id FROM mods_category
+                     UNION SELECT DISTINCT game_id FROM mods_item",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            rows
+        };
+        games.sort();
+        games.dedup();
+        for gid in games {
+            // 1) 旧分割线：同名分类不存在则建分类；分割线下的未分类 MOD 归到该分类
+            let dividers: Vec<(String, String, Option<String>)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, name, category_id FROM mods_item WHERE game_id=?1 AND kind='divider' ORDER BY sort_order, name")
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([&gid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                rows
+            };
+            for (did, dname, dcat) in dividers {
+                let cats = load_cat_map(conn, &gid)?;
+                let cid = if let Some(c) = dcat.filter(|c| cats.contains_key(c)) {
+                    c
+                } else if let Some((id, _)) = cats
+                    .iter()
+                    .find(|(_, c)| c.parent_id.is_empty() && c.name.eq_ignore_ascii_case(&dname))
+                {
+                    id.clone()
+                } else {
+                    let cid = new_id("cat");
+                    let sort = cats.values().map(|c| c.sort).max().unwrap_or(0) + 1;
+                    let color = (cats.len() % 8) as i64;
+                    conn.execute(
+                        "INSERT INTO mods_category (id, name, sort, color, game_id, parent_id)
+                         VALUES (?1,?2,?3,?4,?5,'')",
+                        params![cid, dname, sort, color, gid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                    cid
+                };
+                conn.execute(
+                    "UPDATE mods_item SET category_id=?1 WHERE game_id=?2 AND kind='divider' AND id=?3",
+                    params![cid, gid, did],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            // 分割线下方未分类 MOD 归到该分割线分类（按旧顺序扫）
+            resync_categories_by_order(conn, &gid)?;
+            // 2) 按分类重建段落，保证每个分类都有分割线
+            group_mods_by_category(conn, &gid)?;
+            // 3) 颜色去重：全部相同（常见是都是 0）时按顺序分配 0..7
+            let cats = load_cat_map(conn, &gid)?;
+            if cats.len() > 1 {
+                let mut sorted: Vec<(String, i64)> =
+                    cats.iter().map(|(id, c)| (id.clone(), c.color)).collect();
+                sorted.sort_by_key(|(id, _)| cats[id].sort);
+                let all_same = sorted.iter().all(|(_, c)| *c == sorted[0].1);
+                if all_same {
+                    for (i, (id, _)) in sorted.iter().enumerate() {
+                        conn.execute(
+                            "UPDATE mods_category SET color=?1 WHERE id=?2",
+                            params![(i % 8) as i64, id],
+                        )
+                        .map_err(|e| KernelError::Db(e.to_string()))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 impl ModsHandle {
@@ -778,7 +1214,7 @@ impl ModsHandle {
         let rows = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT c.id, c.name, c.sort, c.color,
+                    "SELECT c.id, c.name, c.sort, c.color, c.parent_id,
                             (SELECT COUNT(*) FROM mods_item m
                               WHERE m.category_id = c.id AND m.game_id = ?1 AND m.kind = 'mod') AS n
                      FROM mods_category c WHERE c.game_id = ?2 ORDER BY c.sort, c.name",
@@ -791,12 +1227,20 @@ impl ModsHandle {
                         "name": r.get::<_, String>(1)?,
                         "sort": r.get::<_, i64>(2)?,
                         "color": r.get::<_, i64>(3)?,
-                        "count": r.get::<_, i64>(4)?,
+                        "parentId": r.get::<_, String>(4)?,
+                        "count": r.get::<_, i64>(5)?,
                     }))
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mut rows = rows;
+            let cats = load_cat_map(conn, gid)?;
+            for item in rows.iter_mut() {
+                let id = item["id"].as_str().unwrap_or("").to_string();
+                let label = cat_full_label(&cats, &id);
+                item["fullName"] = json!(label);
+            }
             Ok(rows)
         })?;
         Ok(json!({ "items": rows }))
@@ -810,16 +1254,38 @@ impl ModsHandle {
             return Err(KernelError::Module("分类名不能为空".into()));
         }
         let id = opt_str(args, "id").filter(|s| !s.is_empty());
-        // 只传名字（重命名）时不能把颜色顺手清零：没给 color 就保持原值
         let color = args.get("color").and_then(|v| v.as_i64());
-        let id = match id {
+        let parent_arg = args
+            .get("parentId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string());
+        let mut divider_id = String::new();
+        let cid = match id {
             Some(id) => {
                 self.db.with_conn(|conn| {
+                    let cats = load_cat_map(conn, gid)?;
+                    let parent_id = match parent_arg.as_deref() {
+                        Some(p) => {
+                            if p == id {
+                                return Err(KernelError::Module("分类不能挂在自己下面".into()));
+                            }
+                            if !p.is_empty() {
+                                if !cats.contains_key(p) {
+                                    return Err(KernelError::Module("父分类不存在".into()));
+                                }
+                                if !cats[p].parent_id.is_empty() {
+                                    return Err(KernelError::Module("最多支持二级分类".into()));
+                                }
+                            }
+                            p.to_string()
+                        }
+                        None => cats.get(&id).map(|c| c.parent_id.clone()).unwrap_or_default(),
+                    };
                     let dup: i64 = conn
                         .query_row(
                             "SELECT COUNT(*) FROM mods_category
-                              WHERE game_id=?1 AND id<>?2 AND lower(name)=lower(?3)",
-                            params![gid, id, name],
+                              WHERE game_id=?1 AND id<>?2 AND parent_id=?3 AND lower(name)=lower(?4)",
+                            params![gid, id, parent_id, name],
                             |r| r.get(0),
                         )
                         .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -827,28 +1293,44 @@ impl ModsHandle {
                         return Err(KernelError::Module("已经有同名分类了".into()));
                     }
                     match color {
-                        Some(c) => conn.execute(
-                            "UPDATE mods_category SET name=?1, color=?2 WHERE id=?3 AND game_id=?4",
-                            params![name, c, id, gid],
-                        ),
-                        None => conn.execute(
-                            "UPDATE mods_category SET name=?1 WHERE id=?2 AND game_id=?3",
-                            params![name, id, gid],
-                        ),
-                    }
-                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                        Some(c) => conn
+                            .execute(
+                                "UPDATE mods_category SET name=?1, color=?2, parent_id=?3 WHERE id=?4 AND game_id=?5",
+                                params![name, c, parent_id, id, gid],
+                            )
+                            .map_err(|e| KernelError::Db(e.to_string()))?,
+                        None => conn
+                            .execute(
+                                "UPDATE mods_category SET name=?1, parent_id=?2 WHERE id=?3 AND game_id=?4",
+                                params![name, parent_id, id, gid],
+                            )
+                            .map_err(|e| KernelError::Db(e.to_string()))?,
+                    };
+                    sync_divider_labels(conn, gid)?;
                     Ok(())
                 })?;
                 id
             }
             None => {
                 let id = new_id("cat");
+                let did = new_id("div");
+                divider_id = did.clone();
                 self.db.with_conn(|conn| {
+                    let cats = load_cat_map(conn, gid)?;
+                    let parent_id = parent_arg.clone().unwrap_or_default();
+                    if !parent_id.is_empty() {
+                        let Some(p) = cats.get(&parent_id) else {
+                            return Err(KernelError::Module("父分类不存在".into()));
+                        };
+                        if !p.parent_id.is_empty() {
+                            return Err(KernelError::Module("最多支持二级分类".into()));
+                        }
+                    }
                     let dup: i64 = conn
                         .query_row(
                             "SELECT COUNT(*) FROM mods_category
-                              WHERE game_id=?1 AND lower(name)=lower(?2)",
-                            params![gid, name],
+                              WHERE game_id=?1 AND parent_id=?2 AND lower(name)=lower(?3)",
+                            params![gid, parent_id, name],
                             |r| r.get(0),
                         )
                         .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -862,44 +1344,86 @@ impl ModsHandle {
                             |r| r.get(0),
                         )
                         .unwrap_or(1);
+                    let col = color.unwrap_or((cats.len() % 8) as i64);
                     conn.execute(
-                        "INSERT INTO mods_category (id, name, sort, color, game_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![id, name, sort, color.unwrap_or(0), gid],
+                        "INSERT INTO mods_category (id, name, sort, color, game_id, parent_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![id, name, sort, col, gid, parent_id],
                     )
                     .map_err(|e| KernelError::Db(e.to_string()))?;
+                    // 分割线就是分类：同步插入一条分割线行并放到正确位置
+                    let cats2 = load_cat_map(conn, gid)?;
+                    let label = cat_full_label(&cats2, &id);
+                    let order: i64 = conn
+                        .query_row(
+                            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM mods_item WHERE game_id=?1",
+                            [gid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(1);
+                    let now = now_millis();
+                    conn.execute(
+                        "INSERT INTO mods_item
+                           (id, name, category_id, empty, sort_order, install_kind, created_at, updated_at, game_id, kind, enabled)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?6, ?7, 'divider', 0)",
+                        params![did, label, id, order, DEPLOY_HARDLINK, now, gid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                    let parent_opt = if parent_id.is_empty() { None } else { Some(parent_id.as_str()) };
+                    place_divider(conn, gid, &did, None, parent_opt, &cats2)?;
+                    resync_categories_by_order(conn, gid)?;
                     Ok(())
                 })?;
                 id
             }
         };
         self.changed("category");
-        Ok(json!({ "id": id }))
+        Ok(json!({ "id": cid, "dividerId": divider_id }))
     }
 
-    /// 删分类：把下面的 MOD 挪回「未分类」，不连带删 MOD
+    /// 删分类：连带删除它的分割线（及二级分类）；下面的 MOD 交给重算（落到前一节 / 未分类）
     fn category_remove(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
         let gid = self.active_game().id;
         let moved = self.db.with_conn(|conn| {
-            let n = conn
-                .execute(
-                    "UPDATE mods_item SET category_id = NULL WHERE category_id=?1",
-                    params![id],
+            let children: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM mods_category WHERE game_id=?1 AND parent_id=?2")
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![gid, id], |r| r.get::<_, String>(0))
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                rows
+            };
+            let mut ids = vec![id.clone()];
+            ids.extend(children);
+            let mut moved = 0usize;
+            for cid in &ids {
+                moved += conn
+                    .execute(
+                        "UPDATE mods_item SET category_id = NULL WHERE category_id=?1 AND kind='mod'",
+                        params![cid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                conn.execute(
+                    "DELETE FROM mods_item WHERE game_id=?1 AND kind='divider' AND category_id=?2",
+                    params![gid, cid],
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
-            conn.execute(
-                "DELETE FROM mods_category WHERE id=?1 AND game_id=?2",
-                params![id, gid],
-            )
+                conn.execute(
+                    "DELETE FROM mods_category WHERE id=?1 AND game_id=?2",
+                    params![cid, gid],
+                )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
-            Ok(n)
+            }
+            resync_categories_by_order(conn, gid)?;
+            Ok(moved)
         })?;
         self.changed("category");
         Ok(json!({ "movedToUncategorized": moved }))
     }
-
-    // ---------------- MOD 列表 ----------------
 
     fn mod_list(&self) -> Result<Value, KernelError> {
         // 覆盖计数来自部署计划；游戏目录没设时不算（返回全 0，不报错）
@@ -1147,13 +1671,19 @@ impl ModsHandle {
                 params![id, name, category, order, DEPLOY_HARDLINK, now, gid],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
+            // 有分类 → 放到该分类分割线下方；没分类保持追加到末尾（落在哪条分割线下就归哪个分类）
+            if let Some(cat) = category.as_deref() {
+                relocate_mod_into_category(conn, gid, &id, Some(cat))?;
+            }
+            resync_categories_by_order(conn, gid)?;
             Ok(())
         })?;
         self.changed("mod");
         Ok(json!({ "id": id }))
     }
 
-    /// 新增列表分割线（kind='divider'，name 即标题）；afterId 给出时插在它后面
+    /// 新增分割线 = 新建分类（分割线就是分类）；支持二级（parentId 指向一级分类）。
+    /// 分割线下的 MOD 在重算后自动归入该分类。
     fn divider_add(&self, args: &Value) -> Result<Value, KernelError> {
         let title = opt_str(args, "title")
             .or_else(|| opt_str(args, "name"))
@@ -1163,11 +1693,49 @@ impl ModsHandle {
         if title.is_empty() {
             return Err(KernelError::Module("分割线标题不能为空".into()));
         }
+        let parent = opt_str(args, "parentId").filter(|s| !s.is_empty());
         let after = opt_str(args, "afterId").filter(|s| !s.is_empty());
+        let color_arg = args.get("color").and_then(|v| v.as_i64());
         let gid = self.active_game().id;
-        let id = new_id("div");
+        let did = new_id("div");
+        let cat_id = new_id("cat");
         let now = now_millis();
-        self.db.with_conn(|conn| {
+        let label = self.db.with_conn(|conn| {
+            let cats = load_cat_map(conn, gid)?;
+            let parent_id = match parent.as_deref() {
+                Some(p) => {
+                    let Some(pc) = cats.get(p) else {
+                        return Err(KernelError::Module("父分割线不存在".into()));
+                    };
+                    if !pc.parent_id.is_empty() {
+                        return Err(KernelError::Module("最多支持二级分类".into()));
+                    }
+                    p.to_string()
+                }
+                None => String::new(),
+            };
+            let dup = cats
+                .values()
+                .any(|c| c.parent_id == parent_id && c.name.eq_ignore_ascii_case(&title));
+            if dup {
+                return Err(KernelError::Module("已经有同名分类了".into()));
+            }
+            let sort: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(sort), 0) + 1 FROM mods_category WHERE game_id=?1",
+                    [gid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            let color = color_arg.unwrap_or((cats.len() % 8) as i64);
+            conn.execute(
+                "INSERT INTO mods_category (id, name, sort, color, game_id, parent_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![cat_id, title, sort, color, gid, parent_id],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            let cats2 = load_cat_map(conn, gid)?;
+            let label = cat_full_label(&cats2, &cat_id);
             let order: i64 = conn
                 .query_row(
                     "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM mods_item WHERE game_id=?1",
@@ -1178,34 +1746,17 @@ impl ModsHandle {
             conn.execute(
                 "INSERT INTO mods_item
                    (id, name, category_id, empty, sort_order, install_kind, created_at, updated_at, game_id, kind, enabled)
-                 VALUES (?1, ?2, NULL, 0, ?3, ?4, ?5, ?5, ?6, 'divider', 0)",
-                params![id, title, order, DEPLOY_HARDLINK, now, gid],
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?6, ?7, 'divider', 0)",
+                params![did, label, cat_id, order, DEPLOY_HARDLINK, now, gid],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
-            if let Some(after_id) = after.as_deref() {
-                let rows: Vec<(String, i64)> = {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT id, sort_order FROM mods_item WHERE game_id=?1 ORDER BY sort_order, name",
-                        )
-                        .map_err(|e| KernelError::Db(e.to_string()))?;
-                    let rows = stmt
-                        .query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-                        .map_err(|e| KernelError::Db(e.to_string()))?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|e| KernelError::Db(e.to_string()))?;
-                    rows
-                };
-                let rest: Vec<(String, i64)> =
-                    rows.into_iter().filter(|(x, _)| x != &id).collect();
-                if let Some(pos) = rest.iter().position(|(x, _)| x == after_id) {
-                    Self::place_at(conn, gid, &id, &rest, pos + 1)?;
-                }
-            }
-            Ok(())
+            let parent_opt = if parent_id.is_empty() { None } else { Some(parent_id.as_str()) };
+            place_divider(conn, gid, &did, after.as_deref(), parent_opt, &cats2)?;
+            resync_categories_by_order(conn, gid)?;
+            Ok(label)
         })?;
         self.changed("mod");
-        Ok(json!({ "id": id }))
+        Ok(json!({ "id": did, "categoryId": cat_id, "name": label }))
     }
 
     /// 改元信息：名字 / 分类 / 备注 / 版本 / 来源。
@@ -1265,6 +1816,54 @@ impl ModsHandle {
             let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
             conn.execute(&sql, refs.as_slice())
                 .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        // 分割线改名 = 分类改名；MOD 指定分类 = 挪进对应分割线段落
+        let cat_arg = args.get("categoryId").map(|_| {
+            opt_str(args, "categoryId")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        let gid_post = self.active_game().id;
+        self.db.with_conn(|conn| {
+            let kind: Option<String> = conn
+                .query_row(
+                    "SELECT kind FROM mods_item WHERE id=?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .ok();
+            match kind.as_deref() {
+                Some("divider") if name_changed => {
+                    let cat_id: Option<String> = conn
+                        .query_row(
+                            "SELECT category_id FROM mods_item WHERE id=?1",
+                            params![id],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    if let Some(cid) = cat_id {
+                        let new_name = opt_str(args, "name").unwrap_or_default().trim().to_string();
+                        if !new_name.is_empty() {
+                            conn.execute(
+                                "UPDATE mods_category SET name=?1 WHERE id=?2 AND game_id=?3",
+                                params![new_name, cid, gid_post],
+                            )
+                            .map_err(|e| KernelError::Db(e.to_string()))?;
+                        }
+                        sync_divider_labels(conn, gid_post)?;
+                    }
+                }
+                Some("mod") => {
+                    if let Some(cat) = cat_arg {
+                        let cat_ref: Option<&str> = cat.as_deref();
+                        relocate_mod_into_category(conn, gid_post, &id, cat_ref)?;
+                        resync_categories_by_order(conn, gid_post)?;
+                    }
+                }
+                _ => {}
+            }
             Ok(())
         })?;
         if name_changed {
@@ -1375,7 +1974,11 @@ impl ModsHandle {
                         params![cat, now, id, gid],
                     )
                     .map_err(|e| KernelError::Db(e.to_string()))?;
+                if n > 0 {
+                    relocate_mod_into_category(conn, gid, id, cat.as_deref())?;
+                }
             }
+            resync_categories_by_order(conn, gid)?;
             conn.execute("COMMIT", [])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(n)
@@ -1524,6 +2127,7 @@ impl ModsHandle {
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             }
+            resync_categories_by_order(conn, gid)?;
             conn.execute("COMMIT", [])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(())
@@ -1773,6 +2377,10 @@ impl ModsHandle {
             overrides += 1;
         }
 
+        if matched > 0 {
+            // 分类/分割线统一：导入后按分类重建段落，保证每个分类都有分割线
+            let _ = self.db.with_conn(|conn| group_mods_by_category(conn, gid));
+        }
         self.changed("mod");
         if matched > 0 {
             self.mark_deploy_dirty("导入清单");
@@ -1801,9 +2409,13 @@ impl ModsHandle {
         }
         let id = new_id("cat");
         self.db.with_conn(|conn| {
+            let cats = load_cat_map(conn, gid)?;
+            let sort = cats.values().map(|c| c.sort).max().unwrap_or(0) + 1;
+            let color = (cats.len() % 8) as i64;
             conn.execute(
-                "INSERT INTO mods_category (id, name, sort, color, game_id) VALUES (?1,?2,?3,?4,?5)",
-                params![id, name, 0i64, 0i64, gid],
+                "INSERT INTO mods_category (id, name, sort, color, game_id, parent_id)
+                 VALUES (?1,?2,?3,?4,?5,'')",
+                params![id, name, sort, color, gid],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(())
@@ -2729,6 +3341,8 @@ impl ModsHandle {
                 None => rest.len(),
             };
             let newp = Self::place_at(conn, gid, &id, &rest, target)?;
+            // 分割线 = 分类：拖动跨过分割线，MOD 自动归入新的分割线分类
+            resync_categories_by_order(conn, gid)?;
             Ok(newp)
         })?;
         self.changed("move");
@@ -2977,26 +3591,68 @@ impl ModsHandle {
         let gid = self.active_game().id;
         self.db
             .with_conn(|conn| {
-                if let Ok(id) = conn.query_row(
-                    "SELECT id FROM mods_category WHERE game_id=?1 AND name IN ('基础前置','前置框架') ORDER BY sort LIMIT 1",
-                    [gid],
-                    |r| r.get::<_, String>(0),
-                ) {
-                    return Ok(Some(id));
-                }
-                let id = new_id("cat");
-                let sort: i64 = conn
+                let existing: Option<String> = conn
                     .query_row(
-                        "SELECT COALESCE(MIN(sort), 10) - 1 FROM mods_category WHERE game_id=?1",
+                        "SELECT id FROM mods_category WHERE game_id=?1 AND name IN ('基础前置','前置框架') ORDER BY sort LIMIT 1",
                         [gid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok();
+                let (id, name) = match existing {
+                    Some(id) => {
+                        let n: String = conn
+                            .query_row(
+                                "SELECT name FROM mods_category WHERE id=?1",
+                                [&id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or_else(|_| "基础前置".into());
+                        (id, n)
+                    }
+                    None => {
+                        let id = new_id("cat");
+                        let sort: i64 = conn
+                            .query_row(
+                                "SELECT COALESCE(MIN(sort), 10) - 1 FROM mods_category WHERE game_id=?1",
+                                [gid],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        conn.execute(
+                            "INSERT INTO mods_category (id, name, sort, color, game_id, parent_id)
+                             VALUES (?1,'基础前置',?2,0,?3,'')",
+                            params![id, sort, gid],
+                        )
+                        .map_err(|e| KernelError::Db(e.to_string()))?;
+                        (id, "基础前置".to_string())
+                    }
+                };
+                // 分割线 = 分类：分类还没有分割线时补一条，放在列表最前
+                let has_div: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM mods_item WHERE game_id=?1 AND kind='divider' AND category_id=?2",
+                        params![gid, id],
                         |r| r.get(0),
                     )
                     .unwrap_or(0);
-                conn.execute(
-                    "INSERT INTO mods_category (id, name, sort, color, game_id) VALUES (?1,'基础前置',?2,0,?3)",
-                    params![id, sort, gid],
-                )
-                .map_err(|e| KernelError::Db(e.to_string()))?;
+                if has_div == 0 {
+                    let order: i64 = conn
+                        .query_row(
+                            "SELECT COALESCE(MIN(sort_order), 10) - 1 FROM mods_item WHERE game_id=?1",
+                            [gid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let did = new_id("div");
+                    let now = now_millis();
+                    conn.execute(
+                        "INSERT INTO mods_item
+                           (id, name, category_id, empty, sort_order, install_kind, created_at, updated_at, game_id, kind, enabled)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?6, ?7, 'divider', 0)",
+                        params![did, name, id, order, DEPLOY_HARDLINK, now, gid],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                }
                 Ok(Some(id))
             })
             .ok()
@@ -4044,6 +4700,11 @@ impl ModsHandle {
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             }
+            // 分割线 = 分类：有分类放到该分类分割线下；未指定分类保持追加到末尾
+            if let Some(cat) = category.as_deref() {
+                relocate_mod_into_category(conn, gid_install, &id, Some(cat))?;
+            }
+            resync_categories_by_order(conn, gid_install)?;
             Ok(())
         })?;
         self.changed("install");
@@ -4612,22 +5273,59 @@ impl ModsHandle {
     /// 删除：M1 只允许删空 MOD（有文件的要走 M2 的卸载流程，否则会留残渣）
     fn mod_remove(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
-        let (empty, files) = self.db.with_conn(|conn| {
+        let (empty, files, kind, cat_id) = self.db.with_conn(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT empty, file_count FROM mods_item WHERE id=?1",
+                    "SELECT empty, file_count, kind, category_id FROM mods_item WHERE id=?1",
                     params![id],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    },
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(row)
         })?;
+        let gid = self.active_game().id;
+        if kind == "divider" {
+            // 删分割线 = 删分类（含二级子分类），并重算下面 MOD 的归属
+            self.db.with_conn(|conn| {
+                let mut ids: Vec<String> = Vec::new();
+                if let Some(cid) = cat_id {
+                    ids.push(cid.clone());
+                    let mut stmt = conn
+                        .prepare("SELECT id FROM mods_category WHERE game_id=?1 AND parent_id=?2")
+                        .map_err(|e| KernelError::Db(e.to_string()))?;
+                    let kids = stmt
+                        .query_map(params![gid, cid], |r| r.get::<_, String>(0))
+                        .map_err(|e| KernelError::Db(e.to_string()))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| KernelError::Db(e.to_string()))?;
+                    ids.extend(kids);
+                }
+                for cid in &ids {
+                    conn.execute("DELETE FROM mods_item WHERE game_id=?1 AND kind='divider' AND category_id=?2", params![gid, cid])
+                        .map_err(|e| KernelError::Db(e.to_string()))?;
+                    conn.execute("DELETE FROM mods_category WHERE id=?1 AND game_id=?2", params![cid, gid])
+                        .map_err(|e| KernelError::Db(e.to_string()))?;
+                }
+                conn.execute("DELETE FROM mods_item WHERE id=?1 AND game_id=?2", params![id, gid])
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                resync_categories_by_order(conn, gid)?;
+                Ok(())
+            })?;
+            self.changed("mod");
+            return Ok(json!({ "ok": true }));
+        }
         if empty == 0 && files > 0 {
             return Err(KernelError::Module(
                 "这个 MOD 装了文件，得走「卸载」流程（M2 提供），不能直接删".into(),
             ));
         }
-        let gid = self.active_game().id;
         self.db.with_conn(|conn| {
             conn.execute("DELETE FROM mods_file WHERE mod_id=?1", params![id])
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -4714,8 +5412,22 @@ impl DomainModule for ModsModule {
     }
 
     fn migrate(&self, db: &KernelDb) -> Result<(), KernelError> {
+        let had17: bool = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM kernel_migrations WHERE module='mods' AND version=17",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+                .map(|n| n > 0)
+            })
+            .unwrap_or(false);
         for (version, sql) in MIGRATIONS {
             db.migrate("mods", *version, sql)?;
+        }
+        if !had17 {
+            let _ = migrate_v17_data(db);
         }
         Ok(())
     }
@@ -5377,8 +6089,14 @@ mod tests {
 
         call(&db, &reg, "mod_update", json!({ "id": id, "name": "新名", "categoryId": cid })).unwrap();
         let list = call(&db, &reg, "mod_list", json!({})).unwrap();
-        assert_eq!(list["items"][0]["name"], "新名");
-        assert_eq!(list["items"][0]["categoryId"], cid);
+        let mods: Vec<&Value> = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["kind"] == "mod")
+            .collect();
+        assert_eq!(mods[0]["name"], "新名");
+        assert_eq!(mods[0]["categoryId"], cid);
 
         // 分类计数要跟着变
         let cats = call(&db, &reg, "category_list", json!({})).unwrap();
@@ -5387,7 +6105,13 @@ mod tests {
         // 空串 = 移回未分类
         call(&db, &reg, "mod_update", json!({ "id": id, "categoryId": "" })).unwrap();
         let list = call(&db, &reg, "mod_list", json!({})).unwrap();
-        assert!(list["items"][0]["categoryId"].is_null());
+        let mods: Vec<&Value> = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["kind"] == "mod")
+            .collect();
+        assert!(mods[0]["categoryId"].is_null());
 
         // 名字不许改成空
         let err = call(&db, &reg, "mod_update", json!({ "id": id, "name": "   " })).unwrap_err();
@@ -6899,7 +7623,13 @@ mod tests {
         call(&db, &reg, "mod_update", json!({ "id": ids[0], "version": "", "author": "" })).unwrap();
         call(&db, &reg, "mod_move", json!({ "id": ids[1], "beforeId": "" })).unwrap();
         let list0 = call(&db, &reg, "mod_list", json!({})).unwrap();
-        assert_eq!(list0["items"][0]["name"], "A", "改乱后默认 A 在前");
+        let first_mod = list0["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["kind"] == "mod")
+            .unwrap();
+        assert_eq!(first_mod["name"], "A", "改乱后默认 A 在前");
         call(&db, &reg, "category_remove", json!({ "id": cat["id"] })).unwrap();
         call(&db, &reg, "tag_remove", json!({ "id": g["id"] })).unwrap();
         call(&db, &reg, "label_remove", json!({ "id": l["id"] })).unwrap();
@@ -7582,4 +8312,181 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// 分割线 = 分类：新建分割线即建分类，线下的 MOD 自动归入该分类；改名 / 删除同步
+    #[test]
+    fn divider_is_category_and_claims_mods_below() {
+        let (db, reg, dir) = setup();
+        let a = call(&db, &reg, "mod_create_empty", json!({ "name": "A" })).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let b = call(&db, &reg, "mod_create_empty", json!({ "name": "B" })).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let c = call(&db, &reg, "mod_create_empty", json!({ "name": "C" })).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 在 A 下方新建分割线「基础」→ 它就是一个新分类，B/C 自动归入
+        let d = call(&db, &reg, "divider_add", json!({ "title": "基础", "afterId": a })).unwrap();
+        let cid = d["categoryId"].as_str().unwrap().to_string();
+        let cats = call(&db, &reg, "category_list", json!({})).unwrap();
+        let cat = cats["items"].as_array().unwrap().iter().find(|x| x["id"] == cid.as_str()).unwrap();
+        assert_eq!(cat["name"], "基础");
+        assert_eq!(cat["count"], 2, "B、C 自动归入分割线分类：{cats}");
+
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let by = |id: &str| {
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert!(by(&a)["categoryId"].is_null(), "分割线上方的 A 仍是未分类");
+        assert_eq!(by(&b)["categoryId"], cid.as_str());
+        assert_eq!(by(&c)["categoryId"], cid.as_str());
+
+        // 分割线改名 = 分类改名（旧调用 updateMod 也要同步分类）
+        call(&db, &reg, "mod_update", json!({ "id": d["id"], "name": "前置" })).unwrap();
+        let cats = call(&db, &reg, "category_list", json!({})).unwrap();
+        assert_eq!(cats["items"][0]["name"], "前置");
+        assert_eq!(cats["items"][0]["fullName"], "前置");
+
+        // 删除分割线 = 删除分类，底下的 MOD 回到未分类（不删 MOD）
+        call(&db, &reg, "mod_remove", json!({ "id": d["id"] })).unwrap();
+        let cats = call(&db, &reg, "category_list", json!({})).unwrap();
+        assert!(cats["items"].as_array().unwrap().is_empty(), "分类随分割线一起删掉：{cats}");
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let mods: Vec<&Value> = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["kind"] == "mod")
+            .collect();
+        assert_eq!(mods.len(), 3, "MOD 不被连带删除");
+        assert!(mods.iter().all(|m| m["categoryId"].is_null()), "都回到未分类：{list}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 二级分割线/二级分类：命名「一级>二级」，可指定归属位置，删父级连带删子级
+    #[test]
+    fn second_level_divider_and_category() {
+        let (db, reg, dir) = setup();
+        let a = call(&db, &reg, "mod_create_empty", json!({ "name": "A" })).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let b = call(&db, &reg, "mod_create_empty", json!({ "name": "B" })).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let c = call(&db, &reg, "mod_create_empty", json!({ "name": "C" })).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let top = call(&db, &reg, "divider_add", json!({ "title": "美术", "afterId": a })).unwrap();
+        let top_cat = top["categoryId"].as_str().unwrap().to_string();
+
+        // 在 B 下方建二级分割线「人物」：B 在它上方仍是父分类，C 落到二级分类
+        let sub = call(
+            &db,
+            &reg,
+            "divider_add",
+            json!({ "title": "人物", "afterId": b, "parentId": top_cat }),
+        )
+        .unwrap();
+        assert_eq!(sub["name"], "美术>人物");
+        let sub_cat = sub["categoryId"].as_str().unwrap().to_string();
+
+        let cats = call(&db, &reg, "category_list", json!({})).unwrap();
+        let sub_row = cats["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == sub_cat.as_str())
+            .unwrap();
+        assert_eq!(sub_row["name"], "人物");
+        assert_eq!(sub_row["fullName"], "美术>人物");
+        assert_eq!(sub_row["parentId"], top_cat.as_str());
+
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let by = |id: &str| {
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by(&b)["categoryId"], top_cat.as_str());
+        assert_eq!(by(&c)["categoryId"], sub_cat.as_str(), "二级分割线下方的 C 归二级分类");
+
+        // 父级改名后：二级显示名自动变成「画面>人物」
+        call(&db, &reg, "category_save", json!({ "id": top_cat, "name": "画面" })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let sub_row = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == sub["id"])
+            .unwrap();
+        assert_eq!(sub_row["name"], "画面>人物");
+
+        // 删父级：子分类、两条分割线一起删掉，MOD 不删
+        call(&db, &reg, "category_remove", json!({ "id": top_cat })).unwrap();
+        let cats = call(&db, &reg, "category_list", json!({})).unwrap();
+        assert!(cats["items"].as_array().unwrap().is_empty(), "{cats}");
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        assert_eq!(
+            list["items"].as_array().unwrap().iter().filter(|x| x["kind"] == "mod").count(),
+            3
+        );
+        assert_eq!(
+            list["items"].as_array().unwrap().iter().filter(|x| x["kind"] == "divider").count(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 拖动跨过分割线：MOD 自动跟着落到新分割线的分类
+    #[test]
+    fn move_across_divider_updates_category() {
+        let (db, reg, dir) = setup();
+        let a = call(&db, &reg, "mod_create_empty", json!({ "name": "A" })).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let b = call(&db, &reg, "mod_create_empty", json!({ "name": "B" })).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let d = call(&db, &reg, "divider_add", json!({ "title": "组", "afterId": a })).unwrap();
+        let cid = d["categoryId"].as_str().unwrap().to_string();
+        let bcat = |db: &std::sync::Arc<KernelDb>, reg: &ck_kernel::ModuleRegistry| -> Option<String> {
+            let list = call(db, reg, "mod_list", json!({})).unwrap();
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == b.as_str())
+                .unwrap()["categoryId"]
+                .as_str()
+                .map(|s| s.to_string())
+        };
+        assert_eq!(bcat(&db, &reg), Some(cid.clone()), "B 在分割线下方 → 归入分类");
+        // 把 B 拖到 A 前面（分割线上方）
+        call(&db, &reg, "mod_move", json!({ "id": b, "beforeId": a })).unwrap();
+        assert_eq!(bcat(&db, &reg), None, "拖出分割线 → 回到未分类");
+        // 再拖回分割线下方（追加到末尾）
+        call(&db, &reg, "mod_move", json!({ "id": b, "beforeId": "" })).unwrap();
+        assert_eq!(bcat(&db, &reg), Some(cid), "拖回分割线下方 → 重新归入分类");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

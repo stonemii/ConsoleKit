@@ -65,6 +65,40 @@ const dividerEdit = ref<ModRow | null>(null)
 const dividerTitle = ref('')
 const dividerAfter = ref<string | null>(null)
 const dividerSaving = ref(false)
+/** 新建分割线时选择的一级分割线（空 = 一级；非空 = 在它下面建二级） */
+const dividerParent = ref('')
+/** 分割线/分类折叠状态：按游戏存 localStorage（分类 id 列表） */
+const collapsedCats = ref<string[]>([])
+function collapseKey(): string {
+  return `ck.mods.collapsedCats.${store.settings?.gameId ?? ''}`
+}
+function loadCollapsed() {
+  try {
+    const raw = localStorage.getItem(collapseKey())
+    const arr = raw ? JSON.parse(raw) : []
+    collapsedCats.value = Array.isArray(arr) ? arr.map(String) : []
+  } catch {
+    collapsedCats.value = []
+  }
+}
+function saveCollapsed() {
+  try {
+    localStorage.setItem(collapseKey(), JSON.stringify(collapsedCats.value))
+  } catch {
+    /* 存不了就只在本次会话生效 */
+  }
+}
+function isCollapsed(catId: string | null | undefined): boolean {
+  return !!catId && collapsedCats.value.includes(catId)
+}
+function toggleCollapse(it: ModRow) {
+  const id = it.categoryId
+  if (!id) return
+  collapsedCats.value = isCollapsed(id)
+    ? collapsedCats.value.filter((x) => x !== id)
+    : [...collapsedCats.value, id]
+  saveCollapsed()
+}
 /** 成员勾选弹窗：MOD 组 与 标签 共用同一套交互，用 kind 区分（两套数据互不混用） */
 const memberOpen = ref(false)
 const memberKind = ref<'group' | 'label'>('group')
@@ -248,17 +282,11 @@ const rowsEl = ref<HTMLElement | null>(null)
 const scrollTop = ref(0)
 const viewH = ref(600)
 const ROW_H = 54
-const V_THRESHOLD = 80
-const virtualOn = computed(() => filtered.value.length > V_THRESHOLD)
-const vStart = computed(() =>
-  virtualOn.value ? Math.max(0, Math.floor(scrollTop.value / ROW_H) - 6) : 0
-)
-const vEnd = computed(() =>
-  virtualOn.value
-    ? Math.min(filtered.value.length, Math.ceil((scrollTop.value + viewH.value) / ROW_H) + 6)
-    : filtered.value.length
-)
-const shownRows = computed(() => filtered.value.slice(vStart.value, vEnd.value))
+// 分割线分组后行高不再统一（分组底框/二级标题/折叠），虚拟滚动改为一律渲染；
+// 保留 vStart/vEnd 等名字只为模板里的 v-pad 分支不报错（virtualOn 恒 false）。
+const virtualOn = computed(() => false)
+const vStart = computed(() => 0)
+const vEnd = computed(() => displayRows.value.length)
 
 /** 部署进度（后端按 25 个一批推） */
 const deployProgress = ref<{ done: number; total: number } | null>(null)
@@ -643,6 +671,148 @@ const filtered = computed(() => {
   }
 })
 
+/**
+ * 分割线 = 分类（统一模型）：
+ * - 每条分割线绑定一个分类（二级分割线绑定二级分类），分割线下的 MOD 归该分类（后端按顺序同步）；
+ * - 分组视图下每段用分类颜色的底框框住 MOD；分割线可折叠（隐藏本段直到下一条同级/上级分割线）。
+ */
+type ModRowView = ModRow & {
+  /** 在 filtered 里的原始下标（拖拽落点用） */
+  _idx: number
+  /** 分割线/组头额外信息 */
+  _divider?: boolean
+  _level?: 1 | 2
+  _color?: number
+  _collapsed?: boolean
+  _sec?: { level: 1 | 2; color: number; first: boolean; last: boolean }
+}
+
+const catMap = computed(() => new Map(store.categories.map((c) => [c.id, c])))
+const topCategories = computed(() => store.categories.filter((c) => !c.parentId))
+function childrenOf(parentId: string): typeof store.categories {
+  return store.categories.filter((c) => c.parentId === parentId)
+}
+/** 侧栏分类树扁平列表：一级在前、二级紧跟其后（depth 用于缩进） */
+const sideCategories = computed(() => {
+  const out: Array<{ c: (typeof store.categories)[number]; depth: number }> = []
+  const seen = new Set<string>()
+  for (const top of topCategories.value) {
+    out.push({ c: top, depth: 0 })
+    seen.add(top.id)
+    for (const kid of childrenOf(top.id)) {
+      out.push({ c: kid, depth: 1 })
+      seen.add(kid.id)
+    }
+  }
+  for (const c of store.categories) {
+    if (!seen.has(c.id)) out.push({ c, depth: c.parentId ? 1 : 0 })
+  }
+  return out
+})
+function catLabel(catId: string | null | undefined): string {
+  if (!catId) return '未分类'
+  const c = catMap.value.get(catId)
+  if (!c) return '未分类'
+  if (c.fullName) return c.fullName
+  if (c.parentId) {
+    const p = catMap.value.get(c.parentId)
+    return p ? `${p.name}>${c.name}` : c.name
+  }
+  return c.name
+}
+/** 分类配色：给「底框」一个稳定的色相（与分类 color 序号对应） */
+const SEC_HUES = [42, 168, 198, 275, 328, 20, 110, 232]
+function secStyle(color?: number): Record<string, string> {
+  const i = Math.abs(color ?? 0) % SEC_HUES.length
+  return { '--sec-h': String(SEC_HUES[i]) }
+}
+
+/** 分组视图：手动顺序 + 无筛选时才显示分割线与底框 */
+const grouped = computed(
+  () =>
+    sortMode.value === 'order' &&
+    activeCat.value === 'all' &&
+    !tagFilter.value &&
+    !labelFilter.value &&
+    !q.value.trim()
+)
+const displayRows = computed<ModRowView[]>(() => {
+  const list = filtered.value
+  if (!grouped.value) return list.map((it, i) => ({ ...it, _idx: i }))
+  const out: ModRowView[] = []
+  let topId: string | null = null
+  let topCollapsed = false
+  let subId: string | null = null
+  let subCollapsed = false
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i]
+    if (it.kind === 'divider') {
+      const cid = it.categoryId
+      const info = cid ? catMap.value.get(cid) : undefined
+      const level: 1 | 2 = info?.parentId ? 2 : 1
+      if (level === 1) {
+        topId = cid ?? null
+        topCollapsed = isCollapsed(topId)
+        subId = null
+        subCollapsed = false
+        out.push({
+          ...it,
+          _idx: i,
+          _divider: true,
+          _level: 1,
+          _color: info?.color ?? 0,
+          _collapsed: topCollapsed,
+        })
+      } else {
+        if (topCollapsed) continue // 一级折叠：二级分割线也一起收起
+        subId = cid ?? null
+        subCollapsed = isCollapsed(subId)
+        out.push({
+          ...it,
+          _idx: i,
+          _divider: true,
+          _level: 2,
+          _color: info?.color ?? 0,
+          _collapsed: subCollapsed,
+        })
+      }
+      continue
+    }
+    // MOD 行：被折叠的段落隐藏
+    if (topCollapsed) continue
+    if (subId && subCollapsed) continue
+    const secCat = subId ?? topId
+    if (!secCat) {
+      out.push({ ...it, _idx: i })
+      continue
+    }
+    const info = catMap.value.get(secCat)
+    out.push({
+      ...it,
+      _idx: i,
+      _level: subId ? 2 : 1,
+      _color: info?.color ?? 0,
+    })
+  }
+  // 标记每段底框的首/尾行
+  for (let i = 0; i < out.length; i++) {
+    const r = out[i]
+    if (r._divider || r._level === undefined) continue
+    const prev = out[i - 1]
+    const next = out[i + 1]
+    const same = (x?: ModRowView) =>
+      !!x && !x._divider && x._level === r._level && x.categoryId === r.categoryId
+    r._sec = {
+      level: r._level,
+      color: r._color ?? 0,
+      first: !same(prev),
+      last: !same(next),
+    }
+  }
+  return out
+})
+const shownRows = computed(() => displayRows.value)
+
 /** —— N 网真实缩略图：只懒加载当前可见行；命中磁盘缓存不耗 API 配额 —— */
 const thumbTried = ref<Record<string, boolean>>({})
 const thumbPending = new Set<string>()
@@ -696,6 +866,7 @@ watch(selectedId, (id) => {
 
 onMounted(async () => {
   await store.load()
+  loadCollapsed()
   void store.loadDownloads().catch(() => {})
   // 路由里带着游戏（/mods/games/<id>）：以它为准，直接进那款
   const gid = String(route.params.gameId ?? '')
@@ -758,6 +929,7 @@ async function switchGame(e: Event) {
   try {
     await store.setGame(id)
     await router.replace(`/mods/games/${id}`)
+    loadCollapsed()
     syncForm()
     selectedId.value = store.mods[0]?.id ?? ''
     tree.value = []
@@ -847,19 +1019,28 @@ async function createEmpty() {
 }
 
 /** —— 分割线弹窗 —— */
-function openDividerDialog(after?: ModRow | null) {
+function openDividerDialog(after?: ModRow | null, parentId = '') {
   closeCtx()
   dividerEdit.value = null
   dividerTitle.value = ''
   dividerAfter.value = after?.id ?? null
+  dividerParent.value = parentId
   dividerOpen.value = true
+}
+
+/** 从侧栏某个一级分类上直接建二级分割线 */
+function openSubDivider(catId: string) {
+  openDividerDialog(null, catId)
 }
 
 function openDividerRename(it: ModRow) {
   closeCtx()
   dividerEdit.value = it
-  dividerTitle.value = it.name
+  // 二级分割线行里存的是「一级>二级」显示名，改名时只编辑分类本名，父级部分由后端自动拼回
+  const raw = it.categoryId ? catMap.value.get(it.categoryId)?.name : ''
+  dividerTitle.value = raw || it.name
   dividerAfter.value = null
+  dividerParent.value = ''
   dividerOpen.value = true
 }
 
@@ -874,7 +1055,7 @@ async function saveDivider() {
     if (dividerEdit.value) {
       await store.updateMod(dividerEdit.value.id, { name: title })
     } else {
-      await store.addDivider(title, dividerAfter.value)
+      await store.addDivider(title, dividerAfter.value, dividerParent.value || null)
     }
     dividerOpen.value = false
     store.flash('info', dividerEdit.value ? '已重命名分割线' : `已添加分割线「${title}」`)
@@ -1917,6 +2098,15 @@ function onListKey(e: KeyboardEvent) {
 function scrollRowIntoView(idx: number) {
   const el = rowsEl.value
   if (!el) return
+  const list = filtered.value
+  const target = list[idx]
+  if (target) {
+    const dom = el.querySelector<HTMLElement>(`#mod-row-${CSS.escape(target.id)}`)
+    if (dom) {
+      dom.scrollIntoView({ block: 'nearest' })
+      return
+    }
+  }
   const top = idx * ROW_H
   const bottom = top + ROW_H
   if (top < el.scrollTop) el.scrollTop = top
@@ -2494,7 +2684,7 @@ function coverMono(name: string): string {
   return (s.slice(0, 2) || '??').toUpperCase()
 }
 function categoryNameOf(it: { categoryId: string | null }): string {
-  return store.categories.find((c) => c.id === it.categoryId)?.name ?? '未分类'
+  return catLabel(it.categoryId)
 }
 
 function kb(n: number): string {
@@ -2752,8 +2942,8 @@ function kb(n: number): string {
           <button class="cat-row" :class="{ on: activeCat === 'all' }" type="button" @click="activeCat = 'all'">
             <span>全部</span><span class="n">{{ store.mods.length }}</span>
           </button>
-          <template v-for="c in store.categories" :key="c.id">
-            <div v-if="renamingCat === c.id" class="cat-row editing">
+          <template v-for="node in sideCategories" :key="node.c.id">
+            <div v-if="renamingCat === node.c.id" class="cat-row editing" :class="{ 'cat-child': node.depth > 0 }">
               <input
                 v-model="renameDraft"
                 class="cat-rename"
@@ -2761,33 +2951,40 @@ function kb(n: number): string {
                 maxlength="40"
                 spellcheck="false"
                 aria-label="分类新名称"
-                @keydown.enter.prevent="commitRenameCategory(c)"
+                @keydown.enter.prevent="commitRenameCategory(node.c)"
                 @keydown.esc.prevent="cancelRenameCategory"
-                @blur="commitRenameCategory(c)"
+                @blur="commitRenameCategory(node.c)"
               />
             </div>
             <button
               v-else
               class="cat-row"
-              :class="{ on: activeCat === c.id }"
+              :class="{ on: activeCat === node.c.id, 'cat-child': node.depth > 0 }"
               type="button"
-              :title="`双击重命名「${c.name}」`"
-              @click="activeCat = c.id"
-              @dblclick.prevent="startRenameCategory(c)"
+              :title="`双击重命名「${catLabel(node.c.id)}」`"
+              @click="activeCat = node.c.id"
+              @dblclick.prevent="startRenameCategory(node.c)"
             >
-              <span class="cat-name">{{ c.name }}</span>
-              <span class="n">{{ store.byCategory[c.id] ?? 0 }}</span>
+              <span class="cat-name">{{ node.c.name }}</span>
+              <span class="n">{{ store.byCategory[node.c.id] ?? 0 }}</span>
+              <span
+                v-if="!node.c.parentId"
+                class="cat-x cat-sub-btn"
+                :title="`在「${node.c.name}」下新建二级分割线`"
+                :aria-label="`新建二级分类 ${node.c.name}`"
+                @click.stop="openSubDivider(node.c.id)"
+              >＋</span>
               <span
                 class="cat-x cat-edit"
-                :title="`重命名分类 ${c.name}`"
-                :aria-label="`重命名分类 ${c.name}`"
-                @click.stop="startRenameCategory(c)"
+                :title="`重命名分类 ${node.c.name}`"
+                :aria-label="`重命名分类 ${node.c.name}`"
+                @click.stop="startRenameCategory(node.c)"
               >
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M10.8 2.8 13.2 5.2 5.6 12.8 2.8 13.2 3.2 10.4z" />
                 </svg>
               </span>
-              <span class="cat-x" :title="`删除分类 ${c.name}`" :aria-label="`删除分类 ${c.name}`" @click.stop="removeCategory(c.id)">✕</span>
+              <span class="cat-x" :title="`删除分类 ${node.c.name}`" :aria-label="`删除分类 ${node.c.name}`" @click.stop="removeCategory(node.c.id)">✕</span>
             </button>
           </template>
           <button
@@ -3017,7 +3214,7 @@ function kb(n: number): string {
             <button
               class="chip-btn"
               type="button"
-              title="在列表中插入一条醒目的分组分割线（可带标题）"
+              title="新建分割线 = 新建分类：插入分组分割线，线下的 MOD 自动归入该分类"
               @click="openDividerDialog(selected)"
             >
               ＋ 分割线
@@ -3221,24 +3418,39 @@ function kb(n: number): string {
           @contextmenu.prevent="openBgCtx($event)"
         >
         <div v-if="virtualOn && vStart > 0" class="v-pad" :style="{ height: vStart * ROW_H + 'px' }" />
-        <template v-for="(it, idx) in shownRows" :key="it.id">
+        <template v-for="it in shownRows" :key="it.id">
           <!-- 分割线：醒目的分组标题，不参与启用/冲突/部署 -->
           <div
             v-if="it.kind === 'divider'"
-            :data-idx="vStart + idx"
+            :data-idx="it._idx"
             class="row divider-row"
             :class="{
-              dragging: dragging && dragFrom === vStart + idx,
-              'drop-before': dragging && dropAt?.idx === vStart + idx && !dropAt.after,
-              'drop-after': dragging && dropAt?.idx === vStart + idx && dropAt.after,
+              'sec-l2': it._level === 2,
+              collapsed: it._collapsed,
+              dragging: dragging && dragFrom === it._idx,
+              'drop-before': dragging && dropAt?.idx === it._idx && !dropAt.after,
+              'drop-after': dragging && dropAt?.idx === it._idx && dropAt.after,
             }"
+            :style="secStyle(it._color)"
             @contextmenu.prevent.stop="openCtx($event, it)"
-            @pointerdown="onRowPointerDown($event, it, vStart + idx)"
+            @pointerdown="onRowPointerDown($event, it, it._idx)"
             @dblclick="openDividerRename(it)"
           >
-            <span class="grip" title="按住拖动调整分割线位置">⋮⋮</span>
+            <button
+              class="divider-act divider-toggle"
+              type="button"
+              :title="it._collapsed ? '展开本组 MOD' : '收起本组 MOD'"
+              :aria-label="it._collapsed ? '展开分割线' : '收起分割线'"
+              :aria-expanded="!it._collapsed"
+              @click.stop="toggleCollapse(it)"
+              @pointerdown.stop
+            >
+              {{ it._collapsed ? '▸' : '▾' }}
+            </button>
+            <span class="grip" title="按住拖动调整分割线位置（分割线就是分类，拖到哪段就归哪个分类）">⋮⋮</span>
             <span class="divider-rule" aria-hidden="true" />
-            <span class="divider-title">{{ it.name }}</span>
+            <span class="divider-title" :title="it.name">{{ it.name }}</span>
+            <span v-if="it._collapsed" class="divider-muted">已收起</span>
             <span class="divider-rule" aria-hidden="true" />
             <button
               class="divider-act"
@@ -3262,7 +3474,7 @@ function kb(n: number): string {
           <div
             v-else
             :id="'mod-row-' + it.id"
-            :data-idx="vStart + idx"
+            :data-idx="it._idx"
             role="option"
             :aria-selected="it.id === selectedId"
             class="row"
@@ -3270,13 +3482,18 @@ function kb(n: number): string {
               on: it.id === selectedId,
               picked: picked.includes(it.id),
               off: !it.enabled,
-              dragging: dragging && dragFrom === vStart + idx,
-              'drop-before': dragging && dropAt?.idx === vStart + idx && !dropAt.after,
-              'drop-after': dragging && dropAt?.idx === vStart + idx && dropAt.after,
+              'mod-in-sec': !!it._sec,
+              'sec-first': it._sec?.first,
+              'sec-last': it._sec?.last,
+              'sec-l2': it._sec?.level === 2,
+              dragging: dragging && dragFrom === it._idx,
+              'drop-before': dragging && dropAt?.idx === it._idx && !dropAt.after,
+              'drop-after': dragging && dropAt?.idx === it._idx && dropAt.after,
             }"
-            @click="onRowPick(it, vStart + idx, $event)"
+            :style="it._sec ? secStyle(it._sec.color) : undefined"
+            @click="onRowPick(it, it._idx, $event)"
             @contextmenu.prevent.stop="openCtx($event, it)"
-            @pointerdown="onRowPointerDown($event, it, vStart + idx)"
+            @pointerdown="onRowPointerDown($event, it, it._idx)"
           >
             <span
               v-if="selMode"
@@ -3804,7 +4021,8 @@ function kb(n: number): string {
       @close="dividerOpen = false"
     >
       <p class="dlg-hint">
-        分割线会以醒目的标题横条插入列表，只用于整理列表，不参与启用、部署与冲突。
+        新建分割线 = 新建分类：分割线下的 MOD 自动归入该分类，并用该分类的颜色底框框住；
+        不参与启用、部署与冲突。二级分割线命名为「一级>二级」。
       </p>
       <div class="edit-form">
         <label class="fld">
@@ -3817,8 +4035,15 @@ function kb(n: number): string {
             @keydown.enter.prevent="saveDivider"
           />
         </label>
+        <label v-if="!dividerEdit" class="fld">
+          <span>所属一级分割线（可选；选了就是二级分割线）</span>
+          <select v-model="dividerParent">
+            <option value="">无（一级分割线）</option>
+            <option v-for="c in topCategories" :key="c.id" :value="c.id">{{ c.name }}</option>
+          </select>
+        </label>
       </div>
-      <p v-if="!dividerEdit && dividerAfter" class="dlg-hint">将插入在所选行下方。</p>
+      <p v-if="!dividerEdit && dividerAfter" class="dlg-hint">将插入在所选行下方，其后的 MOD 自动归入这个分类。</p>
       <template #foot>
         <button class="btn ghost" type="button" @click="dividerOpen = false">取消</button>
         <button
@@ -5044,7 +5269,7 @@ function kb(n: number): string {
   width: 100%;
   height: 26px;
   padding: 0 6px;
-  font-size: 11px;
+  font-size: 12.5px;
   border-radius: var(--ck-radius-s);
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
@@ -5060,7 +5285,7 @@ function kb(n: number): string {
   height: 28px;
   padding: 0 9px;
   margin-bottom: 6px;
-  font-size: 12px;
+  font-size: 13.5px;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
@@ -5082,7 +5307,7 @@ function kb(n: number): string {
 }
 .req-empty {
   padding: 12px 10px;
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-3);
   text-align: center;
 }
@@ -5091,7 +5316,7 @@ function kb(n: number): string {
   align-items: center;
   gap: 8px;
   padding: 7px 9px;
-  font-size: 12px;
+  font-size: 13.5px;
   border-bottom: 1px solid var(--ck-line);
 }
 .req-item:last-child {
@@ -5113,7 +5338,7 @@ function kb(n: number): string {
   background: color-mix(in srgb, var(--ck-danger) 12%, transparent);
 }
 .req-item .chip-x {
-  font-size: 10px;
+  font-size: 11.5px;
   padding: 3px 4px;
 }
 .req-trigger {
@@ -5123,7 +5348,7 @@ function kb(n: number): string {
   align-items: center;
   justify-content: space-between;
   padding: 0 10px;
-  font-size: 12px;
+  font-size: 13.5px;
   border: 1px solid var(--ck-line);
   border-radius: var(--ck-radius-m);
   background: var(--ck-panel);
@@ -5135,7 +5360,7 @@ function kb(n: number): string {
   color: var(--ck-on-surface);
 }
 .req-caret {
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 .req-mask {
@@ -5168,7 +5393,7 @@ function kb(n: number): string {
   border-radius: var(--ck-radius-m);
   background: transparent;
   color: var(--ck-on-surface);
-  font-size: 12px;
+  font-size: 13.5px;
   text-align: left;
   cursor: pointer;
 }
@@ -5185,7 +5410,7 @@ function kb(n: number): string {
   white-space: nowrap;
 }
 .req-state {
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-success);
 }
 .req-state.off {
@@ -5193,7 +5418,7 @@ function kb(n: number): string {
 }
 .req-count {
   margin-right: auto;
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-3);
 }
 
@@ -5205,7 +5430,7 @@ function kb(n: number): string {
   padding: 8px 4px;
 }
 .d-pick-stat {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-2);
 }
 .d-tree-head {
@@ -5222,7 +5447,7 @@ function kb(n: number): string {
   border: none;
   background: transparent;
   padding: 2px 0;
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-2);
   cursor: pointer;
 }
@@ -5230,7 +5455,7 @@ function kb(n: number): string {
   color: var(--ck-on-surface);
 }
 .tree-legend {
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-warning);
   border: 1px solid color-mix(in srgb, var(--ck-warning) 45%, transparent);
   border-radius: 999px;
@@ -5238,7 +5463,7 @@ function kb(n: number): string {
 }
 .tree-legend-line {
   margin: 4px 0 0;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 .conf-focus {
@@ -5249,7 +5474,7 @@ function kb(n: number): string {
   margin-bottom: 6px;
   border-radius: var(--ck-radius-s);
   background: var(--ck-accent-soft);
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-2);
 }
 .conf-btn {
@@ -5270,7 +5495,7 @@ function kb(n: number): string {
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
   cursor: pointer;
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .req-pill:hover {
   border-color: var(--ck-accent);
@@ -5291,7 +5516,7 @@ function kb(n: number): string {
 .nxm-steps {
   margin: 0 0 8px;
   padding-left: 18px;
-  font-size: 11px;
+  font-size: 12.5px;
   line-height: 1.9;
   color: var(--ck-on-surface-2);
 }
@@ -5338,7 +5563,7 @@ function kb(n: number): string {
   border: none;
   background: transparent;
   padding: 6px 12px;
-  font-size: 12px;
+  font-size: 13.5px;
   color: var(--ck-on-surface-3);
   cursor: pointer;
   border-bottom: 2px solid transparent;
@@ -5353,7 +5578,7 @@ function kb(n: number): string {
   flex: none;
   height: 20px;
   padding: 0 8px;
-  font-size: 10px;
+  font-size: 11.5px;
   border-radius: var(--ck-radius-s);
   border: 1px solid var(--ck-accent);
   background: var(--ck-accent-soft);
@@ -5377,7 +5602,7 @@ function kb(n: number): string {
   width: 100%;
   padding: 8px;
   font-family: var(--ck-mono, ui-monospace, monospace);
-  font-size: 11px;
+  font-size: 12.5px;
   line-height: 1.7;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line);
@@ -5416,7 +5641,7 @@ function kb(n: number): string {
   flex-wrap: wrap;
   gap: 6px;
   margin: 2px 0 6px;
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .d-notes {
   flex-basis: 100%;
@@ -5438,13 +5663,13 @@ function kb(n: number): string {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 .fld input,
 .fld textarea {
   padding: 6px 8px;
-  font-size: 12px;
+  font-size: 13.5px;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
@@ -5469,7 +5694,7 @@ function kb(n: number): string {
   border-top: 1px solid var(--ck-line);
 }
 .scan-title {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-2);
 }
 .scan-block .btn.sm {
@@ -5483,7 +5708,7 @@ function kb(n: number): string {
   padding: 4px 6px;
   border-radius: var(--ck-radius-s);
   background: var(--ck-panel-sunken);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .scan-name {
   font-family: var(--ck-mono, ui-monospace, monospace);
@@ -5522,7 +5747,7 @@ function kb(n: number): string {
   margin-top: 5px;
   height: 22px;
   padding: 0 7px;
-  font-size: 10px;
+  font-size: 11.5px;
   border-radius: var(--ck-radius-s);
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
@@ -5547,7 +5772,7 @@ function kb(n: number): string {
 }
 .jump-hint {
   margin-left: auto;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-accent);
   opacity: 0;
 }
@@ -5563,7 +5788,7 @@ function kb(n: number): string {
   justify-content: center;
   border: 1px solid var(--ck-line-strong);
   border-radius: 3px;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-accent);
   cursor: pointer;
 }
@@ -5585,7 +5810,7 @@ function kb(n: number): string {
   flex-wrap: wrap;
 }
 .bulk-count {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-2);
   margin-right: 4px;
 }
@@ -5598,7 +5823,7 @@ function kb(n: number): string {
 .bulk-select {
   height: 22px;
   padding: 0 5px;
-  font-size: 10px;
+  font-size: 11.5px;
   border-radius: var(--ck-radius-s);
   border: 1px solid var(--ck-line);
   background: var(--ck-panel);
@@ -5613,7 +5838,7 @@ function kb(n: number): string {
 .btn.sm {
   height: 22px;
   padding: 0 8px;
-  font-size: 10px;
+  font-size: 11.5px;
 }
 
 .d-empty {
@@ -5627,12 +5852,12 @@ function kb(n: number): string {
   text-align: center;
 }
 .d-empty-title {
-  font-size: 12px;
+  font-size: 13.5px;
   color: var(--ck-on-surface-2);
 }
 .d-empty-sub {
   margin: 0;
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1.7;
   color: var(--ck-on-surface-3);
 }
@@ -5641,7 +5866,7 @@ function kb(n: number): string {
   width: 100%;
   padding: 8px 10px;
   font-family: var(--ck-mono, ui-monospace, monospace);
-  font-size: 11px;
+  font-size: 12.5px;
   line-height: 1.6;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line);
@@ -5663,7 +5888,7 @@ function kb(n: number): string {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--ck-on-surface-2);
   margin-bottom: 6px;
@@ -5688,19 +5913,19 @@ function kb(n: number): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface);
 }
 .nxm-q-state {
   flex: none;
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 600;
 }
 .nxm-q-state.downloading { color: var(--ck-accent); }
 .nxm-q-state.done { color: var(--ck-success); }
 .nxm-q-state.error { color: var(--ck-danger); }
-.nxm-q-meta { font-size: 10px; color: var(--ck-on-surface-3); }
-.nxm-q-err { font-size: 10px; color: var(--ck-danger); word-break: break-word; }
+.nxm-q-meta { font-size: 11.5px; color: var(--ck-on-surface-3); }
+.nxm-q-err { font-size: 11.5px; color: var(--ck-danger); word-break: break-word; }
 
 .pend-list {
   display: flex;
@@ -5736,7 +5961,7 @@ function kb(n: number): string {
   justify-content: center;
   border: 1px solid var(--ck-line-strong);
   border-radius: 3px;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 .pend-check.on {
@@ -5758,14 +5983,14 @@ function kb(n: number): string {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 13.5px;
   color: var(--ck-on-surface);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .pend-sub {
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
   display: flex;
   flex-wrap: wrap;
@@ -5796,17 +6021,17 @@ function kb(n: number): string {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-2);
 }
 .opt-hint {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-3);
 }
 .opt select {
   height: 24px;
   padding: 0 6px;
-  font-size: 11px;
+  font-size: 12.5px;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
@@ -5839,11 +6064,11 @@ function kb(n: number): string {
   color: var(--ck-accent);
 }
 .drop-title {
-  font-size: 13px;
+  font-size: 14.5px;
   color: var(--ck-on-surface);
 }
 .drop-sub {
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 
@@ -5851,7 +6076,7 @@ function kb(n: number): string {
 .col-up,
 .col-down,
 .col-on {
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
   white-space: nowrap;
 }
@@ -5870,7 +6095,7 @@ function kb(n: number): string {
   justify-content: center;
 }
 .list-head .col-drag {
-  font-size: 9px;
+  font-size: 10.5px;
   letter-spacing: -0.5px;
 }
 
@@ -5902,7 +6127,7 @@ function kb(n: number): string {
   border-radius: var(--ck-radius-s);
   background: transparent;
   color: var(--ck-on-surface);
-  font-size: 11px;
+  font-size: 12.5px;
   text-align: left;
   cursor: pointer;
 }
@@ -5916,7 +6141,7 @@ function kb(n: number): string {
 }
 .ctx-hint {
   color: var(--ck-on-surface-3);
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .ctx-sep {
   height: 1px;
@@ -5939,7 +6164,7 @@ function kb(n: number): string {
   border-radius: var(--ck-radius-m);
   background: transparent;
   color: var(--ck-on-surface);
-  font-size: 11px;
+  font-size: 12.5px;
   cursor: pointer;
   text-align: left;
 }
@@ -5965,7 +6190,7 @@ function kb(n: number): string {
   justify-content: center;
   border: 1px solid var(--ck-line-strong);
   border-radius: 3px;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-accent);
   flex: none;
 }
@@ -5980,12 +6205,12 @@ function kb(n: number): string {
   white-space: nowrap;
 }
 .ov-shared {
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
   flex: none;
 }
 .ov-warn {
-  font-size: 9px;
+  font-size: 10.5px;
   color: var(--ck-warning);
   flex: none;
 }
@@ -6010,13 +6235,13 @@ function kb(n: number): string {
   align-items: center;
   gap: 5px;
   flex: none;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 .sort-pick select {
   height: 24px;
   padding: 0 6px;
-  font-size: 11px;
+  font-size: 12.5px;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
@@ -6030,7 +6255,7 @@ function kb(n: number): string {
 }
 .view-note {
   padding: 6px 12px;
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1.7;
   color: var(--ck-on-surface-3);
   background: var(--ck-panel-sunken);
@@ -6040,7 +6265,7 @@ function kb(n: number): string {
   border: none;
   background: transparent;
   color: var(--ck-accent);
-  font-size: 10px;
+  font-size: 11.5px;
   cursor: pointer;
   padding: 0;
   text-decoration: underline;
@@ -6050,7 +6275,7 @@ function kb(n: number): string {
   border: 1px dashed var(--ck-line);
   background: transparent;
   color: var(--ck-on-surface-2);
-  font-size: 11px;
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   border-radius: var(--ck-radius-s);
   padding: 1px 4px;
@@ -6066,7 +6291,7 @@ function kb(n: number): string {
   height: 20px;
   padding: 0 2px;
   text-align: center;
-  font-size: 11px;
+  font-size: 12.5px;
   border-radius: var(--ck-radius-s);
   border: 1px solid var(--ck-accent);
   background: var(--ck-panel);
@@ -6081,7 +6306,7 @@ function kb(n: number): string {
 .prio-input.inline {
   width: 60px;
   height: 22px;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .prio-line {
   display: inline-flex;
@@ -6112,7 +6337,7 @@ function kb(n: number): string {
   border: none;
   background: transparent;
   color: var(--ck-on-surface-2);
-  font-size: 10px;
+  font-size: 11.5px;
   padding: 2px 4px 2px 8px;
   cursor: pointer;
 }
@@ -6141,7 +6366,7 @@ function kb(n: number): string {
 .grip {
   width: 14px;
   color: var(--ck-on-surface-3);
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1;
   letter-spacing: -1px;
   cursor: grab;
@@ -6162,7 +6387,7 @@ function kb(n: number): string {
   box-shadow: inset 0 -2px 0 var(--ck-accent);
 }
 .tag-chip {
-  font-size: 9px;
+  font-size: 10.5px;
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--ck-accent-soft);
@@ -6178,7 +6403,7 @@ function kb(n: number): string {
   flex-wrap: wrap;
 }
 .tag-bar-label {
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 .tag-btn {
@@ -6190,7 +6415,7 @@ function kb(n: number): string {
   color: var(--ck-on-surface-2);
   border-radius: 999px;
   padding: 2px 4px 2px 8px;
-  font-size: 10px;
+  font-size: 11.5px;
   cursor: pointer;
 }
 .tag-btn.on {
@@ -6203,7 +6428,7 @@ function kb(n: number): string {
   font-variant-numeric: tabular-nums;
 }
 .tag-power {
-  font-size: 9px;
+  font-size: 10.5px;
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--ck-panel-sunken);
@@ -6218,7 +6443,7 @@ function kb(n: number): string {
   color: var(--ck-success);
 }
 .tag-pick {
-  font-size: 10px;
+  font-size: 11.5px;
   padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--ck-line);
@@ -6235,7 +6460,7 @@ function kb(n: number): string {
   width: 82px;
   height: 20px;
   padding: 0 7px;
-  font-size: 10px;
+  font-size: 11.5px;
   border-radius: 999px;
   border: 1px dashed var(--ck-line-strong);
   background: transparent;
@@ -6257,7 +6482,7 @@ function kb(n: number): string {
 
 .sw-label {
   margin-left: 6px;
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-2);
 }
 .d-row .v {
@@ -6267,7 +6492,7 @@ function kb(n: number): string {
 }
 
 .game-note {
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1.7;
   color: var(--ck-on-surface-3);
   padding: 6px 8px;
@@ -6284,7 +6509,7 @@ function kb(n: number): string {
   min-width: 0;
   height: 26px;
   padding: 0 9px;
-  font-size: 11px;
+  font-size: 12.5px;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
@@ -6297,7 +6522,7 @@ function kb(n: number): string {
 .d-select {
   height: 24px;
   padding: 0 6px;
-  font-size: 11px;
+  font-size: 12.5px;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
@@ -6312,7 +6537,7 @@ function kb(n: number): string {
   max-width: 46%;
 }
 .conf-arch {
-  font-size: 9px;
+  font-size: 10.5px;
   color: var(--ck-on-surface-3);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -6329,7 +6554,7 @@ function kb(n: number): string {
 .center-actions .btn.sm {
   height: 24px;
   padding: 0 10px;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .center-block {
   display: flex;
@@ -6339,7 +6564,7 @@ function kb(n: number): string {
   padding-top: 10px;
 }
 .block-title {
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--ck-on-surface);
 }
@@ -6356,7 +6581,7 @@ function kb(n: number): string {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .fw-dot {
   width: 7px;
@@ -6375,7 +6600,7 @@ function kb(n: number): string {
 }
 .fw-path {
   color: var(--ck-on-surface-3);
-  font-size: 10px;
+  font-size: 11.5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -6392,7 +6617,7 @@ function kb(n: number): string {
 .fw-auto {
   height: 24px;
   padding: 0 10px;
-  font-size: 11px;
+  font-size: 12.5px;
   border-color: color-mix(in srgb, var(--ck-accent) 45%, transparent);
   background: var(--ck-accent-soft);
   color: var(--ck-accent);
@@ -6403,7 +6628,7 @@ function kb(n: number): string {
   color: #fff;
 }
 .fw-all-ok {
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-success);
   flex: none;
 }
@@ -6412,7 +6637,7 @@ function kb(n: number): string {
   flex: none;
   display: inline-flex;
   align-items: center;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
   white-space: nowrap;
 }
@@ -6452,7 +6677,7 @@ function kb(n: number): string {
   background: var(--ck-accent-soft);
   color: var(--ck-accent);
   font-family: var(--ck-font);
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   transition: background 140ms ease, color 140ms ease;
@@ -6476,7 +6701,7 @@ function kb(n: number): string {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .order-idx {
   width: 16px;
@@ -6491,7 +6716,7 @@ function kb(n: number): string {
   white-space: nowrap;
 }
 .redmod-note {
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1.7;
   color: var(--ck-on-surface-3);
 }
@@ -6507,7 +6732,7 @@ function kb(n: number): string {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .prof-name {
   flex: 1;
@@ -6521,14 +6746,14 @@ function kb(n: number): string {
   border-radius: var(--ck-radius-m);
   background: color-mix(in srgb, var(--ck-warning) 14%, transparent);
   color: var(--ck-warning);
-  font-size: 11px;
+  font-size: 12.5px;
   line-height: 1.6;
 }
 .install-sum {
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 12px;
+  font-size: 13.5px;
 }
 .roots {
   display: flex;
@@ -6543,7 +6768,7 @@ function kb(n: number): string {
 .root-row {
   display: flex;
   gap: 10px;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .root-row code {
   min-width: 84px;
@@ -6551,7 +6776,7 @@ function kb(n: number): string {
 }
 .warn-line {
   margin: 0;
-  font-size: 11px;
+  font-size: 12.5px;
   line-height: 1.6;
   color: var(--ck-warning);
 }
@@ -6567,14 +6792,14 @@ function kb(n: number): string {
   overflow-y: auto;
 }
 .conf-title {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-3);
 }
 .conf-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .conf-rel {
   flex: 1;
@@ -6593,7 +6818,7 @@ function kb(n: number): string {
   max-width: 55%;
 }
 .chain .pill {
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .chain .pill.win {
   background: color-mix(in srgb, var(--ck-success) 18%, transparent);
@@ -6601,10 +6826,10 @@ function kb(n: number): string {
 }
 .arrow {
   color: var(--ck-on-surface-3);
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .d-sub {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-3);
   margin-top: 2px;
 }
@@ -6617,7 +6842,7 @@ function kb(n: number): string {
   border: 1px solid var(--ck-line);
   border-radius: var(--ck-radius-m);
   padding: 6px 8px;
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .tree-row {
   display: flex;
@@ -6638,7 +6863,7 @@ function kb(n: number): string {
 }
 .tree-more {
   color: var(--ck-on-surface-3);
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .badge-dot {
   display: inline-flex;
@@ -6651,7 +6876,7 @@ function kb(n: number): string {
   border-radius: 999px;
   background: color-mix(in srgb, var(--ck-warning) 18%, transparent);
   color: var(--ck-warning);
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: 600;
 }
 .mini.danger {
@@ -6673,7 +6898,7 @@ function kb(n: number): string {
   border-radius: var(--ck-radius-m);
   background: var(--ck-panel);
   border: 1px solid var(--ck-line);
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-2);
 }
 .mods-bar.warn {
@@ -6691,7 +6916,7 @@ function kb(n: number): string {
 .deploy-state {
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
   border: 1px solid transparent;
@@ -6755,9 +6980,9 @@ function kb(n: number): string {
 .cat-pane,
 .list-pane,
 .detail-pane {
-  border: 1px solid var(--ck-line);
+  border: 1px solid rgba(255, 215, 94, 0.13);
   border-radius: var(--ck-radius-l);
-  background: var(--ck-panel);
+  background: rgba(16, 13, 8, 0.32);
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -6767,7 +6992,7 @@ function kb(n: number): string {
   gap: 2px;
 }
 .pane-title {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-3);
   padding: 2px 6px 6px;
 }
@@ -6778,7 +7003,7 @@ function kb(n: number): string {
   border: none;
   background: transparent;
   color: var(--ck-on-surface);
-  font-size: 12px;
+  font-size: 13.5px;
   padding: 5px 6px;
   border-radius: var(--ck-radius-m);
   cursor: pointer;
@@ -6800,12 +7025,12 @@ function kb(n: number): string {
 }
 .cat-row .n {
   margin-left: auto;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 .cat-x {
   display: none;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 .cat-row:hover .cat-x {
@@ -6818,7 +7043,7 @@ function kb(n: number): string {
   margin-top: 6px;
   height: 26px;
   padding: 0 8px;
-  font-size: 11px;
+  font-size: 12.5px;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
@@ -6832,14 +7057,14 @@ function kb(n: number): string {
 .row {
   display: grid;
   /* 拖动 34 | 封面 64 | MOD 1fr | 分类 96 | 标签 118 | MOD组 118 | 覆盖 64 | 冲突 108 | 上移 34 | 下移 34 | 启用 40 */
-  grid-template-columns: 34px 64px minmax(0, 1fr) 96px 118px 118px 64px 108px 34px 34px 40px;
+  grid-template-columns: 36px 66px minmax(0, 1fr) 104px 128px 128px 70px 112px 36px 36px 44px;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;
-  font-size: 12px;
+  font-size: 13.5px;
 }
 .list-head {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-3);
   border-bottom: 1px solid var(--ck-line);
 }
@@ -6878,25 +7103,25 @@ function kb(n: number): string {
   white-space: nowrap;
 }
 .ver {
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 .tag-empty {
-  font-size: 9px;
+  font-size: 10.5px;
   padding: 1px 5px;
   border-radius: 999px;
   border: 1px dashed var(--ck-line-strong);
   color: var(--ck-on-surface-3);
 }
 .col-cat {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .pill {
-  font-size: 10px;
+  font-size: 11.5px;
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--ck-panel-sunken);
@@ -6912,7 +7137,7 @@ function kb(n: number): string {
 }
 .muted {
   color: var(--ck-on-surface-3);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .col-act {
   display: flex;
@@ -6924,7 +7149,7 @@ function kb(n: number): string {
   background: transparent;
   color: var(--ck-on-surface-2);
   border-radius: var(--ck-radius-s);
-  font-size: 10px;
+  font-size: 11.5px;
   height: 18px;
   min-width: 18px;
   cursor: pointer;
@@ -6968,7 +7193,7 @@ function kb(n: number): string {
   overflow-y: auto;
 }
 .d-title {
-  font-size: 13px;
+  font-size: 14.5px;
   font-weight: 600;
   user-select: text;
 }
@@ -6981,7 +7206,7 @@ function kb(n: number): string {
 .d-row {
   display: flex;
   gap: 8px;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .d-row .k {
   width: 52px;
@@ -6993,7 +7218,7 @@ function kb(n: number): string {
 }
 .d-hint {
   margin-top: 4px;
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1.7;
   color: var(--ck-on-surface-3);
 }
@@ -7001,7 +7226,7 @@ function kb(n: number): string {
   margin-top: auto;
 }
 .d-empty {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-3);
   padding: 20px 0;
   text-align: center;
@@ -7013,26 +7238,26 @@ function kb(n: number): string {
 }
 .empty {
   padding: 28px 16px;
-  font-size: 12px;
+  font-size: 13.5px;
   color: var(--ck-on-surface-2);
 }
 .empty-sub {
   margin-top: 6px;
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-3);
 }
 .field {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-3);
 }
 .field input,
 .field select {
   height: 30px;
   padding: 0 10px;
-  font-size: 12px;
+  font-size: 13.5px;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
@@ -7041,7 +7266,7 @@ function kb(n: number): string {
 }
 .dlg-hint {
   margin: 0;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 
@@ -7093,29 +7318,15 @@ function kb(n: number): string {
   isolation: isolate;
   color-scheme: dark;
   gap: 10px;
-  padding: 14px 16px 16px;
-  border-radius: 16px;
-  border: 1px solid rgba(255, 215, 94, 0.16);
-  background:
-    radial-gradient(120% 90% at 0% 0%, rgba(255, 215, 94, 0.1), transparent 55%),
-    radial-gradient(90% 80% at 100% 100%, rgba(255, 159, 67, 0.1), transparent 60%),
-    linear-gradient(180deg, #121008 0%, #0a0906 100%);
+  padding: 4px 6px 10px;
+  border-radius: 0;
+  border: none;
+  background: transparent;
   color: var(--m-text);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35), 0 18px 50px rgba(8, 6, 3, 0.4);
+  box-shadow: none;
 }
 .mods-page::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  background-image:
-    linear-gradient(rgba(255, 215, 94, 0.04) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 215, 94, 0.04) 1px, transparent 1px);
-  background-size: 44px 44px;
-  mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.8), transparent 85%);
-  -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.8), transparent 85%);
-  opacity: 0.6;
+  display: none;
 }
 .mods-page ::-webkit-scrollbar {
   width: 8px;
@@ -7165,7 +7376,7 @@ function kb(n: number): string {
 }
 .game-switch .gs-hint {
   font-family: var(--m-mono);
-  font-size: 9px;
+  font-size: 10.5px;
   padding: 2px 5px;
   border-radius: 5px;
   background: color-mix(in srgb, var(--m-gold) 18%, transparent);
@@ -7197,7 +7408,7 @@ function kb(n: number): string {
   border: 1px solid var(--m-line);
   background: rgba(14, 12, 8, 0.65);
   color: var(--m-text-2);
-  font-size: 11px;
+  font-size: 12.5px;
   cursor: pointer;
   transition: border-color var(--ck-dur) var(--ck-ease), color var(--ck-dur) var(--ck-ease),
     background var(--ck-dur) var(--ck-ease);
@@ -7208,7 +7419,7 @@ function kb(n: number): string {
   background: rgba(255, 215, 94, 0.08);
 }
 .mh-back-arrow {
-  font-size: 15px;
+  font-size: 16.5px;
   line-height: 1;
 }
 .mh-titles {
@@ -7268,7 +7479,7 @@ function kb(n: number): string {
 .mh-count b {
   color: var(--m-amber);
   font-weight: 700;
-  font-size: 12px;
+  font-size: 13.5px;
 }
 .mh-count-sep {
   margin: 0 3px;
@@ -7291,7 +7502,7 @@ function kb(n: number): string {
   border: 1px solid var(--m-line);
   background: rgba(14, 12, 8, 0.55);
   color: var(--m-text-2);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   max-width: 260px;
@@ -7329,7 +7540,7 @@ function kb(n: number): string {
   height: 31px;
   padding: 0 12px;
   border-radius: 8px;
-  font-size: 11.5px;
+  font-size: 13px;
   background: rgba(14, 12, 8, 0.62);
   border: 1px solid var(--m-line);
   color: var(--m-text-2);
@@ -7392,7 +7603,7 @@ function kb(n: number): string {
   gap: 6px;
 }
 .mods-page .mh-actions .install-btn .caret {
-  font-size: 9px;
+  font-size: 10.5px;
   line-height: 1;
   opacity: 0.8;
   transform: translateY(1px);
@@ -7434,7 +7645,7 @@ function kb(n: number): string {
   border: 1px solid var(--m-line);
   background: rgba(12, 10, 6, 0.72);
   font-family: var(--m-mono);
-  font-size: 10px;
+  font-size: 11.5px;
   letter-spacing: 0.01em;
   color: var(--m-text-2);
 }
@@ -7467,7 +7678,7 @@ function kb(n: number): string {
 }
 .mods-page .deploy-state {
   font-family: var(--m-mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: 0.03em;
   padding: 2px 7px;
   border-radius: 5px;
@@ -7479,7 +7690,7 @@ function kb(n: number): string {
   border: 1px solid rgba(255, 209, 102, 0.28);
   background: rgba(255, 209, 102, 0.08);
   color: #ffe2a0;
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .mods-page .deploy-bar {
   background: rgba(255, 255, 255, 0.08);
@@ -7553,7 +7764,7 @@ function kb(n: number): string {
 .stat span {
   display: block;
   margin-top: 3px;
-  font-size: 9px;
+  font-size: 10.5px;
   color: var(--m-text-3);
   letter-spacing: 0.04em;
 }
@@ -7570,7 +7781,7 @@ function kb(n: number): string {
   border-radius: 8px;
   border: 1px solid transparent;
   color: var(--m-text-2);
-  font-size: 12px;
+  font-size: 13.5px;
   transition: background var(--ck-dur) var(--ck-ease), color var(--ck-dur) var(--ck-ease),
     border-color var(--ck-dur) var(--ck-ease);
 }
@@ -7611,7 +7822,7 @@ function kb(n: number): string {
   border-color: var(--m-line);
   background: rgba(10, 8, 4, 0.6);
   color: var(--m-text);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .mods-page .cat-input::placeholder {
   color: var(--m-text-3);
@@ -7652,7 +7863,7 @@ function kb(n: number): string {
 }
 .search-ico {
   flex: none;
-  font-size: 15px;
+  font-size: 16.5px;
   line-height: 1;
   color: var(--m-gold);
   opacity: 0.85;
@@ -7665,7 +7876,7 @@ function kb(n: number): string {
   border: none;
   background: transparent;
   color: var(--m-text);
-  font-size: 12px;
+  font-size: 13.5px;
   outline: none;
 }
 .mods-page .search-box input::placeholder {
@@ -7676,7 +7887,7 @@ function kb(n: number): string {
 }
 .mods-page .sort-pick {
   gap: 6px;
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .mods-page .sort-pick > span {
   font: 600 8.5px/1 var(--m-mono);
@@ -7690,7 +7901,7 @@ function kb(n: number): string {
   border-color: var(--m-line);
   background: rgba(10, 8, 4, 0.62);
   color: var(--m-text-2);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .search-actions {
   display: flex;
@@ -7705,7 +7916,7 @@ function kb(n: number): string {
   border: 1px solid var(--m-line);
   background: rgba(255, 255, 255, 0.03);
   color: var(--m-text-2);
-  font-size: 11px;
+  font-size: 12.5px;
   font-family: var(--ck-font);
   cursor: pointer;
   white-space: nowrap;
@@ -7742,7 +7953,7 @@ function kb(n: number): string {
   border-bottom: 1px solid var(--m-line);
   background: rgba(255, 209, 102, 0.06);
   color: #d9c789;
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .mods-page .view-note .link {
   color: var(--m-amber);
@@ -7772,7 +7983,7 @@ function kb(n: number): string {
 }
 .mods-page .tag-count {
   font-family: var(--m-mono);
-  font-size: 9px;
+  font-size: 10.5px;
   color: var(--m-text-3);
 }
 .mods-page .bulk-bar {
@@ -7874,7 +8085,7 @@ function kb(n: number): string {
 }
 .mods-page .grip {
   color: var(--m-text-3);
-  font-size: 10px;
+  font-size: 11.5px;
   letter-spacing: -1px;
   opacity: 0.6;
 }
@@ -7891,7 +8102,7 @@ function kb(n: number): string {
   border-radius: 5px;
   border: 1px solid var(--m-line-2);
   color: #221a02;
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 800;
 }
 .mods-page .pick.on {
@@ -7971,7 +8182,7 @@ function kb(n: number): string {
   overflow: hidden;
 }
 .mods-page .nm {
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: 0.01em;
   color: var(--m-text);
@@ -7990,7 +8201,7 @@ function kb(n: number): string {
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--m-text-3);
 }
 .mods-page .meta-row .ver {
@@ -8014,7 +8225,7 @@ function kb(n: number): string {
   white-space: nowrap;
   text-align: center;
   color: var(--m-text-2);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .mods-page .col-cat.none {
   color: var(--m-text-3);
@@ -8060,7 +8271,7 @@ function kb(n: number): string {
 }
 .mods-page .ov-count {
   font-family: var(--m-mono);
-  font-size: 9px;
+  font-size: 10.5px;
   line-height: 1;
   white-space: nowrap;
 }
@@ -8072,7 +8283,7 @@ function kb(n: number): string {
   border-radius: 999px;
   background: rgba(217, 199, 137, 0.14);
   color: #d9c789;
-  font-size: 9px;
+  font-size: 10.5px;
 }
 .mods-page .tag-chip.rule {
   background: rgba(255, 209, 102, 0.1);
@@ -8134,7 +8345,7 @@ function kb(n: number): string {
   border: 1px solid transparent;
   background: rgba(255, 255, 255, 0.06);
   color: var(--m-text-2);
-  font-size: 9.5px;
+  font-size: 11px;
   padding: 2px 6px;
   border-radius: 999px;
 }
@@ -8227,12 +8438,12 @@ function kb(n: number): string {
 .mods-page .empty {
   padding: 34px 18px;
   color: var(--m-text-2);
-  font-size: 12px;
+  font-size: 13.5px;
   line-height: 1.8;
 }
 .mods-page .empty-sub {
   color: var(--m-text-3);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 
 /* ---- 右：详情面板（封面 hero + 分区 + 渐变 CTA） ---- */
@@ -8383,7 +8594,7 @@ function kb(n: number): string {
   background: rgba(255, 215, 94, 0.1);
   border-color: rgba(255, 215, 94, 0.28);
   font-family: var(--m-mono);
-  font-size: 9px;
+  font-size: 10.5px;
 }
 .mods-page .d-meta2 {
   display: flex;
@@ -8394,7 +8605,7 @@ function kb(n: number): string {
   border: 1px solid var(--m-line);
   border-radius: 9px;
   background: rgba(255, 255, 255, 0.025);
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .mods-page .d-meta2 .pill {
   background: rgba(255, 209, 102, 0.1);
@@ -8403,7 +8614,7 @@ function kb(n: number): string {
 }
 .mods-page .d-meta2 .link {
   color: var(--m-gold);
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .mods-page .d-notes {
   flex-basis: 100%;
@@ -8413,7 +8624,7 @@ function kb(n: number): string {
   border-left: 2px solid rgba(255, 159, 67, 0.6);
   background: rgba(255, 255, 255, 0.03);
   color: var(--m-text-2);
-  font-size: 10.5px;
+  font-size: 12px;
   line-height: 1.65;
   white-space: pre-wrap;
 }
@@ -8424,7 +8635,7 @@ function kb(n: number): string {
   gap: 8px;
   padding: 7px 0;
   border-bottom: 1px solid rgba(255, 215, 94, 0.08);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .mods-page .d-row:last-of-type {
   border-bottom: none;
@@ -8453,12 +8664,12 @@ function kb(n: number): string {
   gap: 5px;
 }
 .mods-page .d-row .muted {
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .mods-page .d-hint {
   margin: 0;
   color: var(--m-text-3);
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1.65;
 }
 .mods-page .d-tree-head {
@@ -8467,7 +8678,7 @@ function kb(n: number): string {
 }
 .mods-page .tree-toggle {
   color: var(--m-text-2);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
 }
 .mods-page .tree-toggle:hover {
@@ -8486,7 +8697,7 @@ function kb(n: number): string {
   border-color: var(--m-line);
   background: rgba(10, 8, 4, 0.6);
   color: var(--m-text);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .mods-page .tree {
   gap: 1px;
@@ -8495,7 +8706,7 @@ function kb(n: number): string {
   border-color: var(--m-line);
   background: rgba(10, 8, 4, 0.48);
   font-family: var(--m-mono);
-  font-size: 9.5px;
+  font-size: 11px;
   color: var(--m-text-2);
 }
 .mods-page .tree-row {
@@ -8517,7 +8728,7 @@ function kb(n: number): string {
 .mods-page .tree-legend-line,
 .mods-page .tree-more {
   color: var(--m-text-3);
-  font-size: 9.5px;
+  font-size: 11px;
 }
 .mods-page .d-select {
   height: 26px;
@@ -8526,7 +8737,7 @@ function kb(n: number): string {
   border-color: var(--m-line);
   background: rgba(10, 8, 4, 0.6);
   color: var(--m-text);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .mods-page .tag-pick {
   padding: 2px 8px;
@@ -8534,7 +8745,7 @@ function kb(n: number): string {
   border: 1px solid var(--m-line);
   background: rgba(255, 255, 255, 0.03);
   color: var(--m-text-2);
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .mods-page .tag-pick.on {
   border-color: rgba(255, 215, 94, 0.5);
@@ -8548,13 +8759,13 @@ function kb(n: number): string {
   border-color: var(--m-line);
   background: rgba(10, 8, 4, 0.6);
   color: var(--m-text);
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .mods-page .req-pill {
   background: rgba(255, 255, 255, 0.045);
   border-color: var(--m-line);
   color: var(--m-text-2);
-  font-size: 9.5px;
+  font-size: 11px;
   padding: 2px 7px;
 }
 .mods-page .req-pill.warn {
@@ -8574,7 +8785,7 @@ function kb(n: number): string {
   border-color: var(--m-line);
   background: rgba(255, 255, 255, 0.035);
   color: var(--m-text-2);
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .mods-page .mini:hover:not(:disabled) {
   border-color: var(--m-line-2);
@@ -8613,7 +8824,7 @@ function kb(n: number): string {
   cursor: pointer;
   color: #221a02;
   font-family: var(--ck-font);
-  font-size: 12px;
+  font-size: 13.5px;
   font-weight: 800;
   letter-spacing: 0.04em;
   background: linear-gradient(92deg, var(--m-flare) 0%, #ff9f43 48%, var(--m-gold) 100%);
@@ -8644,12 +8855,12 @@ function kb(n: number): string {
 }
 .mods-page .d-empty-title {
   color: var(--m-text);
-  font-size: 12px;
+  font-size: 13.5px;
   font-weight: 600;
 }
 .mods-page .d-empty-sub {
   color: var(--m-text-3);
-  font-size: 10.5px;
+  font-size: 12px;
   line-height: 1.7;
 }
 .mods-page .d-new {
@@ -8677,7 +8888,7 @@ function kb(n: number): string {
 .ctx-menu .ctx-item {
   color: #bdb49f;
   border-radius: 7px;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .ctx-menu .ctx-item:hover {
   background: rgba(255, 215, 94, 0.1);
@@ -8717,12 +8928,12 @@ function kb(n: number): string {
 }
 .dl-empty-title {
   color: #f5f1e6;
-  font-size: 13px;
+  font-size: 14.5px;
   font-weight: 600;
 }
 .dl-empty-sub {
   margin: 6px 0 0;
-  font-size: 11px;
+  font-size: 12.5px;
   line-height: 1.7;
 }
 .dl-row {
@@ -8768,7 +8979,7 @@ function kb(n: number): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 600;
   color: #f5f1e6;
 }
@@ -8795,7 +9006,7 @@ function kb(n: number): string {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  font-size: 10px;
+  font-size: 11.5px;
   color: #8f8873;
 }
 .dl-meta .mono {
@@ -8805,7 +9016,7 @@ function kb(n: number): string {
   color: #ffd75e;
 }
 .dl-err {
-  font-size: 10.5px;
+  font-size: 12px;
   line-height: 1.55;
   color: #ff8aac;
   word-break: break-word;
@@ -8815,7 +9026,7 @@ function kb(n: number): string {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--ck-mono);
-  font-size: 9.5px;
+  font-size: 11px;
   color: #8f8873;
   user-select: text;
 }
@@ -8832,7 +9043,7 @@ function kb(n: number): string {
   border: 1px solid rgba(255, 215, 94, 0.18);
   background: rgba(255, 255, 255, 0.04);
   color: #bdb49f;
-  font-size: 10px;
+  font-size: 11.5px;
   font-family: var(--ck-font);
   cursor: pointer;
   white-space: nowrap;
@@ -8927,7 +9138,7 @@ function kb(n: number): string {
   border: 1px solid transparent;
   background: transparent;
   color: var(--m-text-2);
-  font-size: 11px;
+  font-size: 12.5px;
   line-height: 1;
   opacity: 0;
   cursor: pointer;
@@ -8958,7 +9169,7 @@ function kb(n: number): string {
   border: 1px solid transparent;
   background: transparent;
   color: var(--m-text-3);
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1;
   cursor: pointer;
   opacity: 0.55;
@@ -8982,7 +9193,7 @@ function kb(n: number): string {
   background: rgba(255, 215, 94, 0.05);
   color: var(--m-gold);
   font-family: var(--ck-font);
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
@@ -9015,14 +9226,14 @@ function kb(n: number): string {
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
   color: var(--ck-on-surface);
-  font-size: 12px;
+  font-size: 13.5px;
   outline: none;
 }
 .grp-search:focus {
   border-color: var(--ck-accent);
 }
 .grp-count {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ck-on-surface-3);
 }
 .grp-list {
@@ -9047,7 +9258,7 @@ function kb(n: number): string {
   background: transparent;
   color: var(--ck-on-surface);
   font-family: var(--ck-font);
-  font-size: 12px;
+  font-size: 13.5px;
   text-align: left;
   cursor: pointer;
 }
@@ -9072,12 +9283,12 @@ function kb(n: number): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-on-surface-3);
 }
 .grp-state {
   flex: none;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--ck-success);
 }
 .grp-state.off {
@@ -9129,14 +9340,14 @@ function kb(n: number): string {
   gap: 2px;
 }
 .nxreq-name {
-  font-size: 12px;
+  font-size: 13.5px;
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .nxreq-notes {
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1.5;
   color: var(--ck-on-surface-3);
   word-break: break-word;
@@ -9235,7 +9446,7 @@ function kb(n: number): string {
   border: 1px solid hsl(var(--tg) 85% 65% / 0.5);
   background: hsl(var(--tg) 85% 55% / 0.22);
   color: hsl(var(--tg) 95% 84%);
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
@@ -9261,7 +9472,7 @@ function kb(n: number): string {
 }
 .tag-none {
   color: var(--m-text-3);
-  font-size: 10px;
+  font-size: 11.5px;
   opacity: 0.6;
 }
 .mods-page .tag-bar-label {
@@ -9282,7 +9493,7 @@ function kb(n: number): string {
   width: 18px;
   height: 18px;
   border-radius: 5px;
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1;
 }
 .mods-page .cat-row .cat-x svg {
@@ -9310,7 +9521,7 @@ function kb(n: number): string {
   border-radius: 6px;
   background: transparent;
   color: var(--m-text);
-  font-size: 12px;
+  font-size: 13.5px;
   outline: none;
 }
 .mods-page .group-edit {
@@ -9351,7 +9562,7 @@ function kb(n: number): string {
   border-radius: 8px;
   background: transparent;
   color: var(--ck-on-surface-2);
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -9392,7 +9603,7 @@ function kb(n: number): string {
   border: 1px solid color-mix(in srgb, var(--ck-success) 28%, transparent);
   background: color-mix(in srgb, var(--ck-success) 10%, transparent);
   color: var(--ck-success);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .rel-issues {
   display: flex;
@@ -9409,15 +9620,15 @@ function kb(n: number): string {
   align-items: center;
   gap: 7px;
   flex-wrap: wrap;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .dep-arrow {
   color: var(--ck-on-surface-3);
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .dep-state {
   color: var(--ck-on-surface-3);
-  font-size: 10px;
+  font-size: 11.5px;
   white-space: nowrap;
 }
 .rel-link {
@@ -9425,7 +9636,7 @@ function kb(n: number): string {
   border: none;
   background: transparent;
   color: var(--ck-on-surface);
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
   text-align: left;
@@ -9454,7 +9665,7 @@ function kb(n: number): string {
   border-radius: 9px;
   border: 1px solid var(--ck-line);
   background: var(--ck-panel-sunken);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .dep-main {
   display: flex;
@@ -9486,10 +9697,10 @@ function kb(n: number): string {
   gap: 3px;
   border: 1px solid transparent;
   cursor: pointer;
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .dep-mark {
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: 800;
 }
 .dep-pill.ok {
@@ -9515,7 +9726,7 @@ function kb(n: number): string {
   border-radius: 10px;
   border: 1px dashed var(--ck-line-strong);
   color: var(--ck-on-surface-3);
-  font-size: 11px;
+  font-size: 12.5px;
   line-height: 1.6;
 }
 .rel-empty .tag-ico {
@@ -9546,7 +9757,7 @@ function kb(n: number): string {
 }
 .rel-arrow {
   color: var(--ck-on-surface-3);
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .rel-count {
   font: 600 9.5px/1 var(--m-mono);
@@ -9573,7 +9784,7 @@ function kb(n: number): string {
   gap: 2px;
   border: 1px solid transparent;
   cursor: pointer;
-  font-size: 9.5px !important;
+  font-size: 11px !important;
   padding: 2px 7px !important;
 }
 .rel-pill.win {
@@ -9620,11 +9831,11 @@ function kb(n: number): string {
   color: var(--m-text-2);
   font-weight: 600;
   font-family: var(--m-mono);
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .nxm-net-line .link {
   margin-left: 4px;
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--m-gold);
 }
 
@@ -9651,7 +9862,7 @@ function kb(n: number): string {
   border: 1px solid transparent;
   background: transparent;
   color: var(--m-text-3);
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
@@ -9690,7 +9901,7 @@ function kb(n: number): string {
   margin: 0 2px 4px;
 }
 .mods-page .tag-pane-hint {
-  font-size: 9.5px;
+  font-size: 11px;
   color: var(--m-text-3);
   line-height: 1.3;
 }
@@ -9703,7 +9914,7 @@ function kb(n: number): string {
   background: rgba(255, 215, 94, 0.07);
   color: var(--m-gold);
   font-family: var(--ck-font);
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0;
   cursor: pointer;
@@ -9735,7 +9946,7 @@ function kb(n: number): string {
   flex: none;
 }
 .mods-page .tag-nav-row .cat-name {
-  font-size: 12px;
+  font-size: 13.5px;
 }
 .mods-page .tag-nav-row .cat-x {
   margin-left: 0;
@@ -9746,7 +9957,7 @@ function kb(n: number): string {
   border-radius: 7px;
   border: 1px dashed var(--m-line-2);
   color: var(--m-text-3);
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1.5;
 }
 .mods-page .tag-input-side {
@@ -9789,6 +10000,105 @@ function kb(n: number): string {
     display: none;
   }
 }
+
+/* ==========================================================================
+ * 分割线 = 分类：分类色底框 + 折叠 + 二级缩进
+ * 颜色由每行 inline 的 --sec-h（分类 color 序号映射色相）驱动，亮/暗主题都自适应。
+ * ========================================================================== */
+.mods-page .row.mod-in-sec {
+  background: hsl(var(--sec-h, 42) 78% 58% / 0.075);
+  border-bottom-color: hsl(var(--sec-h, 42) 78% 58% / 0.13);
+  box-shadow: inset 3px 0 0 hsl(var(--sec-h, 42) 82% 62% / 0.55);
+}
+.mods-page .row.mod-in-sec:hover {
+  background: hsl(var(--sec-h, 42) 78% 58% / 0.13);
+}
+.mods-page .row.mod-in-sec.on {
+  background: hsl(var(--sec-h, 42) 78% 58% / 0.2);
+}
+.mods-page .row.mod-in-sec.sec-l2 {
+  width: calc(100% - 22px);
+  margin-left: 22px;
+  box-shadow: inset 3px 0 0 hsl(var(--sec-h, 42) 82% 62% / 0.4);
+}
+.mods-page .row.mod-in-sec.sec-first {
+  border-top: 1px solid hsl(var(--sec-h, 42) 78% 58% / 0.22);
+  border-top-left-radius: 10px;
+  border-top-right-radius: 10px;
+}
+.mods-page .row.mod-in-sec.sec-last {
+  border-bottom: 1px solid hsl(var(--sec-h, 42) 78% 58% / 0.3);
+  border-bottom-left-radius: 10px;
+  border-bottom-right-radius: 10px;
+  margin-bottom: 8px;
+}
+
+.mods-page .row.divider-row {
+  margin-top: 10px;
+  background: hsl(var(--sec-h, 42) 78% 58% / 0.13);
+  border: 1px solid hsl(var(--sec-h, 42) 82% 62% / 0.42);
+}
+.mods-page .row.divider-row:hover {
+  background: hsl(var(--sec-h, 42) 78% 58% / 0.2);
+  border-color: hsl(var(--sec-h, 42) 82% 62% / 0.72);
+}
+.mods-page .row.divider-row.sec-l2 {
+  width: calc(100% - 22px);
+  margin-left: 22px;
+}
+.mods-page .row.divider-row.collapsed {
+  margin-bottom: 6px;
+}
+.mods-page .divider-row .divider-rule {
+  background: linear-gradient(90deg, transparent, hsl(var(--sec-h, 42) 82% 64% / 0.82));
+  box-shadow: 0 0 10px hsl(var(--sec-h, 42) 82% 64% / 0.4);
+}
+.mods-page .divider-row .divider-rule:last-of-type {
+  background: linear-gradient(90deg, hsl(var(--sec-h, 42) 82% 64% / 0.82), transparent);
+}
+.mods-page .divider-row .divider-title {
+  border-color: hsl(var(--sec-h, 42) 82% 64% / 0.45);
+  background: hsl(var(--sec-h, 42) 78% 58% / 0.16);
+  color: hsl(var(--sec-h, 42) 85% 82%);
+  text-shadow: 0 0 16px hsl(var(--sec-h, 42) 82% 64% / 0.35);
+  font-size: 15.5px;
+}
+.mods-page .divider-row .divider-toggle {
+  opacity: 1;
+  width: 24px;
+  height: 24px;
+  font-size: 14.5px;
+  color: hsl(var(--sec-h, 42) 85% 76%);
+  border-color: hsl(var(--sec-h, 42) 82% 64% / 0.32);
+}
+.mods-page .divider-row .divider-toggle:hover {
+  background: hsl(var(--sec-h, 42) 78% 58% / 0.22);
+  border-color: hsl(var(--sec-h, 42) 82% 64% / 0.6);
+  color: #fff;
+}
+.mods-page .divider-row .divider-muted {
+  flex: none;
+  font-size: 13.5px;
+  color: hsl(var(--sec-h, 42) 40% 68%);
+  opacity: 0.85;
+}
+
+/* 侧栏分类树：二级缩进 + 一级上的「＋」建二级 */
+.mods-page .cat-row.cat-child {
+  padding-left: 20px;
+  font-size: 14.5px;
+  color: var(--ck-on-surface-2);
+}
+.mods-page .cat-row.cat-child::before {
+  content: '└';
+  flex: none;
+  color: var(--ck-on-surface-3);
+  font-size: 12.5px;
+  line-height: 1;
+}
+.mods-page .cat-row .cat-sub-btn {
+  font-weight: 700;
+}
 </style>
 
 <style>
@@ -9823,5 +10133,12 @@ html[data-ck-shell][data-module='mods'] {
   --ck-shadow-e1: 0 1px 2px rgba(0, 0, 0, 0.32);
   --ck-shadow-e2: 0 8px 22px rgba(0, 0, 0, 0.4);
   --ck-shadow-e3: 0 18px 48px rgba(0, 0, 0, 0.55);
+}
+/* 弹窗字号与 MOD 页面对齐（Modal 在 body 下） */
+.ck-modal-scrim .ck-modal-head h2 {
+  font-size: 15px;
+}
+.ck-modal-scrim .ck-modal-body {
+  font-size: 13.5px;
 }
 </style>
