@@ -58,7 +58,6 @@ try {
 } catch {
   /* 忽略存储异常 */
 }
-const splitEl = ref<HTMLElement | null>(null)
 function startLeftResize(e: PointerEvent) {
   if (e.button !== 0) return
   e.preventDefault()
@@ -3001,7 +3000,7 @@ function kb(n: number): string {
 
     <Skeleton v-if="store.loading && !store.mods.length" :rows="6" />
 
-    <div v-else ref="splitEl" class="mods-split" :style="{ '--cat-w': leftPaneW + 'px' }">
+    <div v-else class="mods-split" :style="{ '--cat-w': leftPaneW + 'px' }">
       <span
         class="cat-resizer"
         role="separator"
