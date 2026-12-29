@@ -56,7 +56,8 @@ jobs:
   # Windows 上跑不到 macOS 的 cfg 分支（pe_icon 的 None 兜底、open/pty 路径等），
   # 单独跑一遍 check 防「mac 版构建悄悄坏掉」——不做打包，只要编译过。
   macos-check:
-    runs-on: macos-latest
+    # macos-latest (arm64) hosted runner 近期频繁排队/取消，改用稳定可用的 intel runner
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
 
