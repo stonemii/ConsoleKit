@@ -802,3 +802,11 @@ pub struct GameProfile {
 - 前端「部署中心 → 库维护 → 磁盘重扫」弹窗：每个孤儿目录行尾新增「删除」按钮，并提供「全部删除」；
   删除前弹 `ConfirmDialog` 二次确认（标注文件数与大小、不可恢复）；成功后从当前扫描结果移除，
   失败项以 Toast 汇总（已删 n 个 / 失败 m 个及原因）。
+
+## N 网 API 请求重试（2026-12-30）
+
+- 症状：`download_link.json` 在 TLS 握手阶段偶发 `tls connection init failed: unexpected end of file`，
+  此前 `get_json` 只请求一次，瞬时抖动会直接报给用户（下载记录里可见该错误，尚未进入文件名/下载阶段）。
+- 现在 `get_json` 对连接失败 / TLS 握手 EOF / 响应体截断最多退避重试 **3 次**（300ms、600ms）；
+  401 / 403 / 429 等确定性错误不重试，保留原有提示。新增单测 `get_json_retries_transient_eof`。
+- 说明：v0.4.11 的文件名修复只作用于成功换回直链之后，不会引发该 TLS 错误。

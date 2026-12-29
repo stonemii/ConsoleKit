@@ -289,25 +289,56 @@ pub(crate) fn agent_for(url: &str) -> ureq::Agent {
     b.build()
 }
 
+/// 请求 N 网 JSON：对瞬时 TLS / 连接 / 响应截断失败做有限重试。
+///
+/// CDN / 代理链路偶发 `tls connection init failed: unexpected end of file`
+/// （TLS 握手阶段连接被对端提前关闭），旧实现一次失败就把错误直接抛给界面，
+/// 用户连点几次也可能都撞上同一瞬时抖动。这里退避重试 3 次；
+/// 401/403/429 等确定性错误不重试，保留原有明确提示。
 pub(crate) fn get_json(api: &ureq::Agent, url: &str, api_key: &str) -> Result<serde_json::Value, KernelError> {
-    let resp = api
-        .get(url)
-        .set("apikey", api_key)
-        .set("User-Agent", &ua())
-        .set("Accept", "application/json")
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(401, _) => {
-                bad("N 网拒绝了请求（401）：API key 不正确或已失效，请在「设置 → N 网」重新填写")
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        let resp = match api
+            .get(url)
+            .set("apikey", api_key)
+            .set("User-Agent", &ua())
+            .set("Accept", "application/json")
+            .call()
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(401, _)) => {
+                return Err(bad("N 网拒绝了请求（401）：API key 不正确或已失效，请在「设置 → N 网」重新填写"))
             }
-            ureq::Error::Status(403, _) => bad(
-                "N 网拒绝（403）：nxm 链接已过期、API key 与网页登录的账号不是同一个，或该文件需要 Premium；请回网页重新点「Mod Manager Download」并核对 API key",
-            ),
-            ureq::Error::Status(429, _) => bad("请求太频繁被限速（429），过几分钟再试"),
-            other => bad(format!("请求 N 网失败：{other}")),
-        })?;
-    resp.into_json::<serde_json::Value>()
-        .map_err(|e| bad(format!("N 网返回的不是 JSON：{e}")))
+            Err(ureq::Error::Status(403, _)) => {
+                return Err(bad(
+                    "N 网拒绝（403）：nxm 链接已过期、API key 与网页登录的账号不是同一个，或该文件需要 Premium；请回网页重新点「Mod Manager Download」并核对 API key",
+                ))
+            }
+            Err(ureq::Error::Status(429, _)) => return Err(bad("请求太频繁被限速（429），过几分钟再试")),
+            Err(other) => {
+                last_err = format!("请求 N 网失败：{other}");
+                if attempt < MAX_ATTEMPTS {
+                    retry_pause(attempt);
+                }
+                continue;
+            }
+        };
+        match resp.into_json::<serde_json::Value>() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                last_err = format!("N 网返回的不是 JSON：{e}");
+                let eof = e.kind() == std::io::ErrorKind::UnexpectedEof
+                    || e.to_string().contains("unexpected end of file");
+                if attempt < MAX_ATTEMPTS && eof {
+                    retry_pause(attempt);
+                    continue;
+                }
+                return Err(bad(last_err));
+            }
+        }
+    }
+    Err(bad(last_err))
 }
 
 /// 按文件头判断压缩包扩展名（与 `engine::detect_kind` 用同一组魔数）
@@ -1511,6 +1542,54 @@ mod tests {
         assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, None)));
         assert_eq!(parse_content_range("garbage"), None);
         assert_eq!(proxy_info("http://127.0.0.1:9/cdn").source, "local");
+    }
+
+    /// 首次请求在握手/读头阶段被对端提前关闭（unexpected end of file）时，
+    /// 应自动退避重试而不是直接把瞬时网络抖动抛给界面
+    #[test]
+    fn get_json_retries_transient_eof() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                if hits_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // 模拟 CDN/代理在 TLS 握手阶段直接断开
+                    drop(sock);
+                } else {
+                    let payload = br#"{"ok":true,"name":"Real Mod"}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    sock.write_all(head.as_bytes()).unwrap();
+                    sock.write_all(payload).unwrap();
+                    let _ = sock.flush();
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/download_link.json");
+        let agent = agent_for(&url);
+        let v = get_json(&agent, &url, "dummy").unwrap();
+        assert_eq!(v["name"], "Real Mod");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.join().unwrap();
     }
 
 }
