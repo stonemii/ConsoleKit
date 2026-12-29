@@ -646,6 +646,15 @@ export const useModsStore = defineStore('mods', {
       return r
     },
 
+    /** 删除磁盘上的孤儿目录（仅限 MOD 库根目录下、库里没有记录引用的目录） */
+    async deleteOrphan(path: string) {
+      return await ipc<{ ok: boolean; path: string; files: number; bytes: number }>(
+        'mods',
+        'orphan_delete',
+        { path }
+      )
+    },
+
     /** 导出清单（JSON 文本，交给保存对话框） */
     async exportManifest() {
       return await ipc<Record<string, unknown>>('mods', 'manifest_export')

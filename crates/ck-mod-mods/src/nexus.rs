@@ -339,6 +339,75 @@ fn retry_pause(attempt: usize) {
     std::thread::sleep(Duration::from_millis(300 * attempt as u64));
 }
 
+/// N 网 download_link 偶尔会把 CDN 提供方标题当成 name 返回（不是文件名）
+fn is_cdn_label(name: &str) -> bool {
+    let low = name.trim().to_lowercase();
+    low == "nexus global"
+        || low.contains("content delivery network")
+        || low.contains("nexus global content")
+}
+
+/// 候选字符串是否像一个真正的文件名：
+/// `require_ext` 为 true 时必须有扩展名（2~5 位字母数字）；两种情况都排除 CDN 标题。
+fn usable_download_name(name: &str, require_ext: bool) -> bool {
+    let t = name.trim();
+    if t.is_empty() || t.len() > 200 || is_cdn_label(t) {
+        return false;
+    }
+    if !require_ext {
+        return true;
+    }
+    let last = t.rsplit(['/', '\\']).next().unwrap_or(t);
+    match last.rsplit_once('.') {
+        Some((stem, ext)) => {
+            !stem.trim().is_empty()
+                && (2..=5).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        }
+        None => false,
+    }
+}
+
+/// 从下载直链 URI 的最后一段猜文件名（已带扩展名才采用）
+fn file_name_from_uri(uri: &str) -> Option<String> {
+    let no_tail = uri.split(['?', '#']).next().unwrap_or(uri);
+    let last = no_tail.rsplit('/').next().unwrap_or("");
+    let decoded = last.replace("%20", " ").replace("%2B", "+");
+    if usable_download_name(&decoded, true) {
+        Some(decoded)
+    } else {
+        None
+    }
+}
+
+/// 按可信度挑下载文件名：
+/// 元数据 file_name（必须带扩展名）> 直链响应 name（允许无扩展名，后面会按魔数补）>
+/// URI 末段 > 兜底名。任何情况下都不会把 CDN 标题当作文件名。
+fn pick_download_name(
+    meta_name: Option<String>,
+    link_name: Option<String>,
+    uri_name: Option<String>,
+    mod_id: i64,
+    file_id: i64,
+) -> String {
+    if let Some(m) = meta_name {
+        if usable_download_name(&m, true) {
+            return m.trim().to_string();
+        }
+    }
+    if let Some(l) = link_name {
+        if usable_download_name(&l, false) {
+            return l.trim().to_string();
+        }
+    }
+    if let Some(u) = uri_name {
+        if usable_download_name(&u, true) {
+            return u.trim().to_string();
+        }
+    }
+    format!("nexus-{mod_id}-{file_id}.zip")
+}
+
 fn read_error_text(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::UnexpectedEof {
         "连接提前断开（unexpected end of file）".to_string()
@@ -378,22 +447,40 @@ pub fn download(
         .get("URI")
         .and_then(|v| v.as_str())
         .ok_or_else(|| bad("下载地址字段缺 URI"))?;
-    let file_name = first
+    let link_name = first
         .get("name")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("nexus-{}-{}.zip", link.mod_id, link.file_id));
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
-    // ② 文件元数据里的 MD5（拿不到就不校验，但要告诉调用方）
+    // ② 文件元数据：MD5（拿不到就不校验）+ 真实文件名
+    //    注意：download_link 响应里的 name 并不总是文件名——部分文件/账号下
+    //    N 网会返回 CDN 提供方标题「Nexus Global Content Delivery Network」，
+    //    直接拿来命名会把 MOD 名写成这个；files/{id}.json 的 file_name 才是真文件名。
     let meta_url = format!(
         "{api_base}/v1/games/{game}/mods/{mod_id}/files/{file_id}.json",
         game = link.game,
         mod_id = link.mod_id,
         file_id = link.file_id
     );
-    let md5_expected = get_json(&api, &meta_url, api_key)
-        .ok()
+    let meta = get_json(&api, &meta_url, api_key).ok();
+    let md5_expected = meta
+        .as_ref()
         .and_then(|v| v.get("md5").and_then(|m| m.as_str()).map(|s| s.to_lowercase()));
+    let meta_name = meta.as_ref().and_then(|v| {
+        v.get("file_name")
+            .and_then(|x| x.as_str())
+            .or_else(|| v.get("name").and_then(|x| x.as_str()))
+            .map(|s| s.to_string())
+    });
+    let uri_name = file_name_from_uri(uri);
+    let file_name = pick_download_name(
+        meta_name,
+        link_name,
+        uri_name,
+        link.mod_id,
+        link.file_id,
+    );
 
     // ③ 下载到 .part 临时文件：断点续传 + 长度校验 + 重试
     //
@@ -988,6 +1075,106 @@ mod tests {
         assert_eq!(std::fs::read(&got.path).unwrap(), body);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// N 网 download_link 的 name 返回 CDN 标题时，必须用 files/{id}.json 的 file_name 命名
+    #[test]
+    fn download_uses_metadata_name_when_link_name_is_cdn_title() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let body: Vec<u8> = vec![0x50, 0x4b, 3, 4, 1, 2, 3];
+        let body_srv = body.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let base_json = base.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let (ctype, payload): (&str, Vec<u8>) = if line.contains("download_link.json") {
+                    (
+                        "application/json",
+                        format!(
+                            r#"[{{"name":"Nexus Global Content Delivery Network","URI":"{base_json}/file"}}]"#
+                        )
+                        .into_bytes(),
+                    )
+                } else if line.contains("files/2.json") {
+                    (
+                        "application/json",
+                        r#"{"md5":"","file_name":"Real Mod-2.0.zip"}"#.as_bytes().to_vec(),
+                    )
+                } else {
+                    ("application/zip", body_srv.clone())
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(&payload).unwrap();
+                sock.flush().unwrap();
+            }
+        });
+
+        let dest = std::env::temp_dir().join(format!("ck-nxm-cdn-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        let link = parse_nxm("nxm://cyberpunk2077/mods/107/files/2?key=k&expires=1700000000").unwrap();
+        let got = download(&link, "dummy-key", &base, &dest).unwrap();
+        assert_eq!(got.file_name, "Real Mod-2.0.zip", "不能用 CDN 标题当文件名");
+        assert!(got.path.ends_with("Real Mod-2.0.zip"), "{:?}", got.path);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// 候选名都不可信时的兜底：不把 CDN 标题写进文件名
+    #[test]
+    fn pick_download_name_rejects_cdn_title() {
+        assert_eq!(
+            pick_download_name(
+                None,
+                Some("Nexus Global Content Delivery Network".into()),
+                None,
+                107,
+                2
+            ),
+            "nexus-107-2.zip"
+        );
+        assert_eq!(
+            pick_download_name(
+                Some("Cool Mod-1.0.zip".into()),
+                Some("Nexus Global Content Delivery Network".into()),
+                None,
+                107,
+                2
+            ),
+            "Cool Mod-1.0.zip"
+        );
+        assert_eq!(
+            pick_download_name(
+                None,
+                Some("Nexus Global Content Delivery Network".into()),
+                Some("https://cdn.example/files/Game%20Patch.7z?md5=x".into()),
+                1,
+                2
+            ),
+            "nexus-1-2.zip",
+            "URI 没放在参数里时应兜底"
+        );
+        assert_eq!(
+            file_name_from_uri("https://cdn.example/files/Game%20Patch.7z?md5=x").as_deref(),
+            Some("Game Patch.7z")
+        );
     }
 
     /// 没有 API key 就直说，不要发请求

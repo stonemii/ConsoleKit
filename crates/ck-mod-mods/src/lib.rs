@@ -2096,6 +2096,56 @@ impl ModsHandle {
         Ok(json!({ "orphans": orphans, "missing": missing, "adopted": adopted }))
     }
 
+    /// 删除孤儿目录：仅允许删除 MOD 库 `mods/` 下、且没有被任何 MOD 记录引用的目录
+    /// （重扫结果里「磁盘上有、库里没记录」的目录，删了不影响库内数据）。
+    fn orphan_delete(&self, args: &Value) -> Result<Value, KernelError> {
+        let path = str_arg(args, "path")?;
+        let target = PathBuf::from(&path);
+        let mods_dir = self.mods_dir()?;
+        let root = mods_dir.join("mods");
+        let root_canon = root
+            .canonicalize()
+            .map_err(|e| KernelError::Module(format!("MOD 库目录不可用：{e}")))?;
+        let target_canon = target
+            .canonicalize()
+            .map_err(|e| KernelError::Module(format!("目录不存在或无法访问：{e}")))?;
+        // 只允许删库根目录的直接子目录：防路径穿越 / 符号链接指到外面误删
+        if target_canon.parent() != Some(root_canon.as_path()) || !target_canon.is_dir() {
+            return Err(KernelError::Module(
+                "只能删除 MOD 库目录下的孤儿目录".into(),
+            ));
+        }
+        // 库里有记录引用的目录不是孤儿（收编过/正在用），拒绝删除
+        let referenced = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT staging_dir FROM mods_item WHERE staging_dir <> ''")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(rows
+                .into_iter()
+                .any(|s| Path::new(&s).canonicalize().map(|p| p == target_canon).unwrap_or(false)))
+        })?;
+        if referenced {
+            return Err(KernelError::Module(
+                "这个目录已被库里的 MOD 记录引用，不能当孤儿目录删除".into(),
+            ));
+        }
+        let (files, bytes) = count_tree(&target_canon);
+        std::fs::remove_dir_all(&target_canon)
+            .map_err(|e| KernelError::Module(format!("删除目录失败：{e}")))?;
+        self.changed("rescan");
+        Ok(json!({
+            "ok": true,
+            "path": target_canon.to_string_lossy(),
+            "files": files,
+            "bytes": bytes,
+        }))
+    }
+
     /// 把一个磁盘目录收编成 MOD 记录（重扫用）
     fn adopt_dir(&self, dir: &str, name: &str, gid: &str) -> Result<(), KernelError> {
         let root = std::path::Path::new(dir);
@@ -5623,6 +5673,10 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.mods_rescan(&args)
             }),
+            wrap("orphan_delete", {
+                let h = self.handle.clone();
+                move |args| h.orphan_delete(&args)
+            }),
             wrap("manifest_export", {
                 let h = self.handle.clone();
                 move |_| h.manifest_export()
@@ -7577,6 +7631,74 @@ mod tests {
         let miss = r3["missing"].as_array().unwrap();
         assert_eq!(miss.len(), 1);
         assert_eq!(miss[0]["id"], id.as_str());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 重扫出的孤儿目录支持删除；库内 MOD 的 staging 目录和非库路径都必须拒绝
+    #[test]
+    fn orphan_delete_removes_only_orphans_inside_library() {
+        let (db, reg, _game, base) = setup_with_game("scan-del");
+        let store = base.join("store");
+        let p = base.join("a.zip");
+        make_zip(&p, &[("r6/scripts/a.reds", b"A")]);
+        let m = call(&db, &reg, "install_zip", json!({ "path": p.to_string_lossy(), "name": "A" }))
+            .unwrap();
+        let id = m["id"].as_str().unwrap().to_string();
+
+        // 两个孤儿目录
+        let orphan = store.join("mods").join("manual-copy");
+        let orphan2 = store.join("mods").join("trash-dir");
+        std::fs::create_dir_all(orphan.join("r6/scripts")).unwrap();
+        std::fs::write(orphan.join("r6/scripts/x.reds"), b"X").unwrap();
+        std::fs::create_dir_all(&orphan2).unwrap();
+        std::fs::write(orphan2.join("junk.bin"), b"12345").unwrap();
+
+        let r = call(&db, &reg, "mods_rescan", json!({})).unwrap();
+        assert_eq!(r["orphans"].as_array().unwrap().len(), 2, "{r}");
+
+        // 正常删除一个孤儿目录
+        let out = call(
+            &db,
+            &reg,
+            "orphan_delete",
+            json!({ "path": orphan.to_string_lossy() }),
+        )
+        .unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["files"], 1);
+        assert!(!orphan.exists(), "孤儿目录应被删掉");
+        let r2 = call(&db, &reg, "mods_rescan", json!({})).unwrap();
+        assert_eq!(r2["orphans"].as_array().unwrap().len(), 1, "{r2}");
+        assert_eq!(r2["orphans"][0]["dir"], "trash-dir");
+
+        // 库内 MOD 正在用的 staging 目录：拒绝删除，目录还在
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let staging = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id.as_str())
+            .unwrap()["stagingDir"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let err = call(&db, &reg, "orphan_delete", json!({ "path": staging })).unwrap_err();
+        assert!(err.to_string().contains("引用"), "{err}");
+        assert!(std::path::Path::new(&staging).exists(), "在用的目录不能被删");
+
+        // 库目录之外的路径：拒绝删除（防路径穿越）
+        let outside = base.join("outside-dir");
+        std::fs::create_dir_all(&outside).unwrap();
+        let err = call(
+            &db,
+            &reg,
+            "orphan_delete",
+            json!({ "path": outside.to_string_lossy() }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("孤儿目录"), "{err}");
+        assert!(outside.exists(), "库外目录不能被删");
 
         let _ = std::fs::remove_dir_all(&base);
     }

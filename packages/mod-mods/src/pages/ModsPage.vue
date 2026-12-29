@@ -332,6 +332,13 @@ const scanResult = ref<{
   missing: Array<{ id: string; name: string }>
   adopted: number
 } | null>(null)
+/** 删除孤儿目录确认框 */
+const orphanDelOpen = ref(false)
+const orphanDelAll = ref(false)
+const orphanDelTarget = ref<{ dir: string; path: string; files: number; bytes: number } | null>(
+  null
+)
+const orphanDeleting = ref(false)
 /** 虚拟滚动：超过阈值才启用，小库没必要上 */
 const rowsEl = ref<HTMLElement | null>(null)
 const scrollTop = ref(0)
@@ -2081,6 +2088,63 @@ async function runRescan(adopt = false) {
     store.flash('error', String(e))
   } finally {
     scanBusy.value = false
+  }
+}
+
+/** 删除单个孤儿目录：先弹确认框（删除不可恢复） */
+function askDeleteOrphan(o: { dir: string; path: string; files: number; bytes: number }) {
+  orphanDelAll.value = false
+  orphanDelTarget.value = o
+  orphanDelOpen.value = true
+}
+
+/** 一键删除当前扫出的全部孤儿目录 */
+function askDeleteAllOrphans() {
+  if (!scanResult.value?.orphans.length) return
+  orphanDelAll.value = true
+  orphanDelTarget.value = null
+  orphanDelOpen.value = true
+}
+
+async function confirmDeleteOrphans() {
+  if (orphanDeleting.value) return
+  const targets = orphanDelAll.value
+    ? [...(scanResult.value?.orphans ?? [])]
+    : orphanDelTarget.value
+      ? [orphanDelTarget.value]
+      : []
+  if (!targets.length) {
+    orphanDelOpen.value = false
+    return
+  }
+  orphanDeleting.value = true
+  let done = 0
+  let failed = 0
+  let lastErr = ''
+  try {
+    for (const o of targets) {
+      try {
+        await store.deleteOrphan(o.path)
+        done++
+        if (scanResult.value) {
+          scanResult.value = {
+            ...scanResult.value,
+            orphans: scanResult.value.orphans.filter((x) => x.path !== o.path),
+          }
+        }
+      } catch (e) {
+        failed++
+        lastErr = String(e).replace('module error:', '').trim()
+      }
+    }
+    orphanDelOpen.value = false
+    if (failed) {
+      store.flash('error', `孤儿目录已删除 ${done} 个，失败 ${failed} 个：${lastErr}`)
+    } else {
+      store.flash('info', `已删除 ${done} 个孤儿目录`)
+    }
+  } finally {
+    orphanDeleting.value = false
   }
 }
 
@@ -4584,18 +4648,37 @@ function kb(n: number): string {
         <div class="scan-title">孤儿目录 · {{ scanResult?.orphans.length ?? 0 }}</div>
         <div v-if="!scanResult?.orphans.length" class="tree-more">没有孤儿目录</div>
         <div v-for="o in scanResult?.orphans ?? []" :key="o.path" class="scan-row">
-          <span class="scan-name">{{ o.dir }}</span>
-          <span class="muted">{{ o.files }} 文件 · {{ kb(o.bytes) }}</span>
+          <span class="scan-name" :title="o.path">{{ o.dir }}</span>
+          <span class="muted scan-meta">{{ o.files }} 文件 · {{ kb(o.bytes) }}</span>
+          <button
+            class="mini danger scan-del"
+            type="button"
+            :disabled="scanBusy || orphanDeleting"
+            :title="`从磁盘删除孤儿目录「${o.dir}」（不可恢复）`"
+            @click="askDeleteOrphan(o)"
+          >
+            删除
+          </button>
         </div>
-        <button
-          v-if="scanResult?.orphans.length"
-          class="btn ghost sm"
-          type="button"
-          :disabled="scanBusy"
-          @click="runRescan(true)"
-        >
-          全部收编为 MOD
-        </button>
+        <div v-if="scanResult?.orphans.length" class="scan-actions">
+          <button
+            class="btn ghost sm"
+            type="button"
+            :disabled="scanBusy || orphanDeleting"
+            @click="runRescan(true)"
+          >
+            全部收编为 MOD
+          </button>
+          <button
+            class="btn ghost sm scan-del-all"
+            type="button"
+            :disabled="scanBusy || orphanDeleting"
+            title="从磁盘删除以上全部孤儿目录（不可恢复）"
+            @click="askDeleteAllOrphans"
+          >
+            全部删除
+          </button>
+        </div>
       </div>
       <div class="scan-block">
         <div class="scan-title">失效记录 · {{ scanResult?.missing.length ?? 0 }}</div>
@@ -4609,6 +4692,22 @@ function kb(n: number): string {
         <button class="btn ghost" type="button" @click="scanOpen = false">关闭</button>
       </template>
     </Modal>
+
+    <ConfirmDialog
+      :open="orphanDelOpen"
+      :title="orphanDelAll ? '删除全部孤儿目录？' : '删除这个孤儿目录？'"
+      :description="
+        orphanDelAll
+          ? `将永久删除磁盘上的 ${scanResult?.orphans.length ?? 0} 个孤儿目录及其中全部文件，不可恢复。`
+          : `将永久删除孤儿目录「${orphanDelTarget?.dir ?? ''}」（${orphanDelTarget?.files ?? 0} 个文件 · ${kb(orphanDelTarget?.bytes ?? 0)}），不可恢复。`
+      "
+      :detail="['只删除磁盘目录，不影响库里已有的 MOD 记录', '确认前请确认这些目录不是手动拷进来的重要文件']"
+      confirm-text="删除"
+      danger
+      :busy="orphanDeleting"
+      @confirm="confirmDeleteOrphans"
+      @cancel="orphanDelOpen = false"
+    />
 
     <!-- 覆盖设置：只影响同路径文件 -->
         <Modal
@@ -5848,7 +5947,28 @@ function kb(n: number): string {
   font-size: 12.5px;
 }
 .scan-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--ck-mono, ui-monospace, monospace);
+}
+.scan-meta {
+  flex: none;
+}
+.scan-del {
+  flex: none;
+}
+.scan-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+.scan-block .scan-del-all {
+  color: var(--ck-danger, #ff7a7a);
+  border-color: color-mix(in srgb, var(--ck-danger, #ff7a7a) 40%, transparent);
 }
 .center-sep {
   width: 1px;
