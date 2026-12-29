@@ -7070,6 +7070,7 @@ function kb(n: number): string {
 
   /* 局部重绑全局令牌：暗色 + 模块强调色 */
   --ck-panel: #1b1710;
+  --ck-panel-solid: #1b1710;
   --ck-panel-sunken: rgba(255, 255, 255, 0.045);
   --ck-panel-hover: rgba(255, 255, 255, 0.08);
   --ck-on-surface: var(--m-text);
@@ -9787,5 +9788,40 @@ function kb(n: number): string {
   .mods-page .deploy-chip {
     display: none;
   }
+}
+</style>
+
+<style>
+/* ==========================================================================
+ * Teleport 到 body 的浮层（弹窗 / 确认框 / 右键菜单 / 依赖下拉 / Toast）脱离 .mods-page，
+ * 拿不到上面的暖黑暗金令牌。壳把当前模块 id 同步到 <html data-module="mods">，
+ * 这里在根元素补同一套令牌，保证 MOD 模块的弹窗/下拉也是暖黑暗金，而不是全局蓝黑。
+ * .app-root 自带令牌，作用域内的页面不受本规则影响。
+ * ========================================================================== */
+html[data-ck-shell][data-module='mods'] {
+  color-scheme: dark;
+  --ck-panel: #1b1710;
+  --ck-panel-solid: #1b1710;
+  --ck-panel-sunken: rgba(255, 255, 255, 0.045);
+  --ck-panel-hover: rgba(255, 255, 255, 0.08);
+  --ck-on-surface: #f5f1e6;
+  --ck-on-surface-2: #bdb49f;
+  --ck-on-surface-3: #8f8873;
+  --ck-line: rgba(255, 215, 94, 0.14);
+  --ck-line-strong: rgba(255, 224, 130, 0.3);
+  --ck-scrim: rgba(8, 6, 3, 0.56);
+  --ck-accent: var(--m-accent, #ffd75e);
+  --ck-accent-hover: #fff0b8;
+  --ck-accent-soft: rgba(255, 215, 94, 0.12);
+  --ck-accent-contrast: #221a02;
+  --ck-success: #3df0a5;
+  --ck-warning: #ffc857;
+  --ck-danger: #ff7a7a;
+  --ck-danger-soft: rgba(255, 122, 122, 0.14);
+  --ck-track: rgba(255, 255, 255, 0.1);
+  --ck-focus-ring: 0 0 0 2px rgba(255, 215, 94, 0.55);
+  --ck-shadow-e1: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --ck-shadow-e2: 0 8px 22px rgba(0, 0, 0, 0.4);
+  --ck-shadow-e3: 0 18px 48px rgba(0, 0, 0, 0.55);
 }
 </style>

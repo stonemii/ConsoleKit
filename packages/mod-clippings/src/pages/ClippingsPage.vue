@@ -1662,9 +1662,10 @@ const syncLabel = computed(() => {
 
 /* 设置弹窗 */
 .scrim {
+  animation: ck-fade 0.16s var(--ck-ease) both;
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.32);
+  background: var(--ck-scrim);
   display: flex;
   align-items: center;
   justify-content: center;

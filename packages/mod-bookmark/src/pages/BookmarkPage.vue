@@ -1363,7 +1363,7 @@ code {
   padding: 4px;
   border-radius: var(--ck-radius-m);
   border: 1px solid var(--ck-line-strong);
-  background: var(--ck-panel);
+  background: var(--ck-panel-solid, var(--ck-panel));
   box-shadow: var(--ck-shadow-e3, 0 12px 32px rgba(0, 0, 0, 0.18));
   display: flex;
   flex-direction: column;

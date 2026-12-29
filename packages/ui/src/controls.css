@@ -227,6 +227,30 @@ html {
 }
 
 /* ==========================================================================
+   原生下拉 / 表单控件主题对齐
+   下拉选项列表由系统绘制，不跟随 CSS 背景：不显式声明 color-scheme: dark，
+   暗色模块里会弹出白底黑字的系统菜单。option 背景/文字取当前模块令牌。
+   ========================================================================== */
+html[data-ck-shell] select,
+html[data-ck-shell] option,
+html[data-ck-shell] optgroup {
+  color-scheme: dark;
+}
+html[data-ck-shell] option,
+html[data-ck-shell] optgroup {
+  background: var(--ck-panel-solid, #1b1710);
+  color: var(--ck-on-surface);
+}
+html[data-ck-shell] select:disabled,
+html[data-ck-shell] option:disabled {
+  color: var(--ck-on-surface-3);
+}
+/* 原生勾选/滑块控件跟随模块强调色 */
+:where(input[type='checkbox'], input[type='radio'], input[type='range'], progress) {
+  accent-color: var(--ck-accent);
+}
+
+/* ==========================================================================
    共享动效库 —— 对齐 AppMgr 的交互手感（全局关键帧 + 浮层进入基类）
    只动 transform/opacity（GPU 合成、不触发重排），不改变任何布局尺寸。
    ========================================================================== */

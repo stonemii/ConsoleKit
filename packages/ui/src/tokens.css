@@ -15,6 +15,8 @@
   /* ---- 表面与文字：淡紫底 + 紫墨文字（AppMgr NEUTRAL.light） ---- */
   --ck-surface: #f3f0fb;
   --ck-panel: #ffffff;
+  /* 不透明面板：浮在内容之上的菜单/下拉/弹窗用，避免半透明让底下的文字透出来 */
+  --ck-panel-solid: #ffffff;
   /* 侧栏 / 列表底 / 空态区：半透明白，让柔光透上来（AppMgr surface-container-low） */
   --ck-panel-sunken: rgba(255, 255, 255, 0.55);
   --ck-panel-hover: rgba(255, 255, 255, 0.8);
@@ -93,6 +95,7 @@
   /* 暗色：表面靠明度分层（越"高"越亮），不用纯黑（AppMgr NEUTRAL.dark） */
   --ck-surface: #15131f;
   --ck-panel: #24202f;
+  --ck-panel-solid: #24202f;
   --ck-panel-sunken: rgba(255, 255, 255, 0.05);
   --ck-panel-hover: rgba(255, 255, 255, 0.09);
   --ck-panel-glass: rgba(255, 255, 255, 0.06);

@@ -129,6 +129,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .ck-modal-scrim {
+  animation: ck-fade 0.16s var(--ck-ease) both;
   position: fixed;
   inset: 0;
   z-index: 40;
@@ -136,10 +137,11 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: color-mix(in srgb, #000 42%, transparent);
+  background: var(--ck-scrim);
   backdrop-filter: blur(2px);
 }
 .ck-modal {
+  animation: ck-rise 0.22s var(--ck-ease-emph) both;
   width: 100%;
   max-width: 460px;
   max-height: calc(100vh - 64px);
@@ -148,7 +150,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--ck-line-strong);
   border-radius: var(--ck-radius-l);
   background: var(--ck-panel);
-  box-shadow: var(--ck-shadow-lg, 0 24px 64px rgba(0, 0, 0, 0.32));
+  box-shadow: var(--ck-shadow-e3);
   outline: none;
 }
 .ck-modal.wide {

@@ -85,7 +85,7 @@ defineExpose({ toggle })
   max-height: 520px;
   overflow: auto;
   border-radius: var(--ck-radius-xl);
-  background: var(--ck-panel);
+  background: var(--ck-panel-solid, var(--ck-panel));
   border: 1px solid var(--ck-line-strong);
   box-shadow: var(--ck-shadow-e3);
   padding: 20px;

@@ -62,6 +62,29 @@ const shellSkin = computed(() => skinOf(shellModule.value))
 const shellIcon = computed(() => iconPaths(shellModule.value === 'home' ? 'home' : shellModule.value))
 const paletteHint = computed(() => shortcut('palette'))
 
+/**
+ * 把壳主题同步到 <html>：
+ * 弹窗 / 右键菜单 / 下拉面板 / Toast 都 Teleport 到 body，拿不到 .app-root 的局部令牌，
+ * 只认 :root 的浅色默认值 —— 于是会出现「暗色模块里弹出白框、蓝色强调色」的割裂。
+ * 这里把 data-ck-shell、当前模块 id 与模块强调色写到根元素，由 tokens / App 全局样式兜底。
+ * 截图覆盖层等独立辅助窗口（isOverlay）不套主窗主题，跳过。
+ */
+function syncShellRoot() {
+  const html = document.documentElement
+  if (isOverlay.value) {
+    delete html.dataset.ckShell
+    delete html.dataset.module
+    html.style.removeProperty('--m-accent')
+    html.style.removeProperty('--m-accent-2')
+    return
+  }
+  html.dataset.ckShell = '1'
+  html.dataset.module = shellModule.value
+  html.style.setProperty('--m-accent', shellSkin.value.accent)
+  html.style.setProperty('--m-accent-2', shellSkin.value.accent2)
+}
+watch([shellSkin, isOverlay], syncShellRoot, { immediate: true })
+
 /** 各模块体量：模块页左栏统计用；失败/浏览器预览时保持旧值 */
 const statsMap = ref<Record<string, DomainStats>>({})
 let statsBusy = false
@@ -182,6 +205,11 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey, true)
+  const html = document.documentElement
+  delete html.dataset.ckShell
+  delete html.dataset.module
+  html.style.removeProperty('--m-accent')
+  html.style.removeProperty('--m-accent-2')
 })
 </script>
 
@@ -285,9 +313,11 @@ body {
   flex-direction: column;
   height: 100%;
   overflow: hidden;
+  color-scheme: dark;
   color: #f4f7ff;
   --ck-surface: #121821;
   --ck-panel: rgba(255, 255, 255, 0.07);
+  --ck-panel-solid: #141b28;
   --ck-panel-sunken: rgba(255, 255, 255, 0.045);
   --ck-panel-hover: rgba(255, 255, 255, 0.11);
   --ck-panel-glass: rgba(255, 255, 255, 0.07);
@@ -462,23 +492,42 @@ body {
   display: none;
 }
 
-/* 弹窗 / 确认框（Teleport 到 body，拿不到 .app-root 的局部令牌）同样走暗色 */
-.ck-modal-scrim,
-.ck-confirm-scrim {
+/* ==========================================================================
+ * 浮层令牌兜底：弹窗 / 确认框 / 右键菜单 / 下拉面板 / Toast 都 Teleport 到 body，
+ * 脱离 .app-root 的局部令牌。壳把 data-ck-shell + --m-accent 同步到 <html>（见 syncShellRoot），
+ * 这里给根元素补一套「深色不透明浮层 + 当前模块强调色」令牌，避免弹窗变浅色、强调色变蓝。
+ * 模块需要更贴脸的配色（如 MOD 的暖黑暗金）时，由模块在 html[data-module=...] 上覆盖。
+ * ========================================================================== */
+html[data-ck-shell] {
+  color-scheme: dark;
+  --ck-surface: #121821;
   --ck-panel: #141b28;
+  --ck-panel-solid: #141b28;
   --ck-panel-sunken: rgba(255, 255, 255, 0.055);
   --ck-panel-hover: rgba(255, 255, 255, 0.1);
+  --ck-panel-glass: rgba(255, 255, 255, 0.07);
+  --ck-glass: rgba(9, 13, 20, 0.24);
+  --ck-glass-strong: rgba(9, 13, 20, 0.42);
+  --ck-glass-line: rgba(255, 255, 255, 0.07);
   --ck-on-surface: #f2f6ff;
   --ck-on-surface-2: rgba(232, 240, 252, 0.8);
   --ck-on-surface-3: rgba(214, 224, 242, 0.56);
   --ck-line: rgba(255, 255, 255, 0.12);
   --ck-line-strong: rgba(255, 255, 255, 0.24);
-  --ck-accent: #9cc2ff;
-  --ck-accent-soft: rgba(156, 194, 255, 0.16);
+  --ck-scrim: rgba(3, 6, 12, 0.58);
+  --ck-track: rgba(255, 255, 255, 0.12);
+  --ck-accent: var(--m-accent, #a5c8ff);
+  --ck-accent-hover: color-mix(in srgb, var(--ck-accent) 82%, #fff);
+  --ck-accent-soft: color-mix(in srgb, var(--ck-accent) 18%, transparent);
   --ck-accent-contrast: #0c121c;
   --ck-success: #56e0a2;
   --ck-warning: #ffd166;
   --ck-danger: #ff7d95;
+  --ck-danger-soft: color-mix(in srgb, #ff7d95 16%, transparent);
+  --ck-shadow-e1: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --ck-shadow-e2: 0 8px 22px rgba(0, 0, 0, 0.26);
+  --ck-shadow-e3: 0 18px 48px rgba(0, 0, 0, 0.4);
+  --ck-focus-ring: 0 0 0 2px color-mix(in srgb, var(--m-accent, #a5c8ff) 58%, transparent);
 }
 .stub-page {
   padding: 40px 0;

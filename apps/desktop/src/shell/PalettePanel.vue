@@ -262,7 +262,7 @@ function isFirstOfGroup(rows: Row[], i: number): boolean {
   width: 640px;
   height: 512px;
   border-radius: var(--ck-radius-xl);
-  background: var(--ck-panel);
+  background: var(--ck-panel-solid, var(--ck-panel));
   border: 1px solid var(--ck-line-strong);
   box-shadow: var(--ck-shadow-e3);
   display: flex;
@@ -275,7 +275,7 @@ function isFirstOfGroup(rows: Row[], i: number): boolean {
   border: none;
   border-bottom: 1px solid var(--ck-line);
   outline: none;
-  background: var(--ck-panel);
+  background: transparent;
   color: var(--ck-on-surface);
   padding: 0 18px;
   font-size: 14px;
