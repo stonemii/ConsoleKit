@@ -35,6 +35,17 @@ pub enum DomainId {
 }
 
 impl DomainId {
+    pub const ALL: &'static [DomainId] = &[
+        DomainId::App,
+        DomainId::Skill,
+        DomainId::Command,
+        DomainId::Bookmark,
+        DomainId::Clippings,
+        DomainId::Mods,
+        DomainId::Screenshot,
+        DomainId::Notes,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             DomainId::App => "app",

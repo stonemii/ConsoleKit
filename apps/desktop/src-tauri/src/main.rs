@@ -204,6 +204,15 @@ fn build_registry(
     registry
 }
 
+/// 壳级 domain 字符串解析：与 DomainId::ALL 同源，新增域时不会漏掉调度入口。
+fn parse_domain(domain: &str) -> Result<DomainId, String> {
+    DomainId::ALL
+        .iter()
+        .find(|d| d.as_str() == domain)
+        .copied()
+        .ok_or_else(|| format!("unknown domain: {domain}"))
+}
+
 /// 统一调度入口（R4）：前端永远调这一个命令，壳按 domain + command 路由到对应模块。
 /// 模块命令不可能被别的命名空间触达——调度作用域被 registry 限定。
 ///
@@ -217,16 +226,7 @@ async fn domain_call(
     command: String,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let id = match domain.as_str() {
-        "app" => DomainId::App,
-        "skill" => DomainId::Skill,
-        "command" => DomainId::Command,
-        "bookmark" => DomainId::Bookmark,
-        "clippings" => DomainId::Clippings,
-        "mods" => DomainId::Mods,
-        "screenshot" => DomainId::Screenshot,
-        other => return Err(format!("unknown domain: {other}")),
-    };
+    let id = parse_domain(&domain)?;
     let db = state.db.clone();
     let registry = state.registry.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -242,16 +242,7 @@ async fn domain_call(
 #[tauri::command]
 fn domain_stats(state: tauri::State<AppState>, domain: String) -> Result<DomainStats, String> {
     let registry = state.registry.read();
-    let id = match domain.as_str() {
-        "app" => DomainId::App,
-        "skill" => DomainId::Skill,
-        "command" => DomainId::Command,
-        "bookmark" => DomainId::Bookmark,
-        "clippings" => DomainId::Clippings,
-        "mods" => DomainId::Mods,
-        "screenshot" => DomainId::Screenshot,
-        other => return Err(format!("unknown domain: {other}")),
-    };
+    let id = parse_domain(&domain)?;
     let found = registry
         .ids()
         .into_iter()
@@ -1441,4 +1432,18 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running consolekit");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_domain_covers_all_domain_ids() {
+        for id in DomainId::ALL {
+            assert_eq!(parse_domain(id.as_str()).ok(), Some(*id));
+        }
+        assert_eq!(parse_domain("notes").ok(), Some(DomainId::Notes));
+        assert!(parse_domain("bogus").is_err());
+    }
 }
