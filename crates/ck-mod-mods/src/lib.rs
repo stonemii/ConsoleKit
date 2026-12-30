@@ -259,6 +259,12 @@ const MIGRATIONS: &[(i64, &str)] = &[(
          CREATE INDEX IF NOT EXISTS idx_mods_category_parent ON mods_category(game_id, parent_id);
          CREATE INDEX IF NOT EXISTS idx_mods_item_divider ON mods_item(game_id, kind, category_id);",
     ),
+    (
+        19,
+        // MOD 别名：列表里显示别名（方便按自己的叫法整理），详情仍保留原名称；
+        // 不参与冲突顺位/依赖匹配，只改展示。
+        "ALTER TABLE mods_item ADD COLUMN alias TEXT NOT NULL DEFAULT '';",
+    ),
 ];
 
 /// 标准 base64 编码（封面只有一张，够用，不为此引依赖）
@@ -1602,18 +1608,26 @@ impl ModsHandle {
                 .prepare(
                     "SELECT id, name, version, author, source_url, notes, enabled, sort_order,
                             category_id, empty, install_kind, file_count, bytes, created_at, staging_dir, kind,
-                            nexus_game, nexus_mod_id
+                            nexus_game, nexus_mod_id, alias
                      FROM mods_item WHERE game_id=?1 ORDER BY sort_order, name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let rows = stmt
                 .query_map([gid], |r| {
+                    let source_url = r.get::<_, String>(4)?;
+                    let nx = nexus_source_of(
+                        &r.get::<_, String>(16)?,
+                        r.get::<_, Option<i64>>(17)?,
+                        &source_url,
+                        gid,
+                    );
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "name": r.get::<_, String>(1)?,
+                        "alias": r.get::<_, String>(18)?,
                         "version": r.get::<_, String>(2)?,
                         "author": r.get::<_, String>(3)?,
-                        "sourceUrl": r.get::<_, String>(4)?,
+                        "sourceUrl": source_url,
                         "notes": r.get::<_, String>(5)?,
                         "enabled": r.get::<_, i64>(6)? == 1,
                         "sortOrder": r.get::<_, i64>(7)?,
@@ -1628,13 +1642,10 @@ impl ModsHandle {
                         // 'mod' | 'divider'（列表分割线，name 即标题）
                         "kind": r.get::<_, String>(15)?,
                         // 是否有 N 网来源（nexus_game/nexus_mod_id 或 source_url 可解析）
-                        "nexusSource": nexus_source_of(
-                            &r.get::<_, String>(16)?,
-                            r.get::<_, Option<i64>>(17)?,
-                            &r.get::<_, String>(4)?,
-                            gid,
-                        )
-                        .is_some(),
+                        "nexusSource": nx.is_some(),
+                        // 解析后的 N 网游戏与 MOD id：详情页跳转 N 网下载页要用
+                        "nexusGame": nx.as_ref().map(|(g, _)| g.clone()).unwrap_or_default(),
+                        "nexusModId": nx.as_ref().map(|(_, id)| *id),
                         // 覆盖/被覆盖：来自部署计划（同一路径上的候选数）
                         "overwrites": 0,
                         "overwrittenBy": 0,
@@ -1963,6 +1974,11 @@ impl ModsHandle {
                 vals.push(v);
                 assign.push(format!("{col}=?{}", vals.len()));
             }
+        }
+        // 别名：只影响列表显示（空串 = 取消别名，列表回到原名）
+        if let Some(alias) = opt_str(args, "alias") {
+            vals.push(alias.trim().to_string());
+            assign.push(format!("alias=?{}", vals.len()));
         }
         if assign.is_empty() {
             return Ok(json!({ "ok": true, "updated": 0 }));
@@ -6802,6 +6818,27 @@ mod tests {
         // 名字不许改成空
         let err = call(&db, &reg, "mod_update", json!({ "id": id, "name": "   " })).unwrap_err();
         assert!(err.to_string().contains("名字"));
+
+        // 别名：列表里带回，清空后回到原名（原名始终不动）
+        call(&db, &reg, "mod_update", json!({ "id": id, "alias": "  我的叫法  " })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let row = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(row["name"], "新名");
+        assert_eq!(row["alias"], "我的叫法");
+        call(&db, &reg, "mod_update", json!({ "id": id, "alias": "" })).unwrap();
+        let list = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let row = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(row["alias"], "");
 
         let _ = std::fs::remove_dir_all(&base);
     }

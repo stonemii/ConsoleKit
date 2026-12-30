@@ -41,6 +41,8 @@ export interface DownloadRow {
 export interface ModRow {
   id: string
   name: string
+  /** 别名：列表显示用（留空 = 显示原名）；不参与冲突/依赖匹配 */
+  alias?: string
   version: string
   author: string
   sourceUrl: string
@@ -74,6 +76,9 @@ export interface ModRow {
   requires?: string[]
   /** 是否有 N 网来源（用于展示「从 N 网获取依赖」） */
   nexusSource?: boolean
+  /** 解析后的 N 网游戏 slug 与 MOD id（详情页跳 N 网下载页） */
+  nexusGame?: string
+  nexusModId?: number | null
 }
 
 export interface OverrideRow {
@@ -539,6 +544,7 @@ export const useModsStore = defineStore('mods', {
       id: string,
       patch: {
         name?: string
+        alias?: string
         categoryId?: string
         version?: string
         author?: string

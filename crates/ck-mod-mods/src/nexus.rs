@@ -347,6 +347,8 @@ fn archive_ext_from_magic(head: &[u8]) -> Option<&'static str> {
         Some("zip")
     } else if head.starts_with(b"7z\xBC\xAF\x27\x1C") {
         Some("7z")
+    } else if head.starts_with(b"Rar!\x1A\x07") {
+        Some("rar")
     } else {
         None
     }
@@ -743,9 +745,11 @@ pub fn download_with_progress(
     // 安装流程按魔数识别格式，但文件名补上真实后缀后：前端预检、资源管理器、baseName 都才认。
     if let Some(ext) = archive_ext_from_magic(&head) {
         let lower = safe_name.to_lowercase();
-        if !(lower.ends_with(".zip") || lower.ends_with(".7z")) {
-            let base = if lower.ends_with(".rar") {
+        if !lower.ends_with(&format!(".{ext}")) {
+            let base = if lower.ends_with(".rar") || lower.ends_with(".zip") {
                 &safe_name[..safe_name.len() - 4]
+            } else if lower.ends_with(".7z") {
+                &safe_name[..safe_name.len() - 3]
             } else {
                 safe_name.as_str()
             };

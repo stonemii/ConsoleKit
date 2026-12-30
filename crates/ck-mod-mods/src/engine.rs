@@ -210,6 +210,8 @@ pub fn extract_zip(
 pub enum ArchiveKind {
     Zip,
     SevenZ,
+    /// RAR：专有格式，交给系统里的 7-Zip / UnRAR / tar（libarchive）解
+    Rar,
 }
 
 pub fn detect_kind(path: &Path) -> Result<ArchiveKind, KernelError> {
@@ -224,6 +226,10 @@ pub fn detect_kind(path: &Path) -> Result<ArchiveKind, KernelError> {
     if h.starts_with(b"PK\x03\x04") || h.starts_with(b"PK\x05\x06") {
         return Ok(ArchiveKind::Zip);
     }
+    // RAR4: Rar!\x1A\x07\x00；RAR5: Rar!\x1A\x07\x01\x00
+    if h.starts_with(b"Rar!\x1A\x07") {
+        return Ok(ArchiveKind::Rar);
+    }
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -231,11 +237,9 @@ pub fn detect_kind(path: &Path) -> Result<ArchiveKind, KernelError> {
     match ext.as_str() {
         "7z" => Ok(ArchiveKind::SevenZ),
         "zip" => Ok(ArchiveKind::Zip),
-        "rar" => Err(KernelError::Module(
-            "rar 暂不支持：请解压后重新打包为 zip 或 7z".into(),
-        )),
+        "rar" => Ok(ArchiveKind::Rar),
         other => Err(KernelError::Module(format!(
-            "不认识的压缩格式（.{other}）：请用 zip 或 7z"
+            "不认识的压缩格式（.{other}）：请用 zip / 7z / rar"
         ))),
     }
 }
@@ -257,7 +261,7 @@ fn sevenz_entries(path: &Path) -> Result<Vec<(String, u64)>, KernelError> {
     Ok(out)
 }
 
-/// 统一的"看一眼"入口：zip / 7z 都走这里
+/// 统一的"看一眼"入口：zip / 7z / rar 都走这里
 pub fn inspect_archive(
     path: &Path,
     roots: &[&str],
@@ -279,6 +283,7 @@ pub fn inspect_archive(
                 .collect();
             Ok((files, wrapper))
         }
+        ArchiveKind::Rar => inspect_rar(path, roots),
     }
 }
 
@@ -292,7 +297,391 @@ pub fn extract_archive(
     match detect_kind(path)? {
         ArchiveKind::Zip => extract_zip(path, dest, wrapper, on_progress),
         ArchiveKind::SevenZ => extract_sevenz(path, dest, wrapper, on_progress),
+        ArchiveKind::Rar => extract_rar(path, dest, wrapper, on_progress),
     }
+}
+
+// ---------------------------------------------------------------------------
+// RAR：没有纯 Rust 的开源解压实现，统一走系统工具（7-Zip / UnRAR / tar）
+// Windows 10+ 与 macOS 自带的 tar 都是 libarchive（bsdtar），能直接读 rar/rar5。
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum RarTool {
+    SevenZip(String),
+    Unrar(String),
+    Tar(String),
+}
+
+#[cfg(windows)]
+fn rar_command(program: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new(program);
+    // GUI 应用调用外部工具时不要弹出控制台黑窗
+    c.creation_flags(0x0800_0000);
+    c
+}
+#[cfg(not(windows))]
+fn rar_command(program: &str) -> std::process::Command {
+    std::process::Command::new(program)
+}
+
+fn rar_tools() -> Vec<RarTool> {
+    let mut v = Vec::new();
+    #[cfg(windows)]
+    {
+        for env in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(pf) = std::env::var(env) {
+                v.push(RarTool::SevenZip(format!("{pf}\\7-Zip\\7z.exe")));
+                v.push(RarTool::Unrar(format!("{pf}\\WinRAR\\UnRAR.exe")));
+            }
+        }
+        for exe in ["7z.exe", "7za.exe", "7zz.exe"] {
+            v.push(RarTool::SevenZip(exe.into()));
+        }
+        v.push(RarTool::Unrar("unrar.exe".into()));
+        // ⚠ 必须用 System32 的 bsdtar（libarchive，能读 rar/rar5）：
+        // PATH 里如果装了 Git，裸 `tar` 会先命中 GNU tar（不支持 rar）
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        v.push(RarTool::Tar(format!("{sys_root}\\System32\\tar.exe")));
+        v.push(RarTool::Tar("tar.exe".into()));
+    }
+    #[cfg(not(windows))]
+    {
+        for exe in ["7z", "7zz", "7za"] {
+            v.push(RarTool::SevenZip(exe.into()));
+        }
+        v.push(RarTool::Unrar("unrar".into()));
+        // macOS 的 /usr/bin/tar 是 bsdtar（libarchive），能读 rar
+        v.push(RarTool::Tar("/usr/bin/tar".into()));
+        v.push(RarTool::Tar("tar".into()));
+    }
+    v
+}
+
+fn run_rar_tool(program: &str, args: &[String]) -> Result<String, KernelError> {
+    let out = rar_command(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| KernelError::Module(format!("{program}: {e}")))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg: String = if err.is_empty() {
+            format!("退出码 {}", out.status.code().unwrap_or(-1))
+        } else {
+            err.chars().take(300).collect()
+        };
+        Err(KernelError::Module(format!("{program} 失败：{msg}")))
+    }
+}
+
+/// 从 `7z l -slt` 输出里解析条目（路径 + 大小，跳过目录）
+fn parse_7z_slt(out: &str) -> Vec<(String, u64)> {
+    let mut entries = Vec::new();
+    let mut in_entries = false;
+    let mut path: Option<String> = None;
+    let mut size = 0u64;
+    let mut dir = false;
+    for raw in out.lines() {
+        let line = raw.trim_end_matches('\r');
+        let t = line.trim();
+        if !in_entries {
+            if t.starts_with("----------") {
+                in_entries = true;
+            }
+            continue;
+        }
+        if t.is_empty() {
+            if let Some(p) = path.take() {
+                if !p.is_empty() && !dir {
+                    entries.push((p, size));
+                }
+            }
+            size = 0;
+            dir = false;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Path = ") {
+            path = Some(rest.to_string());
+        } else if let Some(rest) = t.strip_prefix("Size = ") {
+            size = rest.trim().parse::<u64>().unwrap_or(0);
+        } else if t == "Folder = +" {
+            dir = true;
+        } else if let Some(rest) = t.strip_prefix("Attributes = ") {
+            if rest.trim_start().starts_with('D') {
+                dir = true;
+            }
+        }
+    }
+    if let Some(p) = path {
+        if !p.is_empty() && !dir {
+            entries.push((p, size));
+        }
+    }
+    entries
+}
+
+fn rar_list_with(tool: &RarTool, path: &Path) -> Result<Vec<(String, u64)>, KernelError> {
+    let p = path.to_string_lossy().to_string();
+    match tool {
+        RarTool::SevenZip(exe) => {
+            let out = run_rar_tool(
+                exe,
+                &["l".into(), "-slt".into(), "-p-".into(), p],
+            )?;
+            Ok(parse_7z_slt(&out))
+        }
+        RarTool::Unrar(exe) => {
+            let out = run_rar_tool(exe, &["lb".into(), "-p-".into(), p])?;
+            Ok(out
+                .lines()
+                .map(|l| l.trim_end_matches('\r').to_string())
+                .filter(|l| !l.trim().is_empty() && !l.ends_with('/') && !l.ends_with('\\'))
+                .map(|l| (l, 0))
+                .collect())
+        }
+        RarTool::Tar(exe) => {
+            let out = run_rar_tool(exe, &["-tf".into(), p])?;
+            Ok(out
+                .lines()
+                .map(|l| l.trim_end_matches('\r').to_string())
+                .filter(|l| !l.trim().is_empty() && !l.ends_with('/'))
+                .map(|l| (l, 0))
+                .collect())
+        }
+    }
+}
+
+fn rar_list(path: &Path) -> Result<Vec<(String, u64)>, KernelError> {
+    let mut last = String::new();
+    for tool in rar_tools() {
+        match rar_list_with(&tool, path) {
+            Ok(v) => return Ok(v),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(KernelError::Module(format!(
+        "读取 rar 失败：系统里没有可用的解压工具（需要 7-Zip、WinRAR/UnRAR 或系统自带的 tar）。{last}"
+    )))
+}
+
+fn inspect_rar(
+    path: &Path,
+    roots: &[&str],
+) -> Result<(Vec<PlannedFile>, Option<String>), KernelError> {
+    let entries = rar_list(path)?;
+    let mut names = Vec::new();
+    let mut sizes = Vec::new();
+    for (raw, sz) in entries {
+        if let Some(rel) = sanitize_rel(&raw) {
+            names.push(rel);
+            sizes.push(sz);
+        }
+    }
+    let (stripped, wrapper) = strip_wrapper(&names, roots);
+    let size_map: HashMap<&str, u64> = names
+        .iter()
+        .zip(sizes.iter())
+        .map(|(n, s)| (n.as_str(), *s))
+        .collect();
+    let files = stripped
+        .into_iter()
+        .map(|rel| PlannedFile {
+            size: *size_map.get(rel.as_str()).unwrap_or(&0),
+            rel,
+            hash: String::new(),
+        })
+        .collect();
+    Ok((files, wrapper))
+}
+
+fn rar_extract_with(tool: &RarTool, path: &Path, dest: &Path) -> Result<(), KernelError> {
+    std::fs::create_dir_all(dest)
+        .map_err(|e| KernelError::Module(format!("创建 staging 失败：{e}")))?;
+    let p = path.to_string_lossy().to_string();
+    let d = dest.to_string_lossy().to_string();
+    match tool {
+        RarTool::SevenZip(exe) => {
+            // -o 与目录必须连在一起
+            run_rar_tool(
+                exe,
+                &[
+                    "x".into(),
+                    "-y".into(),
+                    "-p-".into(),
+                    format!("-o{d}"),
+                    p,
+                ],
+            )?;
+        }
+        RarTool::Unrar(exe) => {
+            let target = if d.ends_with(std::path::MAIN_SEPARATOR) {
+                d
+            } else {
+                format!("{d}{}", std::path::MAIN_SEPARATOR)
+            };
+            run_rar_tool(
+                exe,
+                &["x".into(), "-o+".into(), "-p-".into(), "-y".into(), p, target],
+            )?;
+        }
+        RarTool::Tar(exe) => {
+            run_rar_tool(exe, &["-xf".into(), p, "-C".into(), d])?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_rel_files(base: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), KernelError> {
+    let rd = std::fs::read_dir(dir)
+        .map_err(|e| KernelError::Module(format!("读取解压目录失败：{e}")))?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_rel_files(base, &p, out)?;
+        } else if ft.is_file() {
+            if let Ok(rel) = p.strip_prefix(base) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if sanitize_rel(&s).is_some() {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 扫描外部工具刚解压出来的文件，算指纹并按 wrapper 上移一层。
+fn collect_extracted(
+    dest: &Path,
+    wrapper: Option<&str>,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<PlannedFile>, KernelError> {
+    let (base, wrapped) = match wrapper {
+        Some(w) => {
+            let b = dest.join(w);
+            if b.is_dir() {
+                (b, true)
+            } else {
+                // 顶层目录名大小写可能和列表里不同
+                let low = w.to_lowercase();
+                let found = std::fs::read_dir(dest).ok().and_then(|rd| {
+                    rd.flatten()
+                        .find(|e| {
+                            e.path().is_dir()
+                                && e.file_name().to_string_lossy().to_lowercase() == low
+                        })
+                        .map(|e| e.path())
+                });
+                match found {
+                    Some(p) => (p, true),
+                    None => {
+                        // 列表里的顶层目录名可能因编码/大小写对不上；若解压结果只有一个顶层目录且根下没有文件，
+                        // 就把它当作 wrapper 剥掉，避免把壳目录一起装进 MOD 库
+                        let mut dirs: Vec<PathBuf> = Vec::new();
+                        let mut root_files = false;
+                        if let Ok(rd) = std::fs::read_dir(dest) {
+                            for e in rd.flatten() {
+                                if e.path().is_dir() {
+                                    dirs.push(e.path());
+                                } else {
+                                    root_files = true;
+                                }
+                            }
+                        }
+                        if dirs.len() == 1 && !root_files {
+                            (dirs.remove(0), true)
+                        } else {
+                            (dest.to_path_buf(), false)
+                        }
+                    }
+                }
+            }
+        }
+        None => (dest.to_path_buf(), false),
+    };
+
+    let mut rels = Vec::new();
+    collect_rel_files(&base, &base, &mut rels)?;
+    rels.sort();
+    let total = rels.len();
+    on_progress(0, total);
+
+    let mut out = Vec::with_capacity(total);
+    let mut done = 0usize;
+    for rel in rels {
+        let src = base.join(&rel);
+        let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        let hash = format!(
+            "{:016x}",
+            fnv_file(&src).map_err(|e| KernelError::Module(format!("读取解压文件失败：{e}")))?
+        );
+        if wrapped {
+            let target = dest.join(&rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| KernelError::Module(format!("创建目录失败：{e}")))?;
+            }
+            if src != target && std::fs::rename(&src, &target).is_err() {
+                std::fs::copy(&src, &target)
+                    .map_err(|e| KernelError::Module(format!("移动解压文件失败：{e}")))?;
+                let _ = std::fs::remove_file(&src);
+            }
+        }
+        out.push(PlannedFile { rel, size, hash });
+        done += 1;
+        on_progress(done, total.max(done));
+    }
+
+    if wrapped {
+        let _ = std::fs::remove_dir_all(&base);
+        // 清掉 wrapper 残留的空目录 / 空顶层目录
+        if let Ok(rd) = std::fs::read_dir(dest) {
+            for e in rd.flatten() {
+                if e.path().is_dir() {
+                    let _ = std::fs::remove_dir(e.path());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn extract_rar(
+    path: &Path,
+    dest: &Path,
+    wrapper: Option<&str>,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<PlannedFile>, KernelError> {
+    let mut last = String::new();
+    let mut ok = false;
+    for tool in rar_tools() {
+        let _ = std::fs::remove_dir_all(dest);
+        match rar_extract_with(&tool, path, dest) {
+            Ok(()) => {
+                ok = true;
+                break;
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    if !ok {
+        return Err(KernelError::Module(format!(
+            "解压 rar 失败：系统里没有可用的解压工具（需要 7-Zip、WinRAR/UnRAR 或系统自带的 tar）。{last}"
+        )));
+    }
+    let files = collect_extracted(dest, wrapper, on_progress)?;
+    if files.is_empty() {
+        let _ = std::fs::remove_dir_all(dest);
+        return Err(KernelError::Module("rar 里没有可解压的文件".into()));
+    }
+    Ok(files)
 }
 
 fn extract_sevenz(
@@ -397,21 +786,65 @@ impl Plan {
             if cands.len() < 2 {
                 continue;
             }
-            for (i, c) in cands.iter().enumerate() {
-                let e = out.entry(c.mod_id.clone()).or_insert((0, 0));
-                if i > 0 {
-                    e.0 += 1; // 它覆盖了别人
-                }
-                if i > 0 {
-                    // 被覆盖：胜者之外的都是被覆盖
-                    let _ = &c.mod_name;
-                }
+            // 胜者（第 0 个）才是覆盖方：每个同路径冲突算覆盖 1 个文件
+            //（之前把所有 i>0 的候选也当成覆盖方，导致被覆盖的 MOD 同时显示「覆盖」和「被覆盖」）
+            if let Some(win) = cands.first() {
+                out.entry(win.mod_id.clone()).or_insert((0, 0)).0 += 1;
             }
-            // 除胜者外都算"被覆盖"
+            // 其余候选的这个文件被胜者覆盖
             for c in cands.iter().skip(1) {
                 out.entry(c.mod_id.clone()).or_insert((0, 0)).1 += 1;
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(mod_id: &str, order: i64) -> Candidate {
+        Candidate {
+            mod_id: mod_id.into(),
+            mod_name: mod_id.into(),
+            order,
+            src: PathBuf::new(),
+            size: 0,
+            hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn mod_counts_marks_only_winner_as_covering() {
+        let mut targets: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
+        targets.insert(
+            "a.txt".into(),
+            vec![cand("win", 0), cand("lose1", 1), cand("lose2", 2)],
+        );
+        targets.insert("b.txt".into(), vec![cand("win", 0), cand("lose1", 1)]);
+        targets.insert("c.txt".into(), vec![cand("solo", 0)]);
+        let plan = Plan { targets };
+        let counts = plan.mod_counts();
+        assert_eq!(counts.get("win"), Some(&(2, 0)), "胜者只记覆盖，不被记成被覆盖");
+        assert_eq!(counts.get("lose1"), Some(&(0, 2)), "败者只记被覆盖");
+        assert_eq!(counts.get("lose2"), Some(&(0, 1)));
+        assert!(!counts.contains_key("solo"), "无冲突的 MOD 不记覆盖/被覆盖");
+    }
+
+    #[test]
+    fn detect_kind_reads_rar_magic_and_extension() {
+        let dir = std::env::temp_dir().join(format!("ck-rar-kind-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rar4 = dir.join("a.bin");
+        std::fs::write(&rar4, b"Rar!\x1A\x07\x00rest").unwrap();
+        assert_eq!(detect_kind(&rar4).unwrap(), ArchiveKind::Rar);
+        let rar5 = dir.join("b.bin");
+        std::fs::write(&rar5, b"Rar!\x1A\x07\x01\x00rest").unwrap();
+        assert_eq!(detect_kind(&rar5).unwrap(), ArchiveKind::Rar);
+        let by_ext = dir.join("c.rar");
+        std::fs::write(&by_ext, b"not really a rar").unwrap();
+        assert_eq!(detect_kind(&by_ext).unwrap(), ArchiveKind::Rar);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

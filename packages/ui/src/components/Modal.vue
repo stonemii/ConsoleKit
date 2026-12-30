@@ -19,6 +19,8 @@ const props = withDefaults(
     title?: string
     /** 宽档（表格、列表类内容）；窄档适合表单与确认 */
     wide?: boolean
+    /** 超宽档（依赖/冲突对比、双栏对照这类需要大画面的内容） */
+    xl?: boolean
     /** 点遮罩是否关闭（默认 true）。破坏性操作可置 false 防误触 */
     dismissable?: boolean
     /** 标题右侧的小字说明 */
@@ -103,7 +105,7 @@ onBeforeUnmount(() => {
       <div
         ref="box"
         class="ck-modal"
-        :class="{ wide }"
+        :class="{ wide, xl }"
         role="dialog"
         aria-modal="true"
         :aria-label="title ?? ''"
@@ -155,6 +157,13 @@ onBeforeUnmount(() => {
 }
 .ck-modal.wide {
   max-width: 640px;
+}
+.ck-modal.xl {
+  max-width: min(1180px, calc(100vw - 48px));
+}
+.ck-modal.xl .ck-modal-body {
+  min-height: 56vh;
+  padding: 8px 20px 16px;
 }
 .ck-modal-head {
   display: flex;

@@ -334,7 +334,7 @@ const nexusByPath = new Map<string, { game: string; modId: number; fileId: numbe
 
 /** 元数据编辑 */
 const editOpen = ref(false)
-const editForm = ref({ name: '', version: '', author: '', sourceUrl: '', notes: '' })
+const editForm = ref({ name: '', alias: '', version: '', author: '', sourceUrl: '', notes: '' })
 /** 磁盘重扫结果 */
 const scanOpen = ref(false)
 const scanBusy = ref(false)
@@ -452,13 +452,6 @@ const conflictInSel = computed(() =>
   tree.value.filter((f) => conflictedRels.value.has(f.rel)).length
 )
 
-/** 冲突面板展示的条目：从某行点进来时只看相关的 */
-const confPathItems = computed(() => {
-  const all = conflicts.value?.pathLevel.items ?? []
-  if (!confFocusMod.value) return all
-  return all.filter((c) => c.chain.some((m) => m.modId === confFocusMod.value))
-})
-
 /** 关系视图：依赖 / 冲突两个页签 + 直观汇总 */
 type RelTab = 'deps' | 'conflicts'
 const relTab = ref<RelTab>('deps')
@@ -558,6 +551,88 @@ const confPairs = computed<ConfPair[]>(() => {
   return Array.from(map.values()).sort((a, b) => b.count - a.count)
 })
 
+/** 冲突面板展示的覆盖对：从某行点进来时只看与它相关的 */
+const confShownPairs = computed(() => {
+  if (!confFocusMod.value) return confPairs.value
+  return confPairs.value.filter(
+    (p) => p.winnerId === confFocusMod.value || p.loserId === confFocusMod.value
+  )
+})
+
+/** 选定一对 MOD（A 胜出 / B 被覆盖）时，两边同路径冲突的文件集合 */
+const cmpConflictRels = computed(() => {
+  const a = cmpA.value?.id ?? ''
+  const b = cmpB.value?.id ?? ''
+  const set = new Set<string>()
+  if (!a || !b) return set
+  for (const c of conflicts.value?.pathLevel.items ?? []) {
+    const ia = c.chain.findIndex((m) => m.modId === a)
+    if (ia < 0) continue
+    const ib = c.chain.findIndex((m) => m.modId === b)
+    // A 排在 B 前面 = A 覆盖 B
+    if (ib >= 0 && ia < ib) set.add(c.rel)
+  }
+  return set
+})
+
+interface CmpRow {
+  rel: string
+  hasA: boolean
+  hasB: boolean
+  conflict: boolean
+  sizeA: number
+  sizeB: number
+}
+
+/** 冲突对比表：左右两列按同一个文件对齐，冲突文件排前面 */
+const cmpRows = computed<CmpRow[]>(() => {
+  const ma = new Map(cmpFilesA.value.map((f) => [f.rel, f.size]))
+  const mb = new Map(cmpFilesB.value.map((f) => [f.rel, f.size]))
+  const rels = new Set<string>([...ma.keys(), ...mb.keys()])
+  const rows: CmpRow[] = Array.from(rels).map((rel) => ({
+    rel,
+    hasA: ma.has(rel),
+    hasB: mb.has(rel),
+    conflict: cmpConflictRels.value.has(rel),
+    sizeA: ma.get(rel) ?? 0,
+    sizeB: mb.get(rel) ?? 0,
+  }))
+  rows.sort(
+    (x, y) => Number(y.conflict) - Number(x.conflict) || x.rel.localeCompare(y.rel)
+  )
+  return cmpOnlyConf.value ? rows.filter((r) => r.conflict) : rows
+})
+
+/** 打开冲突对比：左 MOD A（胜出） / 右 MOD B（被覆盖） */
+async function openConflictCompare(p: ConfPair) {
+  const toSide = (id: string, fallback: string) => {
+    const hit = store.items.find((m) => m.id === id)
+    return hit
+      ? { id: hit.id, name: hit.name, alias: hit.alias ?? '' }
+      : { id, name: fallback, alias: '' }
+  }
+  cmpA.value = toSide(p.winnerId, p.winner)
+  cmpB.value = toSide(p.loserId, p.loser)
+  cmpOnlyConf.value = true
+  cmpError.value = ''
+  cmpFilesA.value = []
+  cmpFilesB.value = []
+  cmpLoading.value = true
+  cmpOpen.value = true
+  try {
+    const [fa, fb] = await Promise.all([
+      store.fileTree(p.winnerId),
+      store.fileTree(p.loserId),
+    ])
+    cmpFilesA.value = fa
+    cmpFilesB.value = fb
+  } catch (e) {
+    cmpError.value = String((e as { message?: string })?.message ?? e)
+  } finally {
+    cmpLoading.value = false
+  }
+}
+
 interface RelMod {
   modId: string
   name: string
@@ -620,6 +695,29 @@ const deployIssue = ref('')
 const drift = ref<DriftResult | null>(null)
 const conflicts = ref<Conflicts | null>(null)
 const conflictsOpen = ref(false)
+/** 冲突对比弹窗：左 MOD A（胜出） / 右 MOD B（被覆盖） */
+const cmpOpen = ref(false)
+const cmpLoading = ref(false)
+const cmpError = ref('')
+/** 只看冲突文件（默认开：只列两边同路径冲突的文件） */
+const cmpOnlyConf = ref(true)
+const cmpA = ref<{ id: string; name: string; alias?: string } | null>(null)
+const cmpB = ref<{ id: string; name: string; alias?: string } | null>(null)
+const cmpFilesA = ref<Array<{ rel: string; size: number }>>([])
+const cmpFilesB = ref<Array<{ rel: string; size: number }>>([])
+
+/** 列表/详情里统一使用的展示名：有别名就用别名，否则原名 */
+function shownName(it: { alias?: string; name: string }): string {
+  const a = (it?.alias ?? '').trim()
+  return a || (it?.name ?? '')
+}
+
+/** 冲突对比里两边的显示名 */
+function sideLabel(side: { name: string; alias?: string } | null): string {
+  if (!side) return ''
+  const a = (side.alias ?? '').trim()
+  return a || side.name
+}
 const centerOpen = ref(false)
 const loadOrder = ref<LoadOrder | null>(null)
 const frameworks = ref<{ game: string; items: FrameworkItem[]; warnings: string[]; notes: string } | null>(
@@ -689,6 +787,16 @@ const ovMod = ref<ModRow | null>(null)
 const ovRows = ref<OverrideRow[]>([])
 const ovPicked = ref<string[]>([])
 const ovSaving = ref(false)
+/** 覆盖选项：只看有同路径冲突的 MOD */
+const ovOnlyConflicts = ref(false)
+const ovConflictCount = computed(() => ovRows.value.filter((r) => r.sharedFiles > 0).length)
+const ovShown = computed(() => {
+  if (!ovOnlyConflicts.value) return ovRows.value
+  // 已勾选的规则即使暂时没有同路径冲突也保留，避免保存时被「看不见」地清掉
+  return ovRows.value.filter(
+    (r) => r.sharedFiles > 0 || ovPicked.value.includes(r.id) || r.coversMe
+  )
+})
 
 const selected = computed<ModRow | null>(
   () => store.items.find((it) => it.id === selectedId.value) ?? null
@@ -736,13 +844,15 @@ const filtered = computed(() => {
       (it) =>
         it.kind === 'mod' &&
         (it.name.toLowerCase().includes(kw) ||
+          (it.alias ?? '').toLowerCase().includes(kw) ||
           it.author.toLowerCase().includes(kw) ||
           it.notes.toLowerCase().includes(kw))
     )
   }
   if (hideDividers) list = onlyMods(list)
   // 视图排序：只影响"看到什么顺序"；默认直接用后端按 sortOrder 排好的列表
-  const byName = (a: ModRow, b: ModRow) => a.name.localeCompare(b.name, 'zh-Hans-CN')
+  const byName = (a: ModRow, b: ModRow) =>
+    shownName(a).localeCompare(shownName(b), 'zh-Hans-CN')
   const byTime = (a: ModRow, b: ModRow) => a.createdAt - b.createdAt
   switch (sortMode.value) {
     case 'name':
@@ -1479,6 +1589,25 @@ function hasNexusSource(it: ModRow | null): boolean {
   return !!it.nexusSource || /nexusmods\.com\//i.test(it.sourceUrl ?? '')
 }
 
+/** N 网 MOD 下载页地址（有解析出的 game + modId 就用它，否则从来源链接兜底解析） */
+function nexusModPageOf(it: ModRow | null): string {
+  if (!it) return ''
+  const g = (it.nexusGame ?? '').trim()
+  const id = Number(it.nexusModId ?? 0)
+  if (g && id > 0) return `https://www.nexusmods.com/${g}/mods/${id}?tab=files`
+  const m = /nexusmods\.com\/(?:games\/)?([^/?#]+)\/mods\/(\d+)/i.exec(it.sourceUrl ?? '')
+  if (m) return `https://www.nexusmods.com/${m[1]}/mods/${m[2]}?tab=files`
+  return ''
+}
+
+/** 右键菜单：在浏览器打开 N 网 MOD 下载页 */
+function ctxOpenNexusPage() {
+  const m = ctx.value?.mod
+  const url = nexusModPageOf(m ?? null)
+  closeCtx()
+  if (url) openUrl(url)
+}
+
 /** —— 从 N 网拉取依赖列表 —— */
 async function openNexusReq(it?: ModRow | null) {
   const target = it ?? selected.value
@@ -1616,6 +1745,7 @@ async function openOverride(it: ModRow) {
   ovOpen.value = true
   ovRows.value = []
   ovPicked.value = []
+  ovOnlyConflicts.value = false
   try {
     const rows = await store.overrideList(it.id)
     ovRows.value = rows
@@ -1812,7 +1942,7 @@ async function remove(it: ModRow | null) {
 async function pickZips() {
   // 安装只是解压进 MOD 库，不要求先配置游戏目录（部署才需要）
   try {
-    const paths = await shellPickFiles('MOD 压缩包（可多选）', 'zip,7z')
+    const paths = await shellPickFiles('MOD 压缩包（可多选）', 'zip,7z,rar')
     if (!paths?.length) return
     await addPaths(paths)
   } catch (e) {
@@ -2060,19 +2190,6 @@ async function bulkApplyGroup() {
   }
 }
 
-/**
- * 从冲突面板跳到具体位置：关掉对话框 → 选中赢家 → 文件树过滤到那个文件。
- * 光给一个路径字符串，用户还得自己去两个 MOD 里翻，这才是"能查问题"。
- */
-function jumpToConflict(rel: string, modId: string) {
-  conflictsOpen.value = false
-  selectedId.value = modId
-  treeQ.value = rel
-  treeFocus.value = rel
-  treeOpen.value = true
-  store.flash('info', `已定位到 ${rel}`)
-}
-
 async function openRequire() {
   const it = selected.value
   if (!it) return
@@ -2145,6 +2262,7 @@ function openEdit() {
   if (!it) return
   editForm.value = {
     name: it.name,
+    alias: it.alias ?? '',
     version: it.version ?? '',
     author: it.author ?? '',
     sourceUrl: it.sourceUrl ?? '',
@@ -2164,6 +2282,7 @@ async function saveEdit() {
   try {
     await store.updateMod(it.id, {
       name: f.name.trim(),
+      alias: f.alias.trim(),
       version: f.version,
       author: f.author,
       sourceUrl: f.sourceUrl,
@@ -3099,7 +3218,7 @@ function kb(n: number): string {
               @click="installOpen = false; pickZips()"
             >
               <span>从本地文件安装…</span>
-              <span class="ctx-hint">zip / 7z</span>
+              <span class="ctx-hint">zip / 7z / rar</span>
             </button>
             <div class="ctx-sep" />
             <button
@@ -3746,7 +3865,7 @@ function kb(n: number): string {
           <template v-if="!store.mods.length">
             还没有 MOD。
             <p class="empty-sub">
-              点右上角「安装 MOD」一次导入多个压缩包（zip / 7z，也可以直接拖进窗口），
+              点右上角「安装 MOD」一次导入多个压缩包（zip / 7z / rar，也可以直接拖进窗口），
               或从 N 网链接安装。装完点右上角「部署」后才会生效。
             </p>
           </template>
@@ -3908,7 +4027,9 @@ function kb(n: number): string {
             </span>
             <span class="col-name">
               <span class="nm-row">
-                <span class="nm">{{ it.name }}</span>
+                <span class="nm" :title="shownName(it) === it.name ? it.name : `原名：${it.name}`">{{
+                  shownName(it)
+                }}</span>
                 <span v-if="it.empty" class="tag-empty">空占位</span>
               </span>
               <span class="meta-row">
@@ -3990,19 +4111,25 @@ function kb(n: number): string {
                 v-if="it.overwrites || it.overwrittenBy"
                 class="conf-btn"
                 type="button"
-                title="查看与这个 MOD 相关的冲突"
+                :title="`查看与这个 MOD 相关的冲突：覆盖其它 MOD 的 ${it.overwrites} 个同路径文件，自己的 ${it.overwrittenBy} 个文件被覆盖`"
                 @click.stop="openConflicts(it.id)"
               >
-                <span v-if="it.overwrites" class="pill warn">覆盖 {{ it.overwrites }}</span>
-                <span v-if="it.overwrittenBy" class="pill danger">被覆盖 {{ it.overwrittenBy }}</span>
+                <span v-if="it.overwrites" class="pill win" title="这个 MOD 胜出：覆盖了别的 MOD 的同路径文件">
+                  覆盖 {{ it.overwrites }}
+                </span>
+                <span
+                  v-if="it.overwrittenBy"
+                  class="pill danger"
+                  title="这个 MOD 的同路径文件被别的 MOD 覆盖（实际不生效）"
+                >
+                  被覆盖 {{ it.overwrittenBy }}
+                </span>
               </button>
-              <span v-if="!it.overwrites && !it.overwrittenBy" class="muted">—</span>
+              <span v-else class="muted">—</span>
               <span
-                v-if="
-                  it.enabled && !it.empty && it.fileCount > 0 && it.deployedFiles === 0 && !it.overwrittenBy
-                "
-                class="pill"
-                title="文件全部被其它 MOD 覆盖，实际不生效；可在右键「覆盖选项」里调整谁覆盖谁"
+                v-if="it.enabled && !it.empty && it.fileCount > 0 && it.overwrittenBy >= it.fileCount"
+                class="pill ov-all"
+                title="所有文件都被其它 MOD 覆盖，实际完全不生效；可在右键「覆盖选项」里调整谁覆盖谁"
               >
                 全被覆盖
               </span>
@@ -4067,10 +4194,13 @@ function kb(n: number): string {
           </div>
           <div class="d-scroll">
           <div class="d-title">
-            <span class="d-name">{{ selected.name }}</span>
-            <button class="mini" type="button" title="改版本/作者/来源/备注" @click="openEdit">
+            <span class="d-name">{{ shownName(selected) }}</span>
+            <button class="mini" type="button" title="改别名/名称/版本/作者/来源/备注" @click="openEdit">
               编辑
             </button>
+          </div>
+          <div v-if="(selected.alias ?? '').trim()" class="d-orig">
+            原名：{{ selected.name }}
           </div>
           <div class="d-meta">
             <span class="pill">{{ selected.empty ? '空占位' : '已装文件' }}</span>
@@ -4078,7 +4208,7 @@ function kb(n: number): string {
             <span v-if="selected.fileCount" class="muted">{{ selected.fileCount }} 文件 · {{ kb(selected.bytes) }}</span>
           </div>
           <div
-            v-if="selected.version || selected.author || selected.sourceUrl || selected.notes"
+            v-if="selected.version || selected.author || selected.sourceUrl || selected.notes || nexusModPageOf(selected)"
             class="d-meta2"
           >
             <span v-if="selected.version" class="pill">v{{ selected.version }}</span>
@@ -4091,6 +4221,15 @@ function kb(n: number): string {
               @click="openUrl(selected.sourceUrl)"
             >
               来源页
+            </button>
+            <button
+              v-if="nexusModPageOf(selected)"
+              class="link nx-page-link"
+              type="button"
+              title="在浏览器打开 N 网 MOD 下载页"
+              @click="openUrl(nexusModPageOf(selected))"
+            >
+              N 网下载页 ↗
             </button>
             <p v-if="selected.notes" class="d-notes">{{ selected.notes }}</p>
           </div>
@@ -4361,6 +4500,9 @@ function kb(n: number): string {
           <button class="ctx-item" type="button" @click="ctxToggleEnable">
             {{ ctx.mod.enabled ? '停用' : '启用' }}
           </button>
+          <button v-if="nexusModPageOf(ctx.mod)" class="ctx-item" type="button" @click="ctxOpenNexusPage">
+            打开 N 网下载页
+          </button>
           <button
             v-if="hasNexusSource(ctx.mod)"
             class="ctx-item"
@@ -4617,7 +4759,16 @@ function kb(n: number): string {
     <Modal :open="editOpen" title="编辑 MOD 信息" @close="editOpen = false">
       <div class="edit-form">
         <label class="fld">
-          <span>名字</span>
+          <span>别名（列表里显示，留空则显示原名）</span>
+          <input
+            v-model="editForm.alias"
+            type="text"
+            placeholder="例如：夜之城画质补丁"
+            spellcheck="false"
+          />
+        </label>
+        <label class="fld">
+          <span>原名称</span>
           <input v-model="editForm.name" type="text" spellcheck="false" />
         </label>
         <div class="fld-2">
@@ -4941,9 +5092,25 @@ function kb(n: number): string {
         勾选表示「本 MOD 覆盖它」：两者有同一个文件时用本 MOD 的版本；
         没冲突的文件两边各自照常生效。会成环的组合不能勾。
       </p>
+      <div class="ov-bar">
+        <span class="ov-stat">
+          共 {{ ovRows.length }} 个 MOD，其中
+          <b>{{ ovConflictCount }}</b> 个有同路径冲突
+        </span>
+        <button
+          class="ov-filter"
+          :class="{ on: ovOnlyConflicts }"
+          type="button"
+          :aria-pressed="ovOnlyConflicts"
+          @click="ovOnlyConflicts = !ovOnlyConflicts"
+        >
+          <span class="ov-filter-box">{{ ovOnlyConflicts ? '✓' : '' }}</span>
+          只看有冲突项
+        </button>
+      </div>
       <div class="ov-list">
         <button
-          v-for="r in ovRows"
+          v-for="r in ovShown"
           :key="r.id"
           class="ov-row"
           :class="{ on: ovPicked.includes(r.id), blocked: r.coversMe, none: r.sharedFiles === 0 }"
@@ -4959,6 +5126,10 @@ function kb(n: number): string {
           <span v-if="r.coversMe" class="ov-warn">它覆盖本 MOD</span>
         </button>
         <div v-if="!ovRows.length" class="tree-more">没有其它 MOD 可配置</div>
+        <div v-else-if="!ovShown.length" class="tree-more">
+          没有与当前 MOD 冲突的项
+          <button class="link" type="button" @click="ovOnlyConflicts = false">显示全部</button>
+        </div>
       </div>
       
       <template #foot><button class="btn ghost" type="button" @click="ovOpen = false">取消</button>
@@ -5443,13 +5614,13 @@ function kb(n: number): string {
         <div class="drop-box">
           <div class="drop-icon">⇩</div>
           <div class="drop-title">松开即可加入安装队列</div>
-          <div class="drop-sub">支持一次拖多个 zip / 7z</div>
+          <div class="drop-sub">支持一次拖多个 zip / 7z / rar</div>
         </div>
       </div>
     </Teleport>
 
     <!-- 依赖与冲突：一眼看清谁需要谁、谁覆盖谁 -->
-    <Modal :open="conflictsOpen" wide @close="conflictsOpen = false" title="依赖与冲突">
+    <Modal :open="conflictsOpen" xl @close="conflictsOpen = false" title="依赖与冲突">
       <div class="rel-head">
         <div class="rel-tabs" role="tablist">
           <button
@@ -5580,60 +5751,64 @@ function kb(n: number): string {
       </template>
 
       <template v-else>
-        <div class="conf-list">
-          <div class="conf-title">覆盖关系（按同路径文件数汇总；左边是赢家，点击跳到它）</div>
-          <div v-if="!confPairs.length" class="tree-more">没有覆盖关系</div>
+        <div v-if="confFocusMod" class="conf-focus">
+          只看与「{{ shownName(store.items.find((m) => m.id === confFocusMod) ?? { name: '该 MOD' }) }}」相关的冲突
+          <button class="link" type="button" @click="confFocusMod = ''">显示全部</button>
+        </div>
+
+        <div class="conf-list conf-pairs-wrap">
+          <div class="conf-title">
+            覆盖关系（每行一对：左边胜出生效，右边被覆盖；点「查看冲突」看两边文件对比）
+          </div>
+          <div v-if="!confShownPairs.length" class="tree-more">
+            {{ confFocusMod ? '这个 MOD 没有与其它 MOD 的同路径冲突' : '没有覆盖关系（没有两个启用的 MOD 提供同一个文件）' }}
+          </div>
           <div v-else class="rel-pairs">
-            <button
-              v-for="p in confPairs"
+            <div
+              v-for="p in confShownPairs"
               :key="p.winnerId + '>' + p.loserId"
               class="rel-pair"
-              type="button"
-              :title="`${p.winner} 覆盖 ${p.loser} 的 ${p.count} 个文件`"
-              @click="jumpToModId(p.winnerId)"
             >
-              <span class="pill win">{{ p.winner }}</span>
+              <span class="pair-side win">
+                <span class="pair-role">胜出 · 生效</span>
+                <button
+                  class="pair-name"
+                  type="button"
+                  :title="`点一下跳到 ${p.winner}`"
+                  @click="jumpToModId(p.winnerId)"
+                >
+                  {{ sideLabel({ name: p.winner, alias: store.items.find((m) => m.id === p.winnerId)?.alias }) }}
+                </button>
+              </span>
               <span class="rel-arrow">覆盖 →</span>
-              <span class="pill">{{ p.loser }}</span>
-              <span class="rel-count">×{{ p.count }}</span>
+              <span class="pair-side lose">
+                <span class="pair-role">被覆盖</span>
+                <button
+                  class="pair-name"
+                  type="button"
+                  :title="`点一下跳到 ${p.loser}`"
+                  @click="jumpToModId(p.loserId)"
+                >
+                  {{ sideLabel({ name: p.loser, alias: store.items.find((m) => m.id === p.loserId)?.alias }) }}
+                </button>
+              </span>
+              <span class="rel-count">{{ p.count }} 个冲突文件</span>
               <span v-if="p.byRule" class="pill rule" title="胜负由「覆盖规则」决定">规则</span>
-            </button>
+              <button class="cmp-btn" type="button" @click="openConflictCompare(p)">
+                查看冲突
+              </button>
+            </div>
           </div>
+          <p class="dlg-hint conf-tip">
+            这里只列「谁和谁冲突、谁覆盖谁」；具体哪些文件冲突，点对应行的「查看冲突」左右对照。
+          </p>
         </div>
 
-        <div class="conf-list">
-          <div class="conf-title">同路径文件（两边都部署到同一路径，靠前的胜）</div>
-          <div v-if="confFocusMod" class="conf-focus">
-            只看与「{{ store.items.find((m) => m.id === confFocusMod)?.name ?? '该 MOD' }}」相关的冲突
-            <button class="link" type="button" @click="confFocusMod = ''">显示全部</button>
-          </div>
-          <div v-if="!confPathItems.length" class="tree-more">没有此类冲突</div>
-          <div
-            v-for="c in confPathItems"
-            :key="c.rel"
-            class="conf-row jump"
-            title="点一下：跳到赢家并定位这个文件"
-            @click="jumpToConflict(c.rel, c.chain[0]?.modId ?? '')"
-          >
-            <code class="mono conf-rel">{{ c.rel }}</code>
-            <span v-if="c.byRule" class="pill rule" title="这处冲突的胜负由「覆盖规则」决定">规则</span>
-            <span class="chain">
-              <template v-for="(m, i) in c.chain" :key="m.modId">
-                <span v-if="i" class="arrow">←</span>
-                <span class="pill" :class="{ win: i === 0, lose: i > 0 }" :title="i === 0 ? '赢家（生效）' : '被覆盖'">
-                  {{ i === 0 ? '胜 ' : '' }}{{ m.name }}
-                </span>
-              </template>
-            </span>
-            <span class="jump-hint">定位 →</span>
-          </div>
-        </div>
-
-        <div class="conf-list">
-          <div class="conf-title">
-            归档内资源（同一资源哈希被多个 MOD 修改；CP2077 里是「先加载者生效」）
-          </div>
-          <div v-if="!conflicts?.resourceLevel.items.length" class="tree-more">没有此类冲突</div>
+        <details v-if="(conflicts?.resourceLevel.total ?? 0) > 0" class="conf-res">
+          <summary>
+            归档内资源冲突 {{ conflicts?.resourceLevel.total ?? 0 }}
+            <span class="muted">同一资源哈希被多个 MOD 修改；CP2077 里是「先加载者生效」</span>
+          </summary>
           <div v-for="r in conflicts?.resourceLevel.items ?? []" :key="r.hash" class="conf-row">
             <code class="mono conf-rel">0x{{ r.hash.slice(0, 12) }}…</code>
             <span class="conf-mods">
@@ -5644,11 +5819,87 @@ function kb(n: number): string {
           <p class="dlg-hint">
             archive 索引里只存 64 位哈希、不存路径，所以这里显示哈希；同一哈希即同一资源。
           </p>
-        </div>
+        </details>
       </template>
 
       <template #foot>
         <button class="btn ghost" type="button" @click="conflictsOpen = false">关闭</button>
+      </template>
+    </Modal>
+
+    <!-- 冲突对比：左 MOD A（胜出） / 右 MOD B（被覆盖），冲突文件不同颜色标注 -->
+    <Modal
+      :open="cmpOpen"
+      xl
+      :layer="60"
+      :title="`冲突对比 · ${sideLabel(cmpA)} 覆盖 ${sideLabel(cmpB)}`"
+      @close="cmpOpen = false"
+    >
+      <div class="cmp-head">
+        <div class="cmp-side win">
+          <span class="cmp-tag">MOD A · 胜出（生效）</span>
+          <strong class="cmp-name">{{ sideLabel(cmpA) }}</strong>
+          <span class="cmp-sub">{{ cmpFilesA.length }} 个文件</span>
+        </div>
+        <div class="cmp-vs">VS</div>
+        <div class="cmp-side lose">
+          <span class="cmp-tag">MOD B · 被覆盖</span>
+          <strong class="cmp-name">{{ sideLabel(cmpB) }}</strong>
+          <span class="cmp-sub">{{ cmpFilesB.length }} 个文件</span>
+        </div>
+      </div>
+      <div class="cmp-toolbar">
+        <span class="cmp-sum">
+          同路径冲突文件 <b>{{ cmpConflictRels.size }}</b> 个
+        </span>
+        <label class="cmp-check">
+          <input v-model="cmpOnlyConf" type="checkbox" />
+          只看冲突文件
+        </label>
+      </div>
+      <div v-if="cmpLoading" class="tree-more">正在读取两边文件清单…</div>
+      <div v-else-if="cmpError" class="warn-line">{{ cmpError }}</div>
+      <template v-else>
+        <div class="cmp-table">
+          <div class="cmp-thead">
+            <span class="th a">MOD A 的文件（{{ sideLabel(cmpA) }}）</span>
+            <span class="th b">MOD B 的文件（{{ sideLabel(cmpB) }}）</span>
+          </div>
+          <div class="cmp-body">
+            <div
+              v-for="r in cmpRows"
+              :key="r.rel"
+              class="cmp-row"
+              :class="{ conflict: r.conflict }"
+            >
+              <span class="cmp-cell a" :class="{ win: r.conflict, miss: !r.hasA }">
+                <template v-if="r.hasA">
+                  <span class="cmp-path mono">{{ r.rel }}</span>
+                  <span v-if="r.conflict" class="cmp-flag win-flag">生效</span>
+                </template>
+                <template v-else>—</template>
+              </span>
+              <span class="cmp-cell b" :class="{ lose: r.conflict, miss: !r.hasB }">
+                <template v-if="r.hasB">
+                  <span class="cmp-path mono">{{ r.rel }}</span>
+                  <span v-if="r.conflict" class="cmp-flag lose-flag">被覆盖</span>
+                </template>
+                <template v-else>—</template>
+              </span>
+            </div>
+            <div v-if="!cmpRows.length" class="tree-more">
+              {{ cmpOnlyConf ? '没有两边同路径冲突的文件' : '两边都没有文件' }}
+            </div>
+          </div>
+        </div>
+        <p class="dlg-hint cmp-legend">
+          <span class="lg win">MOD A 橙色</span> = 这一行同路径文件由 MOD A 生效；
+          <span class="lg lose">MOD B 红色</span> = 同一文件被 MOD A 覆盖。
+          取消勾选「只看冲突文件」可查看两边全部文件。
+        </p>
+      </template>
+      <template #foot>
+        <button class="btn ghost" type="button" @click="cmpOpen = false">关闭</button>
       </template>
     </Modal>
 
@@ -10913,6 +11164,384 @@ html[data-ck-shell][data-module='mods'] {
   font-size: 12px;
   line-height: 1.65;
 }
+
+/* ---- 覆盖选项：只看有冲突 ---- */
+.ov-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 2px 0 8px;
+}
+.ov-stat {
+  font-size: 12px;
+  color: var(--ck-on-surface-3);
+}
+.ov-stat b {
+  color: var(--ck-warning);
+  font-family: var(--ck-mono);
+}
+.ov-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--ck-line);
+  border-radius: 999px;
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ov-filter:hover {
+  border-color: var(--ck-line-strong);
+}
+.ov-filter.on {
+  border-color: color-mix(in srgb, var(--ck-warning) 55%, transparent);
+  background: rgba(255, 209, 102, 0.12);
+  color: var(--ck-warning);
+}
+.ov-filter-box {
+  width: 13px;
+  height: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--ck-line-strong);
+  border-radius: 3px;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--ck-warning);
+}
+.ov-filter.on .ov-filter-box {
+  border-color: var(--ck-warning);
+}
+
+/* ---- 列表冲突列：覆盖 / 被覆盖 / 全被覆盖 区分明显 ---- */
+.mods-page .pill.ov-all {
+  color: var(--ck-danger);
+  border-color: color-mix(in srgb, var(--ck-danger) 45%, transparent);
+  background: color-mix(in srgb, var(--ck-danger) 16%, transparent);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+/* ---- 详情页：别名与 N 网链接 ---- */
+.d-orig {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--ck-on-surface-3);
+}
+.nx-page-link {
+  font-weight: 600;
+}
+
+/* ---- 依赖与冲突总览（放大后可读） ---- */
+.ck-modal-scrim .ck-modal.xl .rel-pair {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: var(--ck-panel-sunken);
+  font-size: 13px;
+}
+.ck-modal-scrim .ck-modal.xl .rel-pair:hover {
+  border-color: color-mix(in srgb, var(--ck-accent) 50%, transparent);
+  background: var(--ck-accent-soft);
+}
+.conf-pairs-wrap {
+  max-height: none;
+}
+.conf-pairs-wrap .conf-title {
+  font-size: 13px;
+  margin-bottom: 4px;
+}
+.pair-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 4px 10px 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel);
+  max-width: 42%;
+}
+.pair-side.win {
+  border-color: color-mix(in srgb, var(--ck-warning) 45%, transparent);
+  background: color-mix(in srgb, var(--ck-warning) 12%, transparent);
+}
+.pair-side.lose {
+  border-color: color-mix(in srgb, var(--ck-danger) 40%, transparent);
+  background: color-mix(in srgb, var(--ck-danger) 10%, transparent);
+}
+.pair-role {
+  flex: none;
+  font: 600 10.5px/1 var(--ck-font);
+  padding: 3px 6px;
+  border-radius: 999px;
+  color: var(--ck-on-surface-3);
+  background: var(--ck-panel-sunken);
+}
+.pair-side.win .pair-role {
+  color: var(--ck-warning);
+  background: rgba(255, 209, 102, 0.16);
+}
+.pair-side.lose .pair-role {
+  color: var(--ck-danger);
+  background: rgba(255, 107, 149, 0.14);
+}
+.pair-name {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--ck-on-surface);
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.pair-name:hover {
+  text-decoration: underline;
+}
+.cmp-btn {
+  margin-left: auto;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--ck-accent) 55%, transparent);
+  border-radius: 8px;
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.cmp-btn:hover {
+  background: color-mix(in srgb, var(--ck-accent) 22%, transparent);
+}
+.conf-tip {
+  margin-top: 8px;
+}
+.conf-res {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ck-line);
+}
+.conf-res summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ck-on-surface-2);
+  margin-bottom: 6px;
+}
+.conf-res summary .muted {
+  font-weight: 400;
+  margin-left: 6px;
+}
+.rel-count {
+  font: 600 11px/1 var(--ck-mono);
+  color: var(--ck-on-surface-3);
+  white-space: nowrap;
+}
+
+/* ---- 冲突对比弹窗（左右双栏） ---- */
+.cmp-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: stretch;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.cmp-side {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--ck-line);
+  border-radius: 10px;
+  background: var(--ck-panel-sunken);
+}
+.cmp-side.win {
+  border-color: color-mix(in srgb, var(--ck-warning) 50%, transparent);
+  background: color-mix(in srgb, var(--ck-warning) 10%, transparent);
+}
+.cmp-side.lose {
+  border-color: color-mix(in srgb, var(--ck-danger) 45%, transparent);
+  background: color-mix(in srgb, var(--ck-danger) 10%, transparent);
+}
+.cmp-tag {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+.cmp-side.win .cmp-tag {
+  color: var(--ck-warning);
+}
+.cmp-side.lose .cmp-tag {
+  color: var(--ck-danger);
+}
+.cmp-name {
+  font-size: 15px;
+  color: var(--ck-on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmp-sub {
+  font-size: 11.5px;
+  color: var(--ck-on-surface-3);
+}
+.cmp-vs {
+  align-self: center;
+  font: 700 12px/1 var(--ck-mono);
+  color: var(--ck-on-surface-3);
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel);
+}
+.cmp-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.cmp-sum {
+  font-size: 13px;
+  color: var(--ck-on-surface-2);
+}
+.cmp-sum b {
+  color: var(--ck-danger);
+  font-family: var(--ck-mono);
+  font-size: 14px;
+}
+.cmp-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ck-on-surface-2);
+  cursor: pointer;
+  user-select: none;
+}
+.cmp-table {
+  border: 1px solid var(--ck-line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--ck-panel-sunken);
+}
+.cmp-thead {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  border-bottom: 1px solid var(--ck-line);
+  background: var(--ck-panel);
+}
+.cmp-thead .th {
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmp-thead .th.a {
+  color: var(--ck-warning);
+  border-right: 1px solid var(--ck-line);
+}
+.cmp-thead .th.b {
+  color: var(--ck-danger);
+}
+.cmp-body {
+  max-height: 50vh;
+  overflow-y: auto;
+}
+.cmp-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  border-bottom: 1px solid color-mix(in srgb, var(--ck-line) 60%, transparent);
+}
+.cmp-row:last-child {
+  border-bottom: none;
+}
+.cmp-row.conflict {
+  background: color-mix(in srgb, var(--ck-danger) 5%, transparent);
+}
+.cmp-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 5px 12px;
+  font-size: 12px;
+  color: var(--ck-on-surface-2);
+}
+.cmp-cell.a {
+  border-right: 1px solid var(--ck-line);
+}
+.cmp-cell.miss {
+  color: var(--ck-on-surface-3);
+  opacity: 0.55;
+}
+.cmp-cell.win {
+  background: color-mix(in srgb, var(--ck-warning) 12%, transparent);
+  color: var(--ck-warning);
+}
+.cmp-cell.lose {
+  background: color-mix(in srgb, var(--ck-danger) 13%, transparent);
+  color: var(--ck-danger);
+}
+.cmp-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmp-flag {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.cmp-flag.win-flag {
+  color: var(--ck-warning);
+  background: rgba(255, 209, 102, 0.16);
+  border: 1px solid color-mix(in srgb, var(--ck-warning) 45%, transparent);
+}
+.cmp-flag.lose-flag {
+  color: var(--ck-danger);
+  background: rgba(255, 107, 149, 0.14);
+  border: 1px solid color-mix(in srgb, var(--ck-danger) 45%, transparent);
+}
+.cmp-legend .lg {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 700;
+}
+.cmp-legend .lg.win {
+  color: var(--ck-warning);
+  background: rgba(255, 209, 102, 0.14);
+}
+.cmp-legend .lg.lose {
+  color: var(--ck-danger);
+  background: rgba(255, 107, 149, 0.14);
+}
+
 /* 弹窗字号与 MOD 页面对齐（Modal 在 body 下） */
 .ck-modal-scrim .ck-modal-head h2 {
   font-size: 15px;

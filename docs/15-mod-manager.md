@@ -145,7 +145,7 @@ targets: Map<rel_path, [{mod, priority, install_kind}]>
 |---|---|
 | 「安装 MOD」多选 | 一次挑多个 .zip，逐个只读预览 |
 | 拖文件进窗口 | 拖进来的 zip 直接进队列，整屏有落点提示 |
-| 7z | ✅ v0.3.41：按魔数识别、同样剥壳/落点/哈希；rar 仍明确拒绝并提示转格式 |
+| 7z / rar | ✅ zip、7z、rar 都按魔数识别、同样剥壳/落点/哈希；rar 走系统 7-Zip / WinRAR(UnRAR) / bsdtar 解压（v0.4.23） |
 
 队列里每个包独立显示：文件数、大小、落点目录、**是否会被剥一层壳**、**是否与已装 MOD 同名**、
 以及读不了的原因（坏包只标记自己，不拖累别的包）。
@@ -431,10 +431,10 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
 
 ### 文件名后缀与格式识别（v0.3.89）
 
-- N 网 API 返回的 `name` 有时不带扩展名：`nexus::download()` 边下边抓文件头，按魔数（`PK\x03\x04` / `7z\xBC\xAF\x27\x1C`）
-  为落盘文件补正 `.zip` / `.7z` 后缀（原来 `.rar` 但内容其实是 zip 也会改成 `.zip`）
-- 前端 `addPaths()` 不再按扩展名预判「只支持 zip / 7z」，统一交给后端 `engine::detect_kind()` 按魔数识别；
-  rar 或不认识的格式由后端返回具体原因
+- N 网 API 返回的 `name` 有时不带扩展名：`nexus::download()` 边下边抓文件头，按魔数（`PK\x03\x04` / `7z\xBC\xAF\x27\x1C` / `Rar!\x1A\x07`）
+  为落盘文件补正 `.zip` / `.7z` / `.rar` 后缀（后缀与内容不符时按真实内容改正）
+- 前端 `addPaths()` 不再按扩展名预判格式，统一交给后端 `engine::detect_kind()` 按魔数识别；
+  zip / 7z / rar 之外的格式由后端返回具体原因
 
 ### 下载列表（v0.3.89）
 
@@ -852,3 +852,24 @@ pub struct GameProfile {
   `require_list` / `mods_check_requires` / `nexus_requirements` 统一按「精确名 → 归一化名（忽略空格/横线）→
   框架别名/仓库映射」匹配库中 MOD；别名覆盖 CET↔Cyber Engine Tweaks、Input Loader、REDmod、Archive XL 等，
   N 网外链 URL 命中框架 GitHub 仓库也能映射（返回 `framework` / `canDownload` 供前端一键安装）。
+
+## 冲突对比、覆盖过滤、RAR、N 网跳转与别名（v0.4.23）
+
+- **覆盖选项只看冲突**：弹窗顶部显示「共 N 个 MOD，其中 M 个有同路径冲突」，新增「只看有冲突项」开关过滤掉
+  `sharedFiles == 0` 的候选（已勾选的规则与「它覆盖本 MOD」的阻断项始终保留，避免保存时被隐形清掉）。
+- **依赖与冲突页面放大**：`Modal` 新增 `xl` 档（最大宽度 1180px / 正文最小高度 56vh），依赖与冲突总览改用 `xl`；
+  覆盖关系按「胜出 · 生效 → 被覆盖」一行一对展示，带冲突文件数、规则标记与「查看冲突」按钮，不再和长路径列表挤在一起。
+- **冲突对比弹窗**：冲突页不再直接铺「同路径文件」清单；点某一对的「查看冲突」打开左右双栏对比弹窗：
+  左栏 MOD A（胜出、生效，橙色）、右栏 MOD B（被覆盖，红色），按同一文件逐行对齐，冲突文件高亮，
+  默认「只看冲突文件」，可取消勾选查看两边全部文件；归档内资源冲突收进可折叠 `<details>`。
+- **列表冲突列语义修正**：`engine::Plan::mod_counts()` 之前把 `i > 0` 的候选也计入「覆盖」，导致被覆盖的 MOD
+  同时显示「覆盖」和「被覆盖」。现在只有胜者（第 0 个）计 `overwrites`，其余候选只计 `overwrittenBy`；
+  列表列分别显示绿色「覆盖 N」、红色「被覆盖 N」；只有当 `overwrittenBy >= fileCount`（所有文件都被覆盖）时才额外标「全被覆盖」。
+- **RAR 安装**：`ArchiveKind` 新增 `Rar`，按魔数 `Rar!\x1A\x07` 与 `.rar` 识别；`engine` 通过系统工具解压，按优先级尝试
+  7-Zip / UnRAR / bsdtar（Windows 固定用 `%SystemRoot%\System32\tar.exe`，避免 PATH 里的 GNU tar 先命中；macOS 用 `/usr/bin/tar`）；
+  列表、预览、剥离 wraper、解压哈希与进度走与 zip/7z 相同的 `inspect_archive` / `extract_archive` 流程；
+  N 网下载补扩展名也识别 rar 魔数；前端文件选择与拖拽提示更新为 zip / 7z / rar。
+- **详情页跳 N 网下载页**：`mod_list` 多返回解析后的 `nexusGame` / `nexusModId`（`nexus_source_of` 兼容只填了来源链接的老数据）；
+  详情头部增加「N 网下载页 ↗」按钮，右键菜单增加「打开 N 网下载页」，打开 `https://www.nexusmods.com/<game>/mods/<id>?tab=files`。
+- **MOD 别名**：迁移 v19 给 `mods_item` 加 `alias` 列；`mod_update` 接受 `alias`（空串 = 取消别名）；`mod_list` 返回 `alias`。
+  编辑弹窗新增「别名」字段；列表、搜索、按名称排序用别名（无别名回退原名），详情标题显示别名并保留「原名：xxx」。
