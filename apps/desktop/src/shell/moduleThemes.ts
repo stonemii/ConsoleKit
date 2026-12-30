@@ -124,6 +124,18 @@ const SKINS: Record<string, ModuleSkin> = {
     tileInk: '#2b0816',
     unit: '张截图',
   },
+  notes: {
+    id: 'notes',
+    title: '记事本',
+    en: 'NOTES',
+    desc: 'Markdown 笔记 · 源码 / 实时预览 / 阅读与多级分类',
+    accent: '#ffb59e',
+    accent2: '#e87458',
+    bg: 'radial-gradient(120% 85% at 10% 0%, rgba(224, 122, 92, 0.44) 0%, transparent 56%), radial-gradient(85% 70% at 95% 100%, rgba(190, 104, 74, 0.34) 0%, transparent 60%), linear-gradient(160deg, #402a25 0%, #271a18 58%, #171010 100%)',
+    tile: 'linear-gradient(155deg, #ffc0a8 0%, #d9654a 100%)',
+    tileInk: '#2c0d06',
+    unit: '篇笔记',
+  },
   settings: {
     id: 'settings',
     title: '设置',
@@ -152,6 +164,7 @@ export const NAV_ICONS: Record<string, string[]> = {
   clippings: ['M5.5 2.5h5v2h-5z', 'M4 4.5h8v9H4z', 'M6 8h4M6 10.5h3'],
   mods: ['M2.5 5.2 8 2.4l5.5 2.8L8 8z', 'M2.5 8l5.5 2.8L13.5 8', 'M2.5 11l5.5 2.8L13.5 11'],
   screenshot: ['M2.5 5.5V2.5h3', 'M10.5 2.5h3v3', 'M13.5 10.5v3h-3', 'M5.5 13.5h-3v-3'],
+  notes: ['M4 2.5h6.5L13 5v8.5H4z', 'M10.2 2.5V5H13', 'M6 8h4.5M6 10.5h4.5'],
   settings: [
     'M8 10.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4z',
     'M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1',

@@ -9,6 +9,7 @@ members = [
     "crates/ck-mod-clippings",
     "crates/ck-mod-mods",
     "crates/ck-mod-screenshot",
+    "crates/ck-mod-notes",
     "apps/desktop/src-tauri",
 ]
 

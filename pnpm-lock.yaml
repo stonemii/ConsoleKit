@@ -142,6 +142,9 @@ importers:
       '@ck/mod-mods':
         specifier: workspace:*
         version: link:../../packages/mod-mods
+      '@ck/mod-notes':
+        specifier: workspace:*
+        version: link:../../packages/mod-notes
       '@ck/mod-screenshot':
         specifier: workspace:*
         version: link:../../packages/mod-screenshot
@@ -323,6 +326,31 @@ importers:
       vue-tsc:
         specifier: ^2.1.10
         version: 2.2.12(typescript@5.9.3)
+
+  packages/mod-notes:
+    dependencies:
+      '@ck/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@ck/ui':
+        specifier: workspace:*
+        version: link:../ui
+    devDependencies:
+      pinia:
+        specifier: ^3.0.0
+        version: 3.0.4(typescript@5.9.3)(vue@3.5.46(typescript@5.9.3))
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+      vue:
+        specifier: ^3.5.0
+        version: 3.5.46(typescript@5.9.3)
+      vue-router:
+        specifier: ^4.5.0
+        version: 4.6.5(vue@3.5.46(typescript@5.9.3))
+      vue-tsc:
+        specifier: ^3.0.0
+        version: 3.3.14(typescript@5.9.3)
 
   packages/mod-screenshot:
     dependencies:

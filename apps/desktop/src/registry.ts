@@ -10,6 +10,7 @@ import { bookmarkModule } from '@ck/mod-bookmark'
 import { clippingsModule } from '@ck/mod-clippings'
 import { modsModule } from '@ck/mod-mods'
 import { screenshotModule } from '@ck/mod-screenshot'
+import { notesModule } from '@ck/mod-notes'
 
 export const registry = new DomainRegistry()
 
@@ -20,3 +21,4 @@ registry.register(bookmarkModule)
 registry.register(clippingsModule)
 registry.register(modsModule)
 registry.register(screenshotModule)
+registry.register(notesModule)

@@ -31,6 +31,7 @@ pub enum DomainId {
     Clippings,
     Mods,
     Screenshot,
+    Notes,
 }
 
 impl DomainId {
@@ -43,6 +44,7 @@ impl DomainId {
             DomainId::Clippings => "clippings",
             DomainId::Mods => "mods",
             DomainId::Screenshot => "screenshot",
+            DomainId::Notes => "notes",
         }
     }
 }

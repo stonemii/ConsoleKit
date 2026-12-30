@@ -41,7 +41,7 @@ onMounted(() => {
 })
 
 /** 模块卡的期望顺序（14 天内的主次关系）：mods 占两列，放在中间一排；未知模块排最后 */
-const CARD_ORDER = ['app', 'skill', 'command', 'bookmark', 'mods', 'clippings', 'screenshot']
+const CARD_ORDER = ['app', 'skill', 'command', 'bookmark', 'mods', 'clippings', 'screenshot', 'notes']
 const moduleCards = computed(() => {
   const all = registry.all()
   const rank = (id: string) => {

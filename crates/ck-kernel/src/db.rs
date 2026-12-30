@@ -16,6 +16,7 @@ const TABLE_PREFIXES: &[(&str, &str)] = &[
     ("clippings", "clip_"),
     ("mods", "mods_"),
     ("screenshot", "shot_"),
+    ("notes", "note_"),
     ("kernel", "kernel_"),
     ("shell", "shell_"),
 ];

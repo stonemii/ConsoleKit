@@ -1,6 +1,6 @@
 [package]
 name = "consolekit"
-version = "0.4.13"
+version = "0.4.14"
 edition = "2021"
 description = "ConsoleKit desktop shell"
 
@@ -25,6 +25,7 @@ ck-mod-bookmark = { path = "../../../crates/ck-mod-bookmark" }
 ck-mod-clippings = { path = "../../../crates/ck-mod-clippings" }
 ck-mod-mods = { path = "../../../crates/ck-mod-mods" }
 ck-mod-screenshot = { path = "../../../crates/ck-mod-screenshot" }
+ck-mod-notes = { path = "../../../crates/ck-mod-notes" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # 覆盖层窗口抬升到菜单栏/Dock 之上并激活应用接收键盘事件（Esc 退出截图）
@@ -45,7 +46,7 @@ windows-sys = { version = "0.61", features = [
 
 [features]
 # 插件式验证：cargo build --no-default-features 时三模块全缺席，壳仍应编译
-default = ["mod-app", "mod-skill", "mod-command", "mod-bookmark", "mod-clippings", "mods", "mod-screenshot"]
+default = ["mod-app", "mod-skill", "mod-command", "mod-bookmark", "mod-clippings", "mods", "mod-screenshot", "notes"]
 mod-app = []
 mod-skill = []
 mod-command = []
@@ -53,3 +54,4 @@ mod-bookmark = []
 mod-clippings = []
 mods = []
 mod-screenshot = []
+notes = []
