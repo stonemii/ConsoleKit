@@ -472,17 +472,33 @@ pub fn download_with_progress(
     if api_key.trim().is_empty() {
         return Err(bad("还没填 N 网 API key（设置 → N 网）"));
     }
-    // ① 用 nxm 自带的 key/expires 换下载直链
-    let link_url = format!(
-        "{api_base}/v1/games/{game}/mods/{mod_id}/files/{file_id}/download_link.json?key={key}&expires={expires}",
+    // ① 用 nxm 自带的 key/expires 换下载直链；没有 key/expires 时走应用内直接下载
+    //    （只带 apikey 头，需要 Premium 账号；免费账号走上面的 nxm 链接）
+    let base_url = format!(
+        "{api_base}/v1/games/{game}/mods/{mod_id}/files/{file_id}/download_link.json",
         game = query_escape(&link.game),
         mod_id = link.mod_id,
         file_id = link.file_id,
-        key = query_escape(&link.key),
-        expires = query_escape(&link.expires)
     );
+    let link_url = if link.key.trim().is_empty() || link.expires.trim().is_empty() {
+        base_url
+    } else {
+        format!(
+            "{base_url}?key={key}&expires={expires}",
+            key = query_escape(&link.key),
+            expires = query_escape(&link.expires)
+        )
+    };
     let api = agent_for(&link_url);
-    let arr = get_json(&api, &link_url, api_key)?;
+    let arr = match get_json(&api, &link_url, api_key) {
+        Ok(v) => v,
+        Err(e) if link.key.trim().is_empty() && e.to_string().contains("403") => {
+            return Err(bad(
+                "N 网拒绝（403）：应用内直接下载需要 N 网 Premium 账号的 API key；免费账号请到 N 网页面点「Mod Manager Download」加入下载列表",
+            ))
+        }
+        Err(e) => return Err(e),
+    };
     let first = arr
         .as_array()
         .and_then(|a| a.first())
@@ -1127,6 +1143,77 @@ mod tests {
         assert_eq!(got.md5_ok(), Some(true), "MD5 应与元数据一致");
         assert_eq!(std::fs::read(&got.path).unwrap(), body);
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// 应用内直接下载（依赖列表一键下载）：没有 nxm key/expires 时不带 query 参数，只靠 apikey 头
+    #[test]
+    fn download_direct_without_nxm_key_omits_query_params() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let body: Vec<u8> = b"PK-dummy-zip-bytes".to_vec();
+        let body_srv = body.clone();
+        let md5_hex = format!("{:x}", md5::compute(&body));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let base_json = base.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                seen_srv.lock().unwrap().push(line.clone());
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let (ctype, payload): (&str, Vec<u8>) = if line.contains("download_link.json") {
+                    (
+                        "application/json",
+                        format!(r#"[{{"name":"Dep-1.0.zip","URI":"{base_json}/file"}}]"#).into_bytes(),
+                    )
+                } else if line.contains("files/2.json") {
+                    ("application/json", format!(r#"{{"md5":"{md5_hex}"}}"#).into_bytes())
+                } else {
+                    ("application/zip", body_srv.clone())
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(&payload).unwrap();
+                sock.flush().unwrap();
+            }
+        });
+
+        let dest = std::env::temp_dir().join(format!("ck-nxm-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        let link = NxmLink {
+            game: "cyberpunk2077".into(),
+            mod_id: 107,
+            file_id: 2,
+            key: String::new(),
+            expires: String::new(),
+            user_id: None,
+        };
+        let got = download(&link, "premium-key", &base, &dest).unwrap();
+        assert_eq!(got.bytes, body.len() as u64);
+        assert_eq!(got.file_name, "Dep-1.0.zip");
+        server.join().unwrap();
+        let lines = seen.lock().unwrap().clone();
+        let dl_line = lines.iter().find(|l| l.contains("download_link.json")).unwrap();
+        assert!(dl_line.contains("/v1/games/cyberpunk2077/mods/107/files/2/download_link.json"), "{dl_line}");
+        assert!(!dl_line.contains("key="), "直接下载不应带 key/expires 参数：{dl_line}");
+        assert!(!dl_line.contains("expires="), "直接下载不应带 key/expires 参数：{dl_line}");
         let _ = std::fs::remove_dir_all(&dest);
     }
 

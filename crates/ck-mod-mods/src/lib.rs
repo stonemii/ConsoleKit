@@ -451,6 +451,62 @@ fn nexus_source_of(
     Some((game, mod_id))
 }
 
+/// 依赖名归一化：小写并去掉空格、横线、下划线、点（"Archive XL" 与 "ArchiveXL" 视为同名）
+fn norm_dep_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// 把依赖名称 / 外链映射到当前游戏的前置框架（含常见别名，如 CET = Cyber Engine Tweaks）。
+/// GitHub 下载安装的前置框架在库里以框架名入库，N 网依赖列表里的名字/链接不一定一致，这里统一识别。
+fn framework_for_dep<'a>(
+    profile: &'a game::GameProfile,
+    name: &str,
+    url: &str,
+) -> Option<&'a game::Framework> {
+    let n = norm_dep_name(name);
+    let target = match n.as_str() {
+        "cet" | "cyberenginetweaks" | "cyberengine" => "cet".to_string(),
+        "inputloader" | "cyberpunk2077inputloader" => "inputloader".to_string(),
+        _ => n,
+    };
+    let u = url.to_lowercase();
+    for f in profile.frameworks {
+        if norm_dep_name(f.name) == target {
+            return Some(f);
+        }
+        if let Some(repo) = f.repo {
+            if !u.is_empty() && u.contains(&format!("github.com/{}", repo.to_lowercase())) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+/// 库里按依赖名找 MOD：先精确（忽略大小写），再归一化（忽略空格/横线），最后按框架别名/仓库映射。
+fn find_lib_match<'a>(
+    lib: &'a [(String, String, bool)],
+    profile: &game::GameProfile,
+    dep: &str,
+    url: &str,
+) -> Option<&'a (String, String, bool)> {
+    if let Some(hit) = lib.iter().find(|(_, n, _)| n.eq_ignore_ascii_case(dep)) {
+        return Some(hit);
+    }
+    let dn = norm_dep_name(dep);
+    if !dn.is_empty() {
+        if let Some(hit) = lib.iter().find(|(_, n, _)| norm_dep_name(n) == dn) {
+            return Some(hit);
+        }
+    }
+    let fw = framework_for_dep(profile, dep, url)?;
+    let fwn = norm_dep_name(fw.name);
+    lib.iter().find(|(_, n, _)| norm_dep_name(n) == fwn)
+}
+
 /// 缓存文件名片段：只保留 ASCII 字母数字与 `-` `_`，避免游戏 slug 带路径分隔符
 fn cache_slug(s: &str) -> String {
     s.chars()
@@ -479,7 +535,8 @@ struct DownloadState {
     queue: std::collections::VecDeque<DownloadJob>,
     /// 已在队列里 / 正在下载的记录 id（用于判断下载列表里的状态是否还有活任务）
     active: std::collections::HashSet<i64>,
-    running: bool,
+    /// 当前存活的后台下载线程数（并发上限由设置 downloadConcurrency 控制，默认 5）
+    workers: usize,
 }
 
 pub struct ModsHandle {
@@ -1105,6 +1162,7 @@ impl ModsHandle {
             "gameDir": game_dir,
             "modsDir": mods_dir,
             "installKind": self.game_setting("installKind").unwrap_or_else(|| DEPLOY_HARDLINK.into()),
+            "downloadConcurrency": self.download_concurrency(),
             "gameDirExists": !game_dir.is_empty() && Path::new(&game_dir).exists(),
             // 备选区/清单目录由模块自建，不写进用户设置
             "manifestDir": self.data_dir.join("manifest").to_string_lossy(),
@@ -1112,7 +1170,7 @@ impl ModsHandle {
         })
     }
 
-    fn settings_set(&self, args: &Value) -> Result<Value, KernelError> {
+    fn settings_set(self: &Arc<Self>, args: &Value) -> Result<Value, KernelError> {
         // 切游戏：只改 gameId；其余设置按游戏分键，切回去还是原来的
         if let Some(id) = opt_str(args, "gameId").filter(|s| !s.is_empty()) {
             if game::get(&id).is_none() {
@@ -1131,6 +1189,16 @@ impl ModsHandle {
                 }
                 self.set_setting(&format!("{key}:{gid}"), &v)?;
             }
+        }
+        // 同时下载数量：全局设置（不按游戏分），范围 1–10
+        if let Some(v) = args.get("downloadConcurrency") {
+            let n = v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                .ok_or_else(|| KernelError::Module("downloadConcurrency 必须是数字".into()))?;
+            let n = n.clamp(1, 10);
+            self.set_setting("downloadConcurrency", &n.to_string())?;
+            self.kick_downloads();
         }
         self.changed("settings");
         Ok(self.settings_get())
@@ -2834,32 +2902,45 @@ impl ModsHandle {
     /// 某条 MOD 声明的依赖，以及它们在库里的状态
     fn require_list(&self, args: &Value) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
-        let gid = self.active_game().id;
-        let rows = self.db.with_conn(|conn| {
+        let profile = self.active_game();
+        let gid = profile.id;
+        let (names, lib) = self.db.with_conn(|conn| {
             let mut stmt = conn
-                .prepare(
-                    "SELECT r.require_name,
-                            m.id AS hit_id, COALESCE(m.enabled, 0) AS hit_enabled
-                       FROM mods_require r
-                       LEFT JOIN mods_item m ON m.game_id=?2 AND lower(m.name) = lower(r.require_name)
-                      WHERE r.mod_id=?1
-                      ORDER BY r.require_name",
-                )
+                .prepare("SELECT require_name FROM mods_require WHERE mod_id=?1 ORDER BY require_name")
                 .map_err(|e| KernelError::Db(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![id, gid], |r| {
-                    Ok(json!({
-                        "name": r.get::<_, String>(0)?,
-                        // 库里能找到 = 本管理器装过；找不到不一定是错（可能是框架/手动装的）
-                        "inLibrary": r.get::<_, Option<String>>(1)?.is_some(),
-                        "enabled": r.get::<_, Option<i64>>(2)?.unwrap_or(0) == 1,
-                    }))
+            let names = stmt
+                .query_map([&id], |r| r.get::<_, String>(0))
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mut ls = conn
+                .prepare("SELECT id, name, enabled FROM mods_item WHERE game_id=?1 AND kind='mod'")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let lib = ls
+                .query_map([gid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? == 1,
+                    ))
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| KernelError::Db(e.to_string()))?;
-            Ok(rows)
+            Ok((names, lib))
         })?;
+        let rows: Vec<Value> = names
+            .into_iter()
+            .map(|dep| {
+                let hit = find_lib_match(&lib, profile, &dep, "");
+                json!({
+                    "name": dep,
+                    // 库里能找到 = 本管理器装过（含按别名识别的 GitHub 前置框架）
+                    "inLibrary": hit.is_some(),
+                    "enabled": hit.map(|h| h.2).unwrap_or(false),
+                })
+            })
+            .collect();
         Ok(json!({ "items": rows }))
     }
 
@@ -2916,16 +2997,14 @@ impl ModsHandle {
 
     /// 全库依赖体检：只看**启用中**的 MOD，缺失/被停用的依赖都算问题
     fn mods_check_requires(&self) -> Result<Value, KernelError> {
-        let gid = self.active_game().id;
-        let rows = self.db.with_conn(|conn| {
+        let profile = self.active_game();
+        let gid = profile.id;
+        let (rows, lib) = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT m.id, m.name, r.require_name,
-                            dep.id AS dep_id, COALESCE(dep.enabled, 0) AS dep_enabled
+                    "SELECT m.id, m.name, r.require_name
                        FROM mods_require r
                        JOIN mods_item m ON m.id = r.mod_id
-                       LEFT JOIN mods_item dep
-                              ON dep.game_id = m.game_id AND lower(dep.name) = lower(r.require_name)
                       WHERE m.game_id=?1 AND m.enabled=1 AND m.kind='mod'
                       ORDER BY m.sort_order, m.name",
                 )
@@ -2936,22 +3015,34 @@ impl ModsHandle {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<i64>>(4)?.unwrap_or(0) == 1,
                     ))
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| KernelError::Db(e.to_string()))?;
-            Ok(rows)
+            let mut ls = conn
+                .prepare("SELECT id, name, enabled FROM mods_item WHERE game_id=?1 AND kind='mod'")
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let lib = ls
+                .query_map([gid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? == 1,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok((rows, lib))
         })?;
 
         let mut missing_pairs: Vec<Value> = Vec::new();
         let mut disabled_pairs: Vec<Value> = Vec::new();
-        for (id, name, dep, dep_id, dep_enabled) in rows {
-            match dep_id {
+        for (id, name, dep) in rows {
+            match find_lib_match(&lib, profile, &dep, "") {
                 None => missing_pairs.push(json!({ "modId": id, "mod": name, "require": dep })),
-                Some(_) if !dep_enabled => {
+                Some((_, _, enabled)) if !*enabled => {
                     disabled_pairs.push(json!({ "modId": id, "mod": name, "require": dep }))
                 }
                 _ => {}
@@ -3017,7 +3108,8 @@ impl ModsHandle {
 
     fn nexus_requirements_with(&self, args: &Value, api_base: &str) -> Result<Value, KernelError> {
         let id = str_arg(args, "id")?;
-        let gid = self.active_game().id;
+        let profile = self.active_game();
+        let gid = profile.id;
         let key = self.setting("nexusApiKey").unwrap_or_default();
         let row = self.db.with_conn(|conn| {
             let r = conn
@@ -3071,12 +3163,26 @@ impl ModsHandle {
         let items: Vec<Value> = reqs
             .into_iter()
             .map(|r| {
+                let fw = framework_for_dep(profile, &r.name, &r.url);
+                // 匹配顺序：N 网 mod_id → 名字精确 → 名字归一化 → 前置框架别名 / GitHub 仓库映射
                 let hit = match r.mod_id {
                     Some(mid) => lib.iter().find(|(_, _, nm, _)| *nm == Some(mid)),
-                    None => lib
-                        .iter()
-                        .find(|(_, n, _, _)| n.eq_ignore_ascii_case(&r.name)),
-                };
+                    None => None,
+                }
+                .or_else(|| lib.iter().find(|(_, n, _, _)| n.eq_ignore_ascii_case(&r.name)))
+                .or_else(|| {
+                    let dn = norm_dep_name(&r.name);
+                    if dn.is_empty() {
+                        None
+                    } else {
+                        lib.iter().find(|(_, n, _, _)| norm_dep_name(n) == dn)
+                    }
+                })
+                .or_else(|| {
+                    let f = fw?;
+                    let fwn = norm_dep_name(f.name);
+                    lib.iter().find(|(_, n, _, _)| norm_dep_name(n) == fwn)
+                });
                 json!({
                     "name": r.name,
                     "modId": r.mod_id,
@@ -3086,6 +3192,9 @@ impl ModsHandle {
                     "inLibrary": hit.is_some(),
                     "enabled": hit.map(|h| h.3).unwrap_or(false),
                     "localId": hit.map(|h| h.0.clone()),
+                    // 若这条依赖对应本游戏的前置框架（如 RED4ext / CET / ArchiveXL），带上框架名供前端一键安装
+                    "framework": fw.map(|f| f.name),
+                    "canDownload": fw.map(|f| f.repo.is_some()).unwrap_or(false),
                 })
             })
             .collect();
@@ -3380,7 +3489,7 @@ impl ModsHandle {
         }
     }
 
-    /// 把一条 nxm 链接加入下载队列（立即返回，后台线程串行下载）。
+    /// 把一条 nxm 链接加入下载队列（立即返回，后台线程池并发下载，并发数见 downloadConcurrency）。
     /// 下载记录先以 `queued` 入表，随后更新为 downloading → done / error，前端下载列表实时显示。
     fn nxm_enqueue(self: &Arc<Self>, args: &Value) -> Result<Value, KernelError> {
         let url = str_arg(args, "url")?;
@@ -3389,6 +3498,39 @@ impl ModsHandle {
         if key.trim().is_empty() {
             return Err(KernelError::Module("还没填 N 网 API key（设置 → N 网）".into()));
         }
+        self.enqueue_link(link, key)
+    }
+
+    /// 应用内直接下载某个 N 网 MOD（N 网依赖列表里点「加入下载列表」）：
+    /// 取该 MOD 最新 MAIN 文件，用 API key 换直链；应用内直接下载需要 Premium 账号，
+    /// 免费账号会在下载记录里得到明确提示（回网页点「Mod Manager Download」）。
+    fn nxm_enqueue_mod(self: &Arc<Self>, args: &Value) -> Result<Value, KernelError> {
+        let game = str_arg(args, "game")?;
+        let mod_id = args
+            .get("modId")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .ok_or_else(|| KernelError::Module("missing modId".into()))?;
+        let key = self.setting("nexusApiKey").unwrap_or_default();
+        if key.trim().is_empty() {
+            return Err(KernelError::Module(
+                "还没填 N 网 API key（设置 → N 网），填好后可把依赖加入下载列表".into(),
+            ));
+        }
+        let (file_id, _version, _name) =
+            nexus::latest_main("https://api.nexusmods.com", &key, &game, mod_id)?;
+        let link = nexus::NxmLink {
+            game,
+            mod_id,
+            file_id,
+            key: String::new(),
+            expires: String::new(),
+            user_id: None,
+        };
+        self.enqueue_link(link, key)
+    }
+
+    /// 把已解析好的链接写入下载记录并入队
+    fn enqueue_link(self: &Arc<Self>, link: nexus::NxmLink, key: String) -> Result<Value, KernelError> {
         let mods_dir = self.mods_dir()?;
         let dest_dir = mods_dir.join("downloads");
         let id = self.db.with_conn(|conn| {
@@ -3426,20 +3568,26 @@ impl ModsHandle {
         }))
     }
 
-    /// 队列没有工作线程在跑且有待下载任务时，拉起一个后台线程（串行处理队列）
+    /// 同时下载的最大任务数：设置项 downloadConcurrency，默认 5，范围 1–10
+    fn download_concurrency(&self) -> usize {
+        self.setting("downloadConcurrency")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(5)
+            .clamp(1, 10)
+    }
+
     fn kick_downloads(self: &Arc<Self>) {
+        let conc = self.download_concurrency();
         let spawn = {
             let Ok(mut st) = self.downloads.lock() else {
                 return;
             };
-            if st.running || st.queue.is_empty() {
-                false
-            } else {
-                st.running = true;
-                true
-            }
+            // 空槽位与待处理任务数取小：避免只有一个任务却开满并发线程
+            let want = (conc - st.workers.min(conc)).min(st.queue.len());
+            st.workers += want;
+            want
         };
-        if spawn {
+        for _ in 0..spawn {
             let h = self.clone();
             std::thread::spawn(move || h.download_worker());
         }
@@ -3454,7 +3602,7 @@ impl ModsHandle {
                 match st.queue.pop_front() {
                     Some(j) => j,
                     None => {
-                        st.running = false;
+                        st.workers = st.workers.saturating_sub(1);
                         return;
                     }
                 }
@@ -3981,13 +4129,33 @@ impl ModsHandle {
     fn frameworks(&self) -> Result<Value, KernelError> {
         let profile = self.active_game();
         let game = PathBuf::from(self.settings_get()["gameDir"].as_str().unwrap_or(""));
+        // 库里已有的 MOD（含从 GitHub 自动下载安装的前置框架）：当游戏目录尚未部署时也算「已安装」
+        let gid = profile.id;
         let mut items = Vec::new();
         for f in profile.frameworks {
-            let present = !game.as_os_str().is_empty()
+            let deployed = !game.as_os_str().is_empty()
                 && (game.join(f.path).exists()
                     || f.alts.iter().any(|alt| game.join(alt).exists()));
+            let lib_hit: Option<bool> = self.db.with_conn(|conn| {
+                let enabled: Option<i64> = conn
+                    .query_row(
+                        "SELECT enabled FROM mods_item
+                          WHERE game_id=?1 AND kind='mod' AND lower(name)=lower(?2)
+                          ORDER BY created_at DESC LIMIT 1",
+                        params![gid, f.name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(enabled.map(|v| v == 1))
+            }).ok().flatten();
+            let in_library = lib_hit.is_some();
+            let enabled = lib_hit.unwrap_or(false);
+            // 已安装 = 游戏目录里已有文件，或库里已装且启用（等待点「部署」写入游戏目录）
+            let present = deployed || enabled;
             items.push(json!({
                 "name": f.name, "path": f.path, "present": present, "required": f.required,
+                "deployed": deployed, "inLibrary": in_library, "enabled": enabled,
                 "repo": f.repo,
                 "canDownload": f.repo.is_some(),
                 "pageUrl": f.repo.map(|r| format!("https://github.com/{r}/releases/latest")),
@@ -6097,6 +6265,10 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.nxm_enqueue(&args)
             }),
+            wrap("nxm_enqueue_mod", {
+                let h = self.handle.clone();
+                move |args| h.nxm_enqueue_mod(&args)
+            }),
             wrap("download_list", {
                 let h = self.handle.clone();
                 move |_| h.download_list()
@@ -6871,11 +7043,13 @@ mod tests {
         assert!(out["path"].as_str().unwrap().ends_with("red4ext-1.39.2.zip"));
         assert!(out["path"].as_str().unwrap().contains("frameworks"));
 
-        // 未部署前体检仍显示缺失
+        // 未部署前：库里已装且启用 → 体检识别为已安装（deployed=false，游戏目录里还没文件）
         let before_deploy = call(&db, &reg, "frameworks", json!({})).unwrap();
         let red0 = before_deploy["items"].as_array().unwrap().iter()
             .find(|i| i["name"] == "RED4ext").unwrap();
-        assert_eq!(red0["present"], false, "未部署前游戏目录里还没有这个前置");
+        assert_eq!(red0["present"], true, "库里已装且启用应识别为已安装");
+        assert_eq!(red0["deployed"], false, "未部署前游戏目录里还没有这个前置");
+        assert!(!game.join("red4ext/RED4ext.dll").exists());
         call(&db, &reg, "deploy", json!({})).unwrap();
         assert!(game.join("red4ext/RED4ext.dll").is_file(), "点部署后才落到游戏目录");
         assert_eq!(std::fs::read(game.join("red4ext/RED4ext.dll")).unwrap(), b"RED4EXT-DLL");
@@ -6964,6 +7138,31 @@ mod tests {
             .find(|i| i["name"] == "Input Loader")
             .unwrap();
         assert_eq!(il["present"], true, "旧版 r6/input 布局应视为 Input Loader 已安装");
+
+        // 从 GitHub 下载安装进库（还没部署到游戏目录）的前置框架也要识别为已安装
+        let axl = call(&db, &reg, "mod_create_empty", json!({ "name": "ArchiveXL" })).unwrap();
+        let axl_id = axl["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "mod_set_enabled", json!({ "id": axl_id, "enabled": true })).unwrap();
+        let f4 = call(&db, &reg, "frameworks", json!({})).unwrap();
+        let ax = f4["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "ArchiveXL")
+            .unwrap();
+        assert_eq!(ax["present"], true, "库里已装且启用 = 已安装");
+        assert_eq!(ax["inLibrary"], true);
+        assert_eq!(ax["deployed"], false, "还没部署到游戏目录");
+        // 停用后又不算已安装（未部署且库里停用）
+        call(&db, &reg, "mod_set_enabled", json!({ "id": axl_id, "enabled": false })).unwrap();
+        let f5 = call(&db, &reg, "frameworks", json!({})).unwrap();
+        let ax2 = f5["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "ArchiveXL")
+            .unwrap();
+        assert_eq!(ax2["present"], false);
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -8408,6 +8607,53 @@ mod tests {
         let a_row = items.iter().find(|i| i["name"] == "前置 A").unwrap();
         assert_eq!(a_row["inLibrary"], true);
 
+        // GitHub 前置框架别名：库里叫 "CET" / "RED4ext"，依赖里写 "Cyber Engine Tweaks" / "Archive XL" 也要认得
+        let cet = call(&db, &reg, "mod_create_empty", json!({ "name": "CET" })).unwrap();
+        let cet_id = cet["id"].as_str().unwrap().to_string();
+        call(&db, &reg, "mod_set_enabled", json!({ "id": cet_id, "enabled": true })).unwrap();
+        let c = call(&db, &reg, "mod_create_empty", json!({ "name": "依赖框架的 MOD" })).unwrap();
+        let ic = c["id"].as_str().unwrap().to_string();
+        call(
+            &db,
+            &reg,
+            "require_set",
+            json!({ "id": ic, "names": ["Cyber Engine Tweaks", "Archive XL"] }),
+        )
+        .unwrap();
+        let l2 = call(&db, &reg, "require_list", json!({ "id": ic })).unwrap();
+        let items2 = l2["items"].as_array().unwrap();
+        let cet_row = items2.iter().find(|i| i["name"] == "Cyber Engine Tweaks").unwrap();
+        assert_eq!(cet_row["inLibrary"], true, "别名 CET 应识别为已安装：{l2}");
+        assert_eq!(cet_row["enabled"], true);
+        let ax_row = items2.iter().find(|i| i["name"] == "Archive XL").unwrap();
+        assert_eq!(ax_row["inLibrary"], false);
+        let r2 = call(&db, &reg, "mods_check_requires", json!({})).unwrap();
+        assert!(
+            !r2["missing"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["require"] == "Cyber Engine Tweaks"),
+            "依赖体检也要认框架别名：{r2}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 同时下载数量：默认 5，范围 1–10 并持久化
+    #[test]
+    fn download_concurrency_setting_defaults_and_clamps() {
+        let (db, reg, base) = setup();
+        let get = call(&db, &reg, "settings_get", json!({})).unwrap();
+        assert_eq!(get["downloadConcurrency"], 5);
+        let set = call(&db, &reg, "settings_set", json!({ "downloadConcurrency": 12 })).unwrap();
+        assert_eq!(set["downloadConcurrency"], 10);
+        let set = call(&db, &reg, "settings_set", json!({ "downloadConcurrency": 0 })).unwrap();
+        assert_eq!(set["downloadConcurrency"], 1);
+        let set = call(&db, &reg, "settings_set", json!({ "downloadConcurrency": 3 })).unwrap();
+        assert_eq!(set["downloadConcurrency"], 3);
+        let e = call(&db, &reg, "settings_set", json!({ "downloadConcurrency": "abc" })).unwrap_err();
+        assert!(e.to_string().contains("必须是数字"), "{e}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -8619,6 +8865,8 @@ mod tests {
         )
         .unwrap();
         let mid = main["id"].as_str().unwrap().to_string();
+        // 从 GitHub 安装进库的前置框架（库里叫 RED4ext，没有 nexus_id）
+        call(&db, &reg, "mod_create_empty", json!({ "name": "RED4ext" })).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let api = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -8648,10 +8896,11 @@ mod tests {
                         "data": { "mod": {
                             "name": "Main Mod",
                             "modRequirements": {
-                                "nexusRequirements": { "totalCount": 3, "nodes": [
+                                "nexusRequirements": { "totalCount": 4, "nodes": [
                                     { "modId": "107", "gameId": "3333", "modName": "Cyber Engine Tweaks", "url": "", "externalRequirement": false, "notes": "" },
                                     { "modId": "999", "gameId": "3333", "modName": "Missing Dep", "url": "", "externalRequirement": false, "notes": "需要它" },
-                                    { "modId": null, "gameId": "0", "modName": "外部工具", "url": "https://example.com/tool", "externalRequirement": true, "notes": "" }
+                                    { "modId": null, "gameId": "0", "modName": "外部工具", "url": "https://example.com/tool", "externalRequirement": true, "notes": "" },
+                                    { "modId": null, "gameId": "0", "modName": "RED4ext", "url": "https://github.com/WopsS/RED4ext/releases/latest", "externalRequirement": true, "notes": "" }
                                 ]},
                                 "dlcRequirements": [
                                     { "gameExpansion": { "name": "Phantom Liberty" }, "notes": "资料片" }
@@ -8689,7 +8938,7 @@ mod tests {
         assert_eq!(out["modId"], 41666);
         assert_eq!(out["modName"], "Main Mod");
         let items = out["items"].as_array().unwrap();
-        assert_eq!(items.len(), 4, "3 个 N 网节点 + 1 个 DLC：{out}");
+        assert_eq!(items.len(), 5, "4 个 N 网节点 + 1 个 DLC：{out}");
         assert_eq!(items[0]["name"], "Cyber Engine Tweaks");
         assert_eq!(items[0]["kind"], "mod");
         assert_eq!(items[0]["inLibrary"], true, "库里已有 CET 且按 modId 匹配");
@@ -8701,9 +8950,15 @@ mod tests {
         assert_eq!(items[2]["kind"], "external");
         assert_eq!(items[2]["modId"], Value::Null, "站外依赖没有 N 网 modId");
         assert_eq!(items[2]["url"], "https://example.com/tool");
-        assert_eq!(items[3]["kind"], "dlc");
-        assert_eq!(items[3]["name"], "Phantom Liberty");
-        assert_eq!(items[3]["notes"], "资料片");
+        // GitHub 前置框架（外链）也要映射到本游戏框架，并能识别库里已安装
+        assert_eq!(items[3]["name"], "RED4ext");
+        assert_eq!(items[3]["kind"], "external");
+        assert_eq!(items[3]["inLibrary"], true, "库里已装 RED4ext 应识别为已安装：{out}");
+        assert_eq!(items[3]["framework"], "RED4ext");
+        assert_eq!(items[3]["canDownload"], true);
+        assert_eq!(items[4]["kind"], "dlc");
+        assert_eq!(items[4]["name"], "Phantom Liberty");
+        assert_eq!(items[4]["notes"], "资料片");
 
         // 本地 MOD（没有 N 网来源）要明确报错，不发请求
         let local = call(&db, &reg, "mod_create_empty", json!({ "name": "本地" })).unwrap();

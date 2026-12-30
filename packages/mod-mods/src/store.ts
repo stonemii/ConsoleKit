@@ -96,6 +96,10 @@ export interface NexusRequirementRow {
   inLibrary: boolean
   enabled: boolean
   localId?: string | null
+  /** 若这条依赖对应本游戏的前置框架（如 RED4ext / CET），给出框架名，可一键从 GitHub 安装 */
+  framework?: string | null
+  /** 该框架是否有可自动下载的官方 GitHub 发布包 */
+  canDownload?: boolean
 }
 
 export interface NexusRequirementsPayload {
@@ -164,6 +168,8 @@ export interface ModsSettings {
   gameDir: string
   modsDir: string
   installKind: InstallKind
+  /** 同时下载的最大任务数（全局设置，默认 5，范围 1–10） */
+  downloadConcurrency: number
   gameDirExists: boolean
   manifestDir: string
   backupDir: string
@@ -235,7 +241,13 @@ export interface LoadOrder {
 export interface FrameworkItem {
   name: string
   path: string
+  /** 是否已安装：游戏目录已有文件，或库里已装且启用（等待点「部署」写入游戏目录） */
   present: boolean
+  /** 游戏目录里已有该框架文件（真正部署过） */
+  deployed?: boolean
+  /** MOD 库里已有同名前置框架条目（无论是从 GitHub 自动下载还是手动安装） */
+  inLibrary?: boolean
+  enabled?: boolean
   required: boolean
   /** 官方 GitHub 仓库（owner/repo）；null 表示随游戏附带或没有可自动下载的发布包 */
   repo?: string | null
@@ -384,7 +396,9 @@ export const useModsStore = defineStore('mods', {
     },
 
     async saveSettings(
-      patch: Partial<Pick<ModsSettings, 'gameId' | 'gameDir' | 'modsDir' | 'installKind'>>
+      patch: Partial<
+        Pick<ModsSettings, 'gameId' | 'gameDir' | 'modsDir' | 'installKind' | 'downloadConcurrency'>
+      >
     ) {
       this.settings = await ipc<ModsSettings>('mods', 'settings_set', patch as Record<string, unknown>)
       await this.load()
@@ -742,6 +756,17 @@ export const useModsStore = defineStore('mods', {
         modId: number
         fileId: number
       }>('mods', 'nxm_enqueue', { url })
+    },
+
+    /** 应用内直接下载某个 N 网 MOD（依赖列表一键加入下载队列；需要 N 网 API key，直接下载需 Premium） */
+    async enqueueNexusMod(game: string, modId: number) {
+      return await ipc<{
+        id: number
+        status: string
+        game: string
+        modId: number
+        fileId: number
+      }>('mods', 'nxm_enqueue_mod', { game, modId })
     },
 
     async setNexusKey(key: string) {

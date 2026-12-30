@@ -834,3 +834,21 @@ pub struct GameProfile {
 - **表头字号**：列表表头由 10px 调到 32px 行高、11px 加粗等宽字体。
 - **MOD 设置里的 N 网 Key 输入框**：加高到 36px，加「已保存 / 未设置」状态胶囊徽标，说明文字独立成块并与主体区分，
   支持回车保存、空值禁用保存。
+
+## 并发下载、依赖页一键下载与前置识别（v0.4.22）
+
+- **下载队列并发化**：`DownloadState` 由单工作线程改为线程池（`workers` 计数），并发上限读全局设置
+  `downloadConcurrency`（默认 5，范围 1–10，保存在应用设置里）；「MOD 设置」新增「同时下载数量」下拉，
+  `settings_set` 改完立即 `kick_downloads()` 生效。队列仍统一由 `active`/`queue` 管理，状态与事件不变。
+- **下载列表「安装」按钮看不清**：弹窗被 Teleport 到 `body`，拿不到 `.mods-page` 上的 `--m-*` 令牌，
+  `.dl-mini.primary` 的 `var(--m-gold)` 失效退成透明背景 + 深色文字，和暗底几乎一样。
+  在 `html[data-ck-shell][data-module='mods']` 补齐整套 `--m-*` 令牌，并给 `.dl-mini.primary` 固定金底/深字/描边与 hover。
+- **N 网依赖页可直接加入下载列表**：后端新增 `nxm_enqueue_mod { game, modId }`：用 API key 调 `files.json` 取最新 MAIN
+  文件后入队；`nexus::download_with_progress` 在 link 没有 `key/expires` 时不再拼查询参数（应用内直接下载，需 Premium；
+  免费账号 403 时给出「回网页点 Mod Manager Download」提示）。依赖列表每行未安装的站内依赖增加「加入下载列表」，
+  已下载/下载中显示状态；对应本游戏前置框架的 GitHub 外链依赖增加「下载前置」按钮（走 `framework_download`）。
+- **GitHub 前置框架识别为已安装**：`frameworks()` 的 `present` 改为「游戏目录已有文件 **或** 库里有同名框架 MOD 且已启用」，
+  并返回 `deployed` / `inLibrary` / `enabled`（未部署时界面显示「已安装 · 待部署」）。
+  `require_list` / `mods_check_requires` / `nexus_requirements` 统一按「精确名 → 归一化名（忽略空格/横线）→
+  框架别名/仓库映射」匹配库中 MOD；别名覆盖 CET↔Cyber Engine Tweaks、Input Loader、REDmod、Archive XL 等，
+  N 网外链 URL 命中框架 GitHub 仓库也能映射（返回 `framework` / `canDownload` 供前端一键安装）。

@@ -35,6 +35,7 @@ import {
   type LabelRow,
   type ModRow,
   type NexusRequirementsPayload,
+  type NexusRequirementRow,
   type ProfileRow,
 } from '../store'
 
@@ -100,7 +101,12 @@ function toggleLabelFilter(id: string) {
 }
 const selectedId = ref('')
 const settingsOpen = ref(false)
-const form = ref({ gameDir: '', modsDir: '', installKind: 'hardlink' as 'hardlink' | 'copy' })
+const form = ref({
+  gameDir: '',
+  modsDir: '',
+  installKind: 'hardlink' as 'hardlink' | 'copy',
+  downloadConcurrency: 5,
+})
 const newEmptyName = ref('')
 const emptyOpen = ref(false)
 const catDraft = ref('')
@@ -169,6 +175,8 @@ const nxReqError = ref('')
 const nxReqData = ref<NexusRequirementsPayload | null>(null)
 const nxReqPicked = ref<string[]>([])
 const nxReqTarget = ref<ModRow | null>(null)
+/** 依赖行里正在执行下载/安装的键（m<modId> 或 f<框架名>） */
+const nxReqBusyKey = ref('')
 
 /** 安装流程：先预览再确认 */
 
@@ -1015,6 +1023,7 @@ function syncForm() {
     gameDir: s?.gameDir ?? '',
     modsDir: s?.modsDir ?? '',
     installKind: s?.installKind ?? 'hardlink',
+    downloadConcurrency: s?.downloadConcurrency ?? 5,
   }
 }
 
@@ -1524,6 +1533,79 @@ async function saveNexusReq() {
     store.flash('info', `已写入 ${r.count} 个依赖（勾选 ${nxReqPicked.value.length} 个）`)
   } catch (e) {
     store.flash('error', String(e))
+  }
+}
+
+/** 依赖项在下载列表里的最新记录（按当前游戏 + N 网 modId 匹配） */
+function depDownloadRow(it: NexusRequirementRow): DownloadRow | null {
+  if (it.modId == null || !nxReqData.value) return null
+  const game = nxReqData.value.game
+  return (
+    store.downloads.find(
+      (d) => String(d.game).toLowerCase() === game.toLowerCase() && d.modId === it.modId
+    ) ?? null
+  )
+}
+
+function depDlText(it: NexusRequirementRow): string {
+  const d = depDownloadRow(it)
+  if (!d) return ''
+  if (d.status === 'queued') return '排队中'
+  if (d.status === 'downloading') return '下载中'
+  if (d.status === 'done') return '已下载'
+  return '下载失败'
+}
+
+/** 刷新 N 网依赖列表但不重置勾选（下载/安装完依赖后标出「已在库」） */
+async function refreshNexusReqQuiet() {
+  const t = nxReqTarget.value
+  if (!t) return
+  try {
+    nxReqData.value = await store.nexusRequirements(t.id)
+  } catch {
+    /* 静默：保留旧列表即可 */
+  }
+}
+
+/** 依赖行：把 N 网依赖直接加入下载队列 */
+async function queueNexusDep(it: NexusRequirementRow) {
+  const data = nxReqData.value
+  if (!data || it.modId == null) return
+  const key = `m${it.modId}`
+  if (nxReqBusyKey.value) return
+  nxReqBusyKey.value = key
+  try {
+    const row = depDownloadRow(it)
+    if (row && (row.status === 'queued' || row.status === 'downloading')) {
+      store.flash('info', `「${it.name}」已经在下载队列中`)
+      return
+    }
+    if (row && row.status === 'done' && row.fileExists) {
+      store.flash('info', `「${it.name}」已下载过，可直接在下载列表里安装`)
+      return
+    }
+    await store.enqueueNexusMod(data.game, it.modId)
+    await store.loadDownloads().catch(() => {})
+    store.flash('info', `「${it.name}」已加入下载列表`)
+  } catch (e) {
+    store.flash('error', cleanIpcError(e))
+  } finally {
+    nxReqBusyKey.value = ''
+  }
+}
+
+/** 依赖行：从 GitHub 安装对应的前置框架（RED4ext / CET 等） */
+async function queueNxFramework(it: NexusRequirementRow) {
+  if (!it.framework) return
+  const key = `f${it.framework}`
+  if (nxReqBusyKey.value) return
+  nxReqBusyKey.value = key
+  try {
+    if (!frameworks.value) await refreshCenter()
+    await autoDownloadFrameworks([it.framework])
+    await refreshNexusReqQuiet()
+  } finally {
+    nxReqBusyKey.value = ''
   }
 }
 
@@ -2282,7 +2364,9 @@ function nexusPageOf(game: string) {
 }
 
 function cleanIpcError(e: unknown): string {
-  return String((e as { message?: string })?.message ?? e).replace(/^module error:\s*/, '')
+  return String((e as { message?: string })?.message ?? e)
+    .replace(/^.*?mods__[a-z_]+ failed:\s*/, '')
+    .replace(/^module error:\s*/, '')
 }
 
 /**
@@ -4445,19 +4529,19 @@ function kb(n: number): string {
       @close="nxReqOpen = false"
     >
       <p class="dlg-hint">
-        通过 N 网公开 GraphQL 读取这个 MOD 的 Requirements（不需要 API key）。勾选后写入本地「依赖声明」。
+        通过 N 网公开 GraphQL 读取这个 MOD 的 Requirements（不需要 API key）。勾选后写入本地「依赖声明」；
+        未安装的依赖可点「加入下载列表」直接排队下载，对应 GitHub 前置框架可点「下载前置」自动安装。
       </p>
       <div v-if="nxReqLoading" class="tree-more">正在读取 N 网依赖列表…</div>
       <div v-else-if="nxReqError" class="warn-line">{{ nxReqError }}</div>
       <template v-else-if="nxReqData">
         <div v-if="!nxReqData.items.length" class="tree-more">N 网这个 MOD 没有列出任何依赖</div>
         <div v-else class="nxreq-list">
-          <button
+          <div
             v-for="it in nxReqData.items"
             :key="`${it.kind}:${it.name}`"
             class="nxreq-row"
             :class="{ on: nxReqPicked.includes(it.name) }"
-            type="button"
             @click="toggleNxReqPick(it.name)"
           >
             <span class="pick" :class="{ on: nxReqPicked.includes(it.name) }">{{
@@ -4474,7 +4558,35 @@ function kb(n: number): string {
                 {{ it.inLibrary ? (it.enabled ? '已在库' : '已装未启用') : '未安装' }}
               </span>
             </span>
-          </button>
+            <span class="nxreq-actions">
+              <template v-if="it.kind === 'mod' && it.modId && !it.inLibrary">
+                <span v-if="depDlText(it)" class="pill" :class="depDownloadRow(it)?.status === 'error' ? 'danger' : 'ok'">
+                  {{ depDlText(it) }}
+                </span>
+                <button
+                  v-else
+                  class="nxreq-dl"
+                  type="button"
+                  :disabled="!!nxReqBusyKey"
+                  title="用 API key 直接下载该依赖（应用内直接下载需要 N 网 Premium 账号；免费账号请在网页点 Mod Manager Download）"
+                  @click.stop="queueNexusDep(it)"
+                >
+                  {{ nxReqBusyKey === `m${it.modId}` ? '加入中…' : '加入下载列表' }}
+                </button>
+              </template>
+              <template v-else-if="it.framework && it.canDownload && !it.inLibrary">
+                <button
+                  class="nxreq-dl"
+                  type="button"
+                  :disabled="!!nxReqBusyKey"
+                  :title="`从 GitHub 官方发布安装前置框架 ${it.framework}`"
+                  @click.stop="queueNxFramework(it)"
+                >
+                  {{ nxReqBusyKey === `f${it.framework}` ? '安装中…' : '下载前置' }}
+                </button>
+              </template>
+            </span>
+          </div>
         </div>
       </template>
       <template #foot>
@@ -4485,6 +4597,9 @@ function kb(n: number): string {
           @click="nxReqTarget && openNexusReq(nxReqTarget)"
         >
           重试
+        </button>
+        <button class="btn ghost" type="button" @click="nxReqOpen = false; openDownloads()">
+          下载列表
         </button>
         <button class="btn ghost" type="button" @click="nxReqOpen = false">取消</button>
         <button
@@ -4959,7 +5074,9 @@ function kb(n: number): string {
               <template v-else-if="fwTask(f.name).state === 'error'">
                 <span class="fw-err" :title="fwTask(f.name).error">失败</span>
               </template>
-              <template v-else-if="f.present">已安装</template>
+              <template v-else-if="f.present">
+                已安装<span v-if="!f.deployed" class="muted"> · 待部署</span>
+              </template>
               <template v-else-if="f.canDownload">
                 <button
                   class="fw-dl"
@@ -4978,7 +5095,7 @@ function kb(n: number): string {
         <p v-for="e in fwErrors" :key="e" class="warn-line">{{ e }}</p>
         <p v-for="w in frameworks.warnings" :key="w" class="warn-line">{{ w }}</p>
         <p class="dlg-hint">
-          自动下载走各前置的官方 GitHub 发布（不需要 N 网 key / Premium）：下载后自动入库、启用并部署到游戏目录；
+          自动下载走各前置的官方 GitHub 发布（不需要 N 网 key / Premium）：下载后自动入库并启用，点「部署」写入游戏目录；
           REDmod 随游戏附带，若缺失请用游戏启动器校验文件完整性。
         </p>
         <p v-if="store.settings && !store.settings.gameDirExists" class="dlg-hint">
@@ -5561,6 +5678,15 @@ function kb(n: number): string {
       </label>
       <p class="dlg-hint">
         跨盘时硬链接会失败（EXDEV），部署时会自动降级为复制并提示。
+      </p>
+      <label class="field">
+        <span>同时下载数量（下载列表队列的并发下载数，默认 5）</span>
+        <select v-model.number="form.downloadConcurrency">
+          <option v-for="n in 10" :key="n" :value="n">{{ n }} 个任务同时下载</option>
+        </select>
+      </label>
+      <p class="dlg-hint">
+        多个 MOD 一起下载时最多同时跑这么多个；调小可以避免占满带宽，保存后立即生效。
       </p>
       <div class="nk-field">
         <div class="nk-head">
@@ -9540,10 +9666,16 @@ function kb(n: number): string {
   cursor: not-allowed;
 }
 .dl-mini.primary {
-  border-color: transparent;
-  background: linear-gradient(92deg, var(--m-gold), #ffc061);
-  color: #221a02;
+  border-color: #ffe9a8;
+  background: linear-gradient(92deg, #ffd75e, #ffb347);
+  color: #1d1401;
   font-weight: 800;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
+}
+.dl-mini.primary:hover:not(:disabled) {
+  border-color: #fff6d8;
+  background: linear-gradient(92deg, #ffe07a, #ffc061);
+  color: #1d1401;
 }
 .dl-mini.danger {
   color: #ff8aac;
@@ -9853,6 +9985,32 @@ function kb(n: number): string {
   color: var(--ck-danger);
   border-color: color-mix(in srgb, var(--ck-danger) 35%, transparent);
   background: var(--ck-danger-soft);
+}
+.nxreq-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.nxreq-dl {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--ck-accent, #ffd75e);
+  color: var(--ck-accent-contrast, #221a02);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-family: var(--ck-font);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.nxreq-dl:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.nxreq-dl:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* ---- 标签列（独立一列，带清晰标签图标） ---- */
@@ -10624,6 +10782,23 @@ function kb(n: number): string {
  * ========================================================================== */
 html[data-ck-shell][data-module='mods'] {
   color-scheme: dark;
+  /* 与 .mods-page 保持同一套暖黑暗金变量：弹窗/浮层被 Teleport 到 body，
+     拿不到 .mods-page 上的 --m-* 令牌，这里补一份，否则弹窗里的金色按钮等会掉色。 */
+  --m-gold: var(--m-accent, #ffd75e);
+  --m-flare: #ff9f43;
+  --m-bg: #0a0906;
+  --m-panel: rgba(22, 19, 12, 0.88);
+  --m-panel-2: rgba(32, 27, 16, 0.8);
+  --m-line: rgba(255, 215, 94, 0.14);
+  --m-line-2: rgba(255, 224, 130, 0.3);
+  --m-text: #f5f1e6;
+  --m-text-2: #bdb49f;
+  --m-text-3: #8f8873;
+  --m-cyan: var(--m-gold);
+  --m-pink: var(--m-flare);
+  --m-amber: #ffc857;
+  --m-mint: #3df0a5;
+  --m-mono: ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'SF Mono', Consolas, monospace;
   --ck-panel: #1b1710;
   --ck-panel-solid: #1b1710;
   --ck-panel-sunken: rgba(255, 255, 255, 0.045);
