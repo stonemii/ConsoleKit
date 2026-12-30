@@ -95,6 +95,8 @@ pub struct Downloaded {
     /// 实际算出来的
     pub md5_actual: String,
     pub bytes: u64,
+    /// 该文件在 N 网声明的版本号（拿不到为空串）
+    pub version: String,
 }
 
 impl Downloaded {
@@ -529,6 +531,16 @@ pub fn download_with_progress(
     let md5_expected = meta
         .as_ref()
         .and_then(|v| v.get("md5").and_then(|m| m.as_str()).map(|s| s.to_lowercase()));
+    let meta_version = meta
+        .as_ref()
+        .and_then(|v| {
+            v.get("mod_version")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| v.get("version").and_then(|x| x.as_str()))
+        })
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
     let meta_name = meta.as_ref().and_then(|v| {
         v.get("file_name")
             .and_then(|x| x.as_str())
@@ -769,6 +781,7 @@ pub fn download_with_progress(
         md5_expected,
         md5_actual,
         bytes: total,
+        version: meta_version,
     })
 }
 
@@ -819,6 +832,28 @@ pub fn latest_main(
     }
     let (_, file_id, version, name) = best.ok_or_else(|| bad(format!("MOD {mod_id} 没有 MAIN 文件")))?;
     Ok((file_id, version, name))
+}
+
+/// 指定文件的版本号：`/v1/games/<game>/mods/<mod_id>/files/<file_id>.json`
+/// 返回 `mod_version` / `version`（都可能缺省，拿不到返回空串）。
+pub fn file_version(
+    api_base: &str,
+    api_key: &str,
+    game: &str,
+    mod_id: i64,
+    file_id: i64,
+) -> Result<String, KernelError> {
+    let url = format!(
+        "{api_base}/v1/games/{game}/mods/{mod_id}/files/{file_id}.json"
+    );
+    let api = agent_for(&url);
+    let v = get_json(&api, &url, api_key)?;
+    Ok(v.get("mod_version")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| v.get("version").and_then(|x| x.as_str()))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default())
 }
 
 /// MOD 元数据里的图片地址：优先 `thumbnail_url`，没有再用 `picture_url`。

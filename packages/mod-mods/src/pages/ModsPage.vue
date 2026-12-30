@@ -43,6 +43,8 @@ const router = useRouter()
 const route = useRoute()
 const store = useModsStore()
 const { shortcut } = usePlatform()
+/** 本次会话是否已尝试回填旧 MOD 版本号（只做一次，后台静默） */
+let versionFillTried = false
 
 /** 分类筛选（多选；'' 表示未分类；空数组 = 全部） */
 const activeCats = ref<string[]>([])
@@ -752,8 +754,8 @@ const profDraft = ref('')
 const tree = ref<Array<{ rel: string; size: number }>>([])
 const busy = ref('')
 const q = ref('')
-const dragFrom = ref(-1)
-const dragTo = ref(-1)
+/** 正在拖动的行 id（按 id 而不是下标：排序视图切换 / 滚动刷新都不会错位） */
+const dragId = ref<string | null>(null)
 const dragging = ref(false)
 const confirmUninstallOpen = ref(false)
 /** MOD 组筛选（多选；对应 store.tags / mods_tag；空数组 = 全部） */
@@ -1053,6 +1055,16 @@ onMounted(async () => {
   await store.load()
   loadCollapsed()
   void store.loadDownloads().catch(() => {})
+  // 旧 MOD 补版本号：库里已有 N 网来源但缺 version 的，按 N 网元数据回填（像 GitHub 前置一样显示 vX.Y.Z）
+  if (store.nexus.hasKey && !versionFillTried) {
+    versionFillTried = true
+    void store
+      .fillVersions()
+      .then((r) => {
+        if (r.updated > 0) void store.refreshModsLight()
+      })
+      .catch(() => {})
+  }
   // 路由里带着游戏（/mods/games/<id>）：以它为准，直接进那款
   const gid = String(route.params.gameId ?? '')
   if (gid && gid !== store.settings?.gameId && store.games.some((g) => g.id === gid)) {
@@ -1421,23 +1433,28 @@ async function commitRenameCategory(c: { id: string; name: string }) {
  * 拖拽排序：整行都能拖（不用非得抓那个小把手），按下后移动超过 4px 才算开始，
  * 这样"点一下选中"不会被误判成拖动。
  *
- * 视图不是「手动顺序」时，拖动意图很明确（就是想整理列表），所以直接切到手动顺序
- * 再继续拖，而不是把用户拦在门外。
+ * 视图不是「手动顺序」时，拖动意图很明确（就是想整理列表），所以直接切到手动顺序再继续拖。
+ * 落点统一用行 id 记录（不用下标）：视图切换、列表刷新都不会把落点对错行；
+ * 拖回自己身上 = 不改顺序（之前会误算成"放到最后"）。
  */
 const dragArm = ref<{ id: string; y: number; started: boolean } | null>(null)
-/** 落点：在第 idx 行的上方还是下方 */
-const dropAt = ref<{ idx: number; after: boolean } | null>(null)
+/** 落点：在目标 id 行上方还是下方 */
+const dropTarget = ref<{ id: string; after: boolean } | null>(null)
+let dragRaf = 0
+let dragPoint = { x: 0, y: 0 }
+/** 拖动结束后短暂抑制 click，避免松手时误选中别的行 */
+let suppressClickUntil = 0
 
-function onRowPointerDown(e: PointerEvent, it: ModRow, idx: number) {
+function onRowPointerDown(e: PointerEvent, it: ModRow | ModRowView) {
   if (e.button !== 0) return
   const t = e.target as HTMLElement
   // 开关、按钮、输入框上的操作不能被拖动劫持
   if (t.closest('button, input, select, textarea, .switch')) return
   if (filtered.value.length < 2) return
   dragArm.value = { id: it.id, y: e.clientY, started: false }
-  dragFrom.value = idx
   window.addEventListener('pointermove', onRowPointerMove)
   window.addEventListener('pointerup', onRowPointerUp, { once: true })
+  window.addEventListener('pointercancel', onRowPointerUp, { once: true })
 }
 
 function onRowPointerMove(e: PointerEvent) {
@@ -1447,53 +1464,81 @@ function onRowPointerMove(e: PointerEvent) {
     if (Math.abs(e.clientY - arm.y) < 4) return
     arm.started = true
     dragging.value = true
+    dragId.value = arm.id
     // 其它视图下拖动 = 明确要整理列表：自动切回手动顺序
     if (!sortingByLoadOrder.value) {
       setSortMode('order')
       store.flash('info', '已切到「手动顺序」，继续拖动即可调整列表顺序')
     }
   }
-  // 用命中的行元素取全局索引：虚拟滚动后 DOM 里只有窗口内那几行，顺序不再等于列表顺序
-  const el = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)?.closest(
-    '.row'
-  ) as HTMLElement | null
-  if (!el || el.dataset.idx === undefined) return
-  const idx = Number(el.dataset.idx)
-  const b = el.getBoundingClientRect()
-  dropAt.value = { idx, after: e.clientY > b.top + b.height / 2 }
-  dragTo.value = idx
+  dragPoint = { x: e.clientX, y: e.clientY }
+  // 每帧最多算一次落点：避免 pointermove 高频触发整表重渲染造成卡顿
+  if (!dragRaf) dragRaf = requestAnimationFrame(updateDropTarget)
 }
 
-async function onRowPointerUp() {
-  window.removeEventListener('pointermove', onRowPointerMove)
+function updateDropTarget() {
+  dragRaf = 0
   const arm = dragArm.value
-  const drop = dropAt.value
-  const from = dragFrom.value
-  dragArm.value = null
-  dropAt.value = null
-  dragging.value = false
-  dragFrom.value = -1
-  dragTo.value = -1
-  if (!arm?.started || !drop) return
-
-  const list = filtered.value
-  const moving = list.find((x) => x.id === arm.id)
-  const overRow = list[drop.idx]
-  if (!moving || !overRow) return
-  // 目标位置 = 落到某行下方时算"它后面"
-  const rest = list.filter((x) => x.id !== moving.id).map((x) => x.id)
-  let pos = rest.indexOf(overRow.id)
-  if (pos < 0) pos = rest.length
-  else if (drop.after) pos += 1
-  const beforeId = rest[pos] ?? null
-  if (beforeId === moving.id) return
-  try {
-    await store.moveMod(moving.id, beforeId)
-  } catch (e) {
-    store.flash('error', String(e))
-  } finally {
-    if (from < 0) return
+  if (!arm?.started || !dragging.value) return
+  const { x, y } = dragPoint
+  // 用命中的行元素取 id（虚拟滚动/过滤后 DOM 顺序不等于列表顺序）
+  const el = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest(
+    '.row'
+  ) as HTMLElement | null
+  const overId = el?.dataset.id ?? ''
+  if (!overId || overId === arm.id) {
+    // 拖回自己身上：不显示插入线，松手也是 no-op
+    if (dropTarget.value) dropTarget.value = null
+  } else {
+    const b = el!.getBoundingClientRect()
+    const after = y > b.top + b.height / 2
+    const cur = dropTarget.value
+    if (!cur || cur.id !== overId || cur.after !== after) {
+      dropTarget.value = { id: overId, after }
+    }
   }
+  // 拖到列表上下边缘时自动滚动
+  const sc = rowsEl.value
+  if (sc) {
+    const sb = sc.getBoundingClientRect()
+    if (y < sb.top + 34) sc.scrollTop -= 16
+    else if (y > sb.bottom - 34) sc.scrollTop += 16
+  }
+}
+
+function resetDrag() {
+  window.removeEventListener('pointermove', onRowPointerMove)
+  window.removeEventListener('pointerup', onRowPointerUp)
+  window.removeEventListener('pointercancel', onRowPointerUp)
+  if (dragRaf) {
+    cancelAnimationFrame(dragRaf)
+    dragRaf = 0
+  }
+  dragArm.value = null
+  dropTarget.value = null
+  dragging.value = false
+  dragId.value = null
+}
+
+function onRowPointerUp() {
+  const arm = dragArm.value
+  const armId = arm?.id ?? ''
+  if (arm?.started) suppressClickUntil = Date.now() + 300
+  const drop = dropTarget.value
+  const wasDragging = !!arm?.started
+  resetDrag()
+  if (!wasDragging || !armId || !drop) return
+  const list = filtered.value
+  const moving = list.find((x) => x.id === armId)
+  const overRow = list.find((x) => x.id === drop.id)
+  if (!moving || !overRow || overRow.id === moving.id) return
+  // 目标位置 = 在「去掉自己后的列表」里，落到目标行之前或之后
+  const rest = list.filter((x) => x.id !== moving.id).map((x) => x.id)
+  const overPos = rest.indexOf(overRow.id)
+  if (overPos < 0) return
+  const pos = drop.after ? overPos + 1 : overPos
+  const beforeId = rest[pos] ?? null
+  void store.moveMod(moving.id, beforeId).catch((e) => store.flash('error', String(e)))
 }
 
 /**
@@ -1723,7 +1768,7 @@ async function queueNexusDep(it: NexusRequirementRow) {
   }
 }
 
-/** 依赖行：从 GitHub 安装对应的前置框架（RED4ext / CET 等） */
+/** 依赖行：从 N 网下载安装对应的前置框架（RED4ext / CET 等；Premium 可应用内直连） */
 async function queueNxFramework(it: NexusRequirementRow) {
   if (!it.framework) return
   const key = `f${it.framework}`
@@ -1736,6 +1781,11 @@ async function queueNxFramework(it: NexusRequirementRow) {
   } finally {
     nxReqBusyKey.value = ''
   }
+}
+
+/** 依赖行：打开 N 网 / 外链页面（免费账号手动点 Mod Manager Download） */
+function openReqPage(it: NexusRequirementRow) {
+  if (it.pageUrl) openUrl(it.pageUrl)
 }
 
 /** 打开「覆盖设置」：拉候选 + 已有规则 */
@@ -2094,6 +2144,8 @@ function exitSelMode() {
 /** 点行：多选模式下切换勾选，支持 Shift 连选 */
 function onRowPick(it: ModRow, idx: number, e: MouseEvent) {
   if (it.kind === 'divider') return
+  // 刚拖完松手的 click 不算点选
+  if (Date.now() < suppressClickUntil) return
   if (!selMode.value) {
     selectedId.value = it.id
     return
@@ -2874,8 +2926,9 @@ async function refreshCenter() {
 }
 
 /**
- * 自动补齐缺失前置：逐个调用后端 `framework_download`（GitHub 官方最新 Release → 下载 →
- * 入库 → 启用 → 增量部署）。每完成一个就刷新列表与体检，进度通过 mods.framework.progress 事件更新。
+ * 自动补齐缺失前置：逐个调用后端 `framework_download`（N 网 MAIN 文件 → 下载 → 入库 → 启用；
+ * 应用内直连需要 N 网 Premium API key，免费账号请点「N 网页面」手动下载）。
+ * 每完成一个就刷新列表与体检，进度通过 mods.framework.progress 事件更新。
  */
 async function autoDownloadFrameworks(names?: string[]) {
   if (fwBusy.value) return
@@ -3912,17 +3965,18 @@ function kb(n: number): string {
           <div
             v-if="it.kind === 'divider'"
             :data-idx="it._idx"
+            :data-id="it.id"
             class="row divider-row"
             :class="{
               'sec-l2': it._level === 2,
               collapsed: it._collapsed,
-              dragging: dragging && dragFrom === it._idx,
-              'drop-before': dragging && dropAt?.idx === it._idx && !dropAt.after,
-              'drop-after': dragging && dropAt?.idx === it._idx && dropAt.after,
+              dragging: dragging && dragId === it.id,
+              'drop-before': dragging && dropTarget?.id === it.id && !dropTarget.after,
+              'drop-after': dragging && dropTarget?.id === it.id && dropTarget.after,
             }"
             :style="secStyle(it._color)"
             @contextmenu.prevent.stop="openCtx($event, it)"
-            @pointerdown="onRowPointerDown($event, it, it._idx)"
+            @pointerdown="onRowPointerDown($event, it)"
             @dblclick="openDividerRename(it)"
           >
             <button
@@ -3985,6 +4039,7 @@ function kb(n: number): string {
             v-else
             :id="'mod-row-' + it.id"
             :data-idx="it._idx"
+            :data-id="it.id"
             role="option"
             :aria-selected="it.id === selectedId"
             class="row"
@@ -3996,14 +4051,14 @@ function kb(n: number): string {
               'sec-first': it._sec?.first,
               'sec-last': it._sec?.last,
               'sec-l2': it._sec?.level === 2,
-              dragging: dragging && dragFrom === it._idx,
-              'drop-before': dragging && dropAt?.idx === it._idx && !dropAt.after,
-              'drop-after': dragging && dropAt?.idx === it._idx && dropAt.after,
+              dragging: dragging && dragId === it.id,
+              'drop-before': dragging && dropTarget?.id === it.id && !dropTarget.after,
+              'drop-after': dragging && dropTarget?.id === it.id && dropTarget.after,
             }"
             :style="it._sec ? secStyle(it._sec.color) : undefined"
             @click="onRowPick(it, it._idx, $event)"
             @contextmenu.prevent.stop="openCtx($event, it)"
-            @pointerdown="onRowPointerDown($event, it, it._idx)"
+            @pointerdown="onRowPointerDown($event, it)"
           >
             <span
               v-if="selMode"
@@ -4672,7 +4727,8 @@ function kb(n: number): string {
     >
       <p class="dlg-hint">
         通过 N 网公开 GraphQL 读取这个 MOD 的 Requirements（不需要 API key）。勾选后写入本地「依赖声明」；
-        未安装的依赖可点「加入下载列表」直接排队下载，对应 GitHub 前置框架可点「下载前置」自动安装。
+        未安装的依赖可点「加入下载列表」直接排队下载；前置框架统一从 N 网获取：点「N 网下载」自动安装
+        （需 N 网 Premium 账号），免费账号点「N 网页面」到网页点 Mod Manager Download，下载完在下载列表安装即可识别。
       </p>
       <div v-if="nxReqLoading" class="tree-more">正在读取 N 网依赖列表…</div>
       <div v-else-if="nxReqError" class="warn-line">{{ nxReqError }}</div>
@@ -4701,7 +4757,27 @@ function kb(n: number): string {
               </span>
             </span>
             <span class="nxreq-actions">
-              <template v-if="it.kind === 'mod' && it.modId && !it.inLibrary">
+              <template v-if="it.framework && it.canDownload && !it.inLibrary">
+                <button
+                  class="nxreq-dl"
+                  type="button"
+                  :disabled="!!nxReqBusyKey"
+                  :title="`从 N 网下载安装前置框架 ${it.framework}（应用内直连需要 Premium 账号；免费账号请点右侧「N 网页面」）`"
+                  @click.stop="queueNxFramework(it)"
+                >
+                  {{ nxReqBusyKey === `f${it.framework}` ? '安装中…' : 'N 网下载' }}
+                </button>
+                <button
+                  v-if="it.pageUrl"
+                  class="nxreq-link"
+                  type="button"
+                  :title="`打开 N 网页面手动下载 ${it.framework}（Mod Manager Download）`"
+                  @click.stop="openReqPage(it)"
+                >
+                  N 网页面 ↗
+                </button>
+              </template>
+              <template v-else-if="it.kind === 'mod' && it.modId && !it.inLibrary">
                 <span v-if="depDlText(it)" class="pill" :class="depDownloadRow(it)?.status === 'error' ? 'danger' : 'ok'">
                   {{ depDlText(it) }}
                 </span>
@@ -4715,16 +4791,24 @@ function kb(n: number): string {
                 >
                   {{ nxReqBusyKey === `m${it.modId}` ? '加入中…' : '加入下载列表' }}
                 </button>
-              </template>
-              <template v-else-if="it.framework && it.canDownload && !it.inLibrary">
                 <button
-                  class="nxreq-dl"
+                  v-if="it.pageUrl"
+                  class="nxreq-link"
                   type="button"
-                  :disabled="!!nxReqBusyKey"
-                  :title="`从 GitHub 官方发布安装前置框架 ${it.framework}`"
-                  @click.stop="queueNxFramework(it)"
+                  title="打开 N 网页面手动下载"
+                  @click.stop="openReqPage(it)"
                 >
-                  {{ nxReqBusyKey === `f${it.framework}` ? '安装中…' : '下载前置' }}
+                  N 网页面 ↗
+                </button>
+              </template>
+              <template v-else-if="it.pageUrl && it.kind !== 'dlc'">
+                <button
+                  class="nxreq-link"
+                  type="button"
+                  title="打开依赖页面"
+                  @click.stop="openReqPage(it)"
+                >
+                  打开页面 ↗
                 </button>
               </template>
             </span>
@@ -5220,10 +5304,10 @@ function kb(n: number): string {
             class="btn ghost sm fw-auto"
             type="button"
             :disabled="fwBusy"
-            :title="`从官方 GitHub 发布自动下载并部署：${downloadableFrameworks.map((f) => f.name).join('、')}`"
+            :title="`从 N 网下载并安装缺失前置（应用内直连需 Premium；免费账号请点各行的「N 网页面」）：${downloadableFrameworks.map((f) => f.name).join('、')}`"
             @click="autoDownloadFrameworks()"
           >
-            {{ fwBusy ? (fwActiveName ? `正在补齐 ${fwActiveName}…` : '补齐中…') : `自动下载缺失前置（${downloadableFrameworks.length}）` }}
+            {{ fwBusy ? (fwActiveName ? `正在补齐 ${fwActiveName}…` : '补齐中…') : `从 N 网下载缺失前置（${downloadableFrameworks.length}）` }}
           </button>
           <span v-else-if="!missingFrameworks.length" class="fw-all-ok">前置已齐全</span>
         </div>
@@ -5253,10 +5337,19 @@ function kb(n: number): string {
                   class="fw-dl"
                   type="button"
                   :disabled="fwBusy"
-                  :title="`从官方 GitHub 发布下载 ${f.name}${f.pageUrl ? `（${f.pageUrl}）` : ''}`"
+                  :title="`从 N 网下载 ${f.name}（应用内直连需 Premium；免费账号请点右侧「N 网页面」）`"
                   @click="autoDownloadFrameworks([f.name])"
                 >
-                  下载
+                  N 网下载
+                </button>
+                <button
+                  v-if="f.pageUrl"
+                  class="fw-page"
+                  type="button"
+                  :title="`打开 N 网页面手动下载 ${f.name}：${f.pageUrl}`"
+                  @click="openUrl(f.pageUrl ?? '')"
+                >
+                  N 网页面 ↗
                 </button>
               </template>
               <template v-else>随游戏附带</template>
@@ -5266,7 +5359,9 @@ function kb(n: number): string {
         <p v-for="e in fwErrors" :key="e" class="warn-line">{{ e }}</p>
         <p v-for="w in frameworks.warnings" :key="w" class="warn-line">{{ w }}</p>
         <p class="dlg-hint">
-          自动下载走各前置的官方 GitHub 发布（不需要 N 网 key / Premium）：下载后自动入库并启用，点「部署」写入游戏目录；
+          前置框架统一从 N 网获取（不再从 GitHub 拉最新版，避免版本兼容问题）：应用内直接下载需要 N 网 API Key 且为 Premium 账号，
+          下载后自动入库并启用，点「部署」写入游戏目录；免费账号可点「N 网页面」到网页点 Mod Manager Download
+          （nxm 链接会自动进入下载列表，安装后自动识别为对应前置）。
           REDmod 随游戏附带，若缺失请用游戏启动器校验文件完整性。
         </p>
         <p v-if="store.settings && !store.settings.gameDirExists" class="dlg-hint">
@@ -7441,6 +7536,25 @@ function kb(n: number): string {
 .fw-dl:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+.fw-page {
+  margin-left: 6px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ck-outline);
+  background: transparent;
+  color: var(--ck-on-surface-2);
+  font-family: var(--ck-font);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease;
+}
+.fw-page:hover {
+  background: var(--ck-surface-2);
+  color: var(--ck-on-surface);
 }
 .order-list {
   display: flex;
@@ -10262,6 +10376,23 @@ function kb(n: number): string {
 .nxreq-dl:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+.nxreq-link {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--ck-outline);
+  background: transparent;
+  color: var(--ck-on-surface-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: var(--ck-font);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.nxreq-link:hover {
+  background: var(--ck-surface-2);
+  color: var(--ck-on-surface);
 }
 
 /* ---- 标签列（独立一列，带清晰标签图标） ---- */

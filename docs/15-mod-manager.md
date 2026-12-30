@@ -498,26 +498,28 @@ tweak 冲突（tweakDB 静态值，两个 MOD 改同一把枪的数值）——�
 - 安装弹窗在「安装中 → 部署中」全程保持打开，显示分阶段进度（安装个数 / 部署百分比），
   部署阶段可「取消部署」，每个包的失败原因当场 flash，不再静默吞掉
 
-### 部署中心自动补齐前置框架（v0.3.95）
+### 部署中心自动补齐前置框架（v0.3.95，v0.4.24 起改走 N 网）
 
-部署中心 → 部署页签 →「前置框架」现在支持一键自动下载缺失框架（赛博朋克 2077 共 8 项体检）：
+部署中心 → 部署页签 →「前置框架」支持一键补齐缺失框架（赛博朋克 2077 共 8 项体检）：
 
-- **来源**：各框架官方 GitHub Releases（公开下载，不需要 N 网 API key / Premium，不消耗 N 网 API 配额）；
-  `game.rs` 的 `Framework` 新增 `repo` 字段绑定上游仓库，`frameworks` 命令下发 `repo / canDownload / pageUrl`：
-  - RED4ext `WopsS/RED4ext`、redscript `jac3km4/redscript`、ArchiveXL `psiberx/cp2077-archive-xl`、
-    TweakXL `psiberx/cp2077-tweak-xl`、Codeware `psiberx/cp2077-codeware`、CET `maximegmd/CyberEngineTweaks`、
-    Input Loader `jackhumbert/cyberpunk2077-input-loader`
-  - REDmod 随游戏附带（`repo: None`），不自动下载，UI 提示用游戏启动器校验文件完整性
+- **来源（v0.4.24 起）**：统一从 **N 网** 下载各前置的 MAIN 文件（不再从 GitHub 拉最新版 Release，避免最新版与游戏版本不兼容）；
+  `game.rs` 的 `Framework` 用 `nexus_mod` 绑定 N 网 MOD id，`frameworks` 命令下发 `nexusModId / canDownload / pageUrl`（N 网页面）：
+  - RED4ext `2380`、redscript `1511`、ArchiveXL `4198`、TweakXL `4197`、Codeware `7780`、CET `107`、Input Loader `4575`
+  - `repo` 字段保留仅用于把依赖里的 GitHub 外链识别为对应框架；原 `github.rs` 下载模块已移除
+  - REDmod 随游戏附带（`nexus_mod: None`），不自动下载，UI 提示用游戏启动器校验文件完整性
 - Input Loader 体检标志路径修正为 `red4ext/plugins/input_loader/input_loader.dll`（v0.2.x 新布局），
   同时把旧版 `r6/input` 与 `r6/cache/inputContexts.xml` 列为备用标志（`Framework.alts`）
-- **选包规则**（`crates/ck-mod-mods/src/github.rs`）：读 `releases/latest`，只选 `.zip`，
-  排除 `pdb / symbols / debug / macos / darwin / linux / arm64 / requirements`，名字带 `windows` 优先
-- **命令 `framework_download { name }`**：`下载缓存到 <MOD库>/downloads/frameworks/`（流式、带进度事件
-  `mods.framework.progress`，校验 zip 文件头、先写 `.part` 再改名）→ 走既有 `install_zip` 解压入库 →
-  回填版本（tag 去 `v`）/作者/sourceUrl/备注 → 归入「基础前置」分类（没有就自动创建）→
-  启用并增量部署到游戏目录；已在游戏目录则直接跳过；库里已有同名框架但被停用，会先尝试启用并同步部署，不重复下载
-- **UI**：块标题右侧「自动下载缺失前置（N）」按钮逐项串行执行，行内显示等待 / 下载百分比 / 安装中 / 已补齐 / 失败；
-  缺失行另有「下载」小按钮；失败原因列在下方；全部齐全显示「前置已齐全」
+- **命令 `framework_download { name }`**：需先填 N 网 API Key；`latest_main` 取 MAIN 文件 → `download_with_progress`
+  下载到 `<MOD库>/downloads/frameworks/`（进度事件 `mods.framework.progress`）→ `install_zip` 入库（带 nexus 来源与版本号）→
+  归入「基础前置」分类（没有就自动创建）→ 启用（不自动部署，等用户点「部署」）；已在游戏目录直接跳过；
+  库里已有对应框架（按 N 网 modId / 框架名 / 别名识别，含手动从 N 网下载安装的）则只启用，不重复下载。
+  应用内直连需 N 网 **Premium** 账号：免费账号返回 403 时会给出提示与 N 网页面 URL
+- **免费账号手动下载**：部署中心与前端的依赖弹窗都提供「N 网页面 ↗」跳转（`https://www.nexusmods.com/cyberpunk2077/mods/<id>?tab=files`），
+  在网页点 Mod Manager Download → nxm 链接自动进下载列表 → 下载列表安装。`install_zip` 会按 `nexus_mod_id`
+  自动把前置框架统一命名为框架名（CET / RED4ext / …）并归入「基础前置」，`frameworks / require_list / mods_check_requires`
+  同时按 N 网 modId、框架名与别名（CET ↔ Cyber Engine Tweaks 等）识别为已安装
+- **UI**：块标题右侧「从 N 网下载缺失前置（N）」按钮逐项串行执行，行内显示等待 / 下载百分比 / 安装中 / 已补齐 / 失败；
+  缺失行另有「N 网下载」与「N 网页面 ↗」按钮；失败原因列在下方；全部齐全显示「前置已齐全」
 - **不卡界面**：`domain_call` 改为 `async` + `spawn_blocking`，所有域命令（N 网下载、部署、前置下载、剪藏同步等）
   不再占 Tauri 主线程，进度事件可实时送达前端
 - 并发保护：`ModsHandle.framework_busy` 保证同一时刻只有一个自动补齐任务
@@ -873,3 +875,25 @@ pub struct GameProfile {
   详情头部增加「N 网下载页 ↗」按钮，右键菜单增加「打开 N 网下载页」，打开 `https://www.nexusmods.com/<game>/mods/<id>?tab=files`。
 - **MOD 别名**：迁移 v19 给 `mods_item` 加 `alias` 列；`mod_update` 接受 `alias`（空串 = 取消别名）；`mod_list` 返回 `alias`。
   编辑弹窗新增「别名」字段；列表、搜索、按名称排序用别名（无别名回退原名），详情标题显示别名并保留「原名：xxx」。
+
+## 拖拽排序、MOD 版本号与前置改走 N 网（v0.4.24）
+
+- **拖拽排序不卡顿、不再误跳末尾**：根因有三处：① 落回自己身上时 `rest.indexOf` 返回 -1，被当成「放到最后」→ 直接跳列表末尾；
+  ② 落点用列表下标记录，排序视图切成「手动顺序」或多选刷新后下标错位；③ 每次拖完都在 `moveMod` 里 `await store.load()` 跑整包 8 个 IPC。
+  现在拖动状态全面改为按行 `id`（`data-id` / `dragId` / `dropTarget.id`），拖回自己 = no-op；`pointermove` 用 `requestAnimationFrame`
+  节流并用 `elementFromPoint` 命中行，拖到容器上下边缘自动滚动；松手时 `moveMod` 先乐观重排本地列表（`store.items` 立即更新），
+  后端 `mod_move` 成功后只后台轻量刷新 `mod_list + category_list`（`refreshModsLight`，带请求序号防旧响应覆盖新拖动）；
+  拖动结束 300ms 内抑制 click 防误选中。
+- **MOD 版本号自动显示（像 GitHub 前置一样）**：
+  - 迁移 v20 给 `mods_download` 加 `version` 列；`nexus::Downloaded` 读取文件元数据里的 `mod_version` / `version`；
+    `nxm_enqueue_mod` 入队时即保存 `latest_main` 返回的版本，下载完成后 `run_download_job` 用文件元数据补齐；`download_list` 返回 `version`。
+  - `install_zip` 接受 `nexus.version` 或按下载记录路径回查版本写入 `mods_item.version`，并同步写入 N 网来源链接；
+    本地 zip 没有 N 网元数据时用 `guess_version_from_name` 从文件名提取（如 `ArchiveXL 1.19.0` → `1.19.0`，不误抓纯数字/日期）。
+  - 新增 `nexus_fill_versions` 命令：对库里已有 N 网来源但 `version` 为空的旧 MOD，按 `nexus_file_id` 查
+    `files/{id}.json`（缺 file_id 回退 `latest_main`）回填版本号，只补空值不覆盖手填；前端进入 MOD 页且已填 N 网 Key 时静默执行一次。
+- **前置框架改从 N 网下载 + 页面跳转**：`Framework` 增加 `nexus_mod`（RED4ext 2380 / redscript 1511 / ArchiveXL 4198 /
+  TweakXL 4197 / Codeware 7780 / CET 107 / Input Loader 4575）；`framework_download` 改为 `latest_main` + `download_with_progress`，
+  不再依赖 GitHub；`frameworks` 返回 `nexusModId / pageUrl`（N 网页面）。部署中心与「N 网依赖列表」弹窗中，缺失前置提供
+  「N 网下载」与「N 网页面 ↗」两个入口（Premium 可应用内直连；免费账号 403 时提示并跳转 N 网页面用 Mod Manager Download）；
+  依赖列表项新增 `pageUrl`，外部依赖也可直接打开页面。`frameworks / framework_library_row / find_lib_match / nexus_requirements`
+  统一支持按 N 网 modId 与别名识别手动从 N 网安装的前置；手动安装的框架自动统一命名并归入「基础前置」。

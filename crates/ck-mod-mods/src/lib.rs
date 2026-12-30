@@ -12,7 +12,6 @@
 pub mod archive;
 pub mod engine;
 pub mod game;
-pub mod github;
 pub mod nexus;
 
 use std::collections::{BTreeMap, HashMap};
@@ -265,6 +264,11 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         // 不参与冲突顺位/依赖匹配，只改展示。
         "ALTER TABLE mods_item ADD COLUMN alias TEXT NOT NULL DEFAULT '';",
     ),
+    (
+        20,
+        // 下载记录带上 N 网文件声明的版本号（安装时写进 MOD 库，列表像 GitHub 前置一样显示 vX.Y.Z）
+        "ALTER TABLE mods_download ADD COLUMN version TEXT NOT NULL DEFAULT '';",
+    ),
 ];
 
 /// 标准 base64 编码（封面只有一张，够用，不为此引依赖）
@@ -465,6 +469,63 @@ fn norm_dep_name(s: &str) -> String {
         .collect()
 }
 
+/// 版本回填查询行：(id, nexus_game, nexus_mod_id, nexus_file_id, source_url)
+type VersionBackfillRow = (String, String, Option<i64>, Option<i64>, String);
+
+/// 从文件名猜版本号（本地 zip 没有 N 网元数据时的兜底）：
+/// 取第一个点分数字段（1–4 段，如 v1.2.3 / 2.0），要求前后是边界，避免误抓长串数字。
+fn guess_version_from_name(name: &str) -> String {
+    let cs: Vec<char> = name.chars().collect();
+    let alnum = |c: char| c.is_ascii_alphanumeric();
+    for i in 0..cs.len() {
+        let mut start = i;
+        if (cs[i] == 'v' || cs[i] == 'V') && i + 1 < cs.len() && cs[i + 1].is_ascii_digit() {
+            if i > 0 && alnum(cs[i - 1]) {
+                continue;
+            }
+            start = i + 1;
+        } else if cs[i].is_ascii_digit() {
+            if i > 0 && alnum(cs[i - 1]) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        let mut j = start;
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        while j < cs.len() {
+            let c = cs[j];
+            if c.is_ascii_digit() {
+                cur.push(c);
+                j += 1;
+            } else if c == '.'
+                && !cur.is_empty()
+                && j + 1 < cs.len()
+                && cs[j + 1].is_ascii_digit()
+            {
+                parts.push(cur.clone());
+                cur.clear();
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if !cur.is_empty() {
+            parts.push(cur);
+        }
+        let end_ok = j >= cs.len() || !alnum(cs[j]);
+        if parts.len() >= 2
+            && parts.len() <= 4
+            && parts.iter().all(|p| p.len() <= 4)
+            && end_ok
+        {
+            return parts.join(".");
+        }
+    }
+    String::new()
+}
+
 /// 把依赖名称 / 外链映射到当前游戏的前置框架（含常见别名，如 CET = Cyber Engine Tweaks）。
 /// GitHub 下载安装的前置框架在库里以框架名入库，N 网依赖列表里的名字/链接不一定一致，这里统一识别。
 fn framework_for_dep<'a>(
@@ -479,6 +540,14 @@ fn framework_for_dep<'a>(
         _ => n,
     };
     let u = url.to_lowercase();
+    // N 网链接：按 modId 直接对到前置框架（如 nexusmods.com/cyberpunk2077/mods/2380 → RED4ext）
+    if let Some((g, mid)) = parse_nexus_source_url(url) {
+        if g.eq_ignore_ascii_case(profile.id) {
+            if let Some(f) = profile.frameworks.iter().find(|f| f.nexus_mod == Some(mid)) {
+                return Some(f);
+            }
+        }
+    }
     for f in profile.frameworks {
         if norm_dep_name(f.name) == target {
             return Some(f);
@@ -492,25 +561,44 @@ fn framework_for_dep<'a>(
     None
 }
 
-/// 库里按依赖名找 MOD：先精确（忽略大小写），再归一化（忽略空格/横线），最后按框架别名/仓库映射。
+/// 前置框架在 N 网上的页面（带 files 标签，方便点「Mod Manager Download」手动下载）
+fn framework_nexus_url(profile_id: &str, f: &game::Framework) -> Option<String> {
+    f.nexus_mod
+        .map(|id| format!("https://www.nexusmods.com/{profile_id}/mods/{id}?tab=files"))
+}
+
+/// 库里按依赖名找 MOD：先精确（忽略大小写），再归一化（忽略空格/横线），最后按框架别名 / N 网 id 映射。
 fn find_lib_match<'a>(
-    lib: &'a [(String, String, bool)],
+    lib: &'a [(String, String, Option<i64>, bool)],
     profile: &game::GameProfile,
     dep: &str,
     url: &str,
-) -> Option<&'a (String, String, bool)> {
-    if let Some(hit) = lib.iter().find(|(_, n, _)| n.eq_ignore_ascii_case(dep)) {
+) -> Option<&'a (String, String, Option<i64>, bool)> {
+    if let Some(hit) = lib.iter().find(|(_, n, _, _)| n.eq_ignore_ascii_case(dep)) {
         return Some(hit);
     }
     let dn = norm_dep_name(dep);
     if !dn.is_empty() {
-        if let Some(hit) = lib.iter().find(|(_, n, _)| norm_dep_name(n) == dn) {
+        if let Some(hit) = lib.iter().find(|(_, n, _, _)| norm_dep_name(n) == dn) {
             return Some(hit);
         }
     }
     let fw = framework_for_dep(profile, dep, url)?;
+    if let Some(mid) = fw.nexus_mod {
+        if let Some(hit) = lib.iter().find(|(_, _, nx, _)| *nx == Some(mid)) {
+            return Some(hit);
+        }
+    }
     let fwn = norm_dep_name(fw.name);
-    lib.iter().find(|(_, n, _)| norm_dep_name(n) == fwn)
+    if let Some(hit) = lib.iter().find(|(_, n, _, _)| norm_dep_name(n) == fwn) {
+        return Some(hit);
+    }
+    // 库里条目用的别名/全称（如 N 网安装的「Cyber Engine Tweaks」对应框架 CET）也认
+    lib.iter().find(|(_, n, _, _)| {
+        framework_for_dep(profile, n, "")
+            .map(|x| x.name == fw.name)
+            .unwrap_or(false)
+    })
 }
 
 /// 缓存文件名片段：只保留 ASCII 字母数字与 `-` `_`，避免游戏 slug 带路径分隔符
@@ -2930,14 +3018,15 @@ impl ModsHandle {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let mut ls = conn
-                .prepare("SELECT id, name, enabled FROM mods_item WHERE game_id=?1 AND kind='mod'")
+                .prepare("SELECT id, name, nexus_mod_id, enabled FROM mods_item WHERE game_id=?1 AND kind='mod'")
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let lib = ls
                 .query_map([gid], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)? == 1,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, i64>(3)? == 1,
                     ))
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?
@@ -2953,7 +3042,7 @@ impl ModsHandle {
                     "name": dep,
                     // 库里能找到 = 本管理器装过（含按别名识别的 GitHub 前置框架）
                     "inLibrary": hit.is_some(),
-                    "enabled": hit.map(|h| h.2).unwrap_or(false),
+                    "enabled": hit.map(|h| h.3).unwrap_or(false),
                 })
             })
             .collect();
@@ -3037,14 +3126,15 @@ impl ModsHandle {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let mut ls = conn
-                .prepare("SELECT id, name, enabled FROM mods_item WHERE game_id=?1 AND kind='mod'")
+                .prepare("SELECT id, name, nexus_mod_id, enabled FROM mods_item WHERE game_id=?1 AND kind='mod'")
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             let lib = ls
                 .query_map([gid], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)? == 1,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, i64>(3)? == 1,
                     ))
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?
@@ -3058,7 +3148,7 @@ impl ModsHandle {
         for (id, name, dep) in rows {
             match find_lib_match(&lib, profile, &dep, "") {
                 None => missing_pairs.push(json!({ "modId": id, "mod": name, "require": dep })),
-                Some((_, _, enabled)) if !*enabled => {
+                Some((_, _, _, enabled)) if !*enabled => {
                     disabled_pairs.push(json!({ "modId": id, "mod": name, "require": dep }))
                 }
                 _ => {}
@@ -3196,13 +3286,23 @@ impl ModsHandle {
                 })
                 .or_else(|| {
                     let f = fw?;
+                    if let Some(mid) = f.nexus_mod {
+                        if let Some(h) = lib.iter().find(|(_, _, nx, _)| *nx == Some(mid)) {
+                            return Some(h);
+                        }
+                    }
                     let fwn = norm_dep_name(f.name);
                     lib.iter().find(|(_, n, _, _)| norm_dep_name(n) == fwn)
                 });
+                // 跳转页面：前置框架统一给 N 网页面；普通依赖用 N 网 url 或外链 url
+                let page_url = fw
+                    .and_then(|f| framework_nexus_url(profile.id, f))
+                    .unwrap_or_else(|| r.url.clone());
                 json!({
                     "name": r.name,
                     "modId": r.mod_id,
                     "url": r.url,
+                    "pageUrl": page_url,
                     "notes": r.notes,
                     "kind": r.kind,
                     "inLibrary": hit.is_some(),
@@ -3210,7 +3310,8 @@ impl ModsHandle {
                     "localId": hit.map(|h| h.0.clone()),
                     // 若这条依赖对应本游戏的前置框架（如 RED4ext / CET / ArchiveXL），带上框架名供前端一键安装
                     "framework": fw.map(|f| f.name),
-                    "canDownload": fw.map(|f| f.repo.is_some()).unwrap_or(false),
+                    // 可自动下载 = 该框架在 N 网上有对应条目（N 网页面跳转 + Premium 直下）
+                    "canDownload": fw.and_then(|f| f.nexus_mod).is_some(),
                 })
             })
             .collect();
@@ -3278,6 +3379,96 @@ impl ModsHandle {
             "checked": items.len(),
             "updates": items.iter().filter(|i| i["hasUpdate"] == true).count(),
             "items": items,
+            "failed": failed,
+        }))
+    }
+
+    /// 回填旧 MOD 的版本号：库里已有 N 网来源但 version 为空的条目，按下载文件/最新 MAIN 的
+    /// N 网元数据补上版本号（列表就能像 GitHub 前置一样显示 vX.Y.Z）。只补空值，不覆盖手填版本。
+    fn nexus_fill_versions(&self) -> Result<Value, KernelError> {
+        self.nexus_fill_versions_with("https://api.nexusmods.com")
+    }
+
+    fn nexus_fill_versions_with(&self, api_base: &str) -> Result<Value, KernelError> {
+        let key = self.setting("nexusApiKey").unwrap_or_default();
+        if key.trim().is_empty() {
+            return Ok(json!({ "checked": 0, "updated": 0, "failed": [] }));
+        }
+        let gid = self.active_game().id;
+        let rows: Vec<VersionBackfillRow> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, nexus_game, nexus_mod_id, nexus_file_id, source_url
+                           FROM mods_item
+                          WHERE game_id=?1 AND kind='mod' AND trim(version)=''
+                            AND (nexus_mod_id IS NOT NULL
+                                 OR lower(source_url) LIKE '%nexusmods.com/%')
+                          ORDER BY sort_order, name LIMIT 40",
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([gid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
+        let mut updated = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for (id, nx_game, nx_mod, nx_file, source_url) in &rows {
+            let Some((game, mid)) = nexus_source_of(nx_game, *nx_mod, source_url, gid) else {
+                continue;
+            };
+            let version = if let Some(fid) = *nx_file {
+                nexus::file_version(api_base, &key, &game, mid, fid).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let version = if version.is_empty() {
+                match nexus::latest_main(api_base, &key, &game, mid) {
+                    Ok((_, v, _)) => v,
+                    Err(e) => {
+                        failed.push(format!("{id}: {e}"));
+                        continue;
+                    }
+                }
+            } else {
+                version
+            };
+            let version = version.trim().to_string();
+            if version.is_empty() {
+                continue;
+            }
+            let n = self
+                .db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE mods_item SET version=?1, updated_at=?2
+                          WHERE id=?3 AND trim(version)=''",
+                        params![version, now_millis(), id],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))
+                })
+                .unwrap_or(0);
+            updated += n;
+        }
+        if updated > 0 {
+            self.changed("version");
+        }
+        Ok(json!({
+            "checked": rows.len(),
+            "updated": updated,
             "failed": failed,
         }))
     }
@@ -3429,12 +3620,13 @@ impl ModsHandle {
         md5_ok: Option<bool>,
         status: &str,
         error: &str,
+        version: &str,
     ) {
         let _ = self.db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO mods_download
-                    (game, mod_id, file_id, name, path, bytes, md5_ok, status, error, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    (game, mod_id, file_id, name, path, bytes, md5_ok, status, error, version, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     game,
                     mod_id,
@@ -3445,6 +3637,7 @@ impl ModsHandle {
                     md5_ok.map(|b| if b { 1i64 } else { 0i64 }),
                     status,
                     error,
+                    version,
                     now_millis(),
                 ],
             )
@@ -3474,6 +3667,7 @@ impl ModsHandle {
                     md5_ok,
                     "done",
                     "",
+                    &got.version,
                 );
                 Ok(json!({
                     "path": got.path.to_string_lossy(),
@@ -3499,6 +3693,7 @@ impl ModsHandle {
                     None,
                     "error",
                     &msg,
+                    "",
                 );
                 Err(e)
             }
@@ -3514,7 +3709,7 @@ impl ModsHandle {
         if key.trim().is_empty() {
             return Err(KernelError::Module("还没填 N 网 API key（设置 → N 网）".into()));
         }
-        self.enqueue_link(link, key)
+        self.enqueue_link(link, key, "")
     }
 
     /// 应用内直接下载某个 N 网 MOD（N 网依赖列表里点「加入下载列表」）：
@@ -3532,7 +3727,7 @@ impl ModsHandle {
                 "还没填 N 网 API key（设置 → N 网），填好后可把依赖加入下载列表".into(),
             ));
         }
-        let (file_id, _version, _name) =
+        let (file_id, version, _name) =
             nexus::latest_main("https://api.nexusmods.com", &key, &game, mod_id)?;
         let link = nexus::NxmLink {
             game,
@@ -3542,19 +3737,24 @@ impl ModsHandle {
             expires: String::new(),
             user_id: None,
         };
-        self.enqueue_link(link, key)
+        self.enqueue_link(link, key, &version)
     }
 
     /// 把已解析好的链接写入下载记录并入队
-    fn enqueue_link(self: &Arc<Self>, link: nexus::NxmLink, key: String) -> Result<Value, KernelError> {
+    fn enqueue_link(
+        self: &Arc<Self>,
+        link: nexus::NxmLink,
+        key: String,
+        version: &str,
+    ) -> Result<Value, KernelError> {
         let mods_dir = self.mods_dir()?;
         let dest_dir = mods_dir.join("downloads");
         let id = self.db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO mods_download
-                    (game, mod_id, file_id, name, path, bytes, md5_ok, status, error, created_at)
-                 VALUES (?1, ?2, ?3, '', '', 0, NULL, 'queued', '', ?4)",
-                params![link.game, link.mod_id, link.file_id, now_millis()],
+                    (game, mod_id, file_id, name, path, bytes, md5_ok, status, error, version, created_at)
+                 VALUES (?1, ?2, ?3, '', '', 0, NULL, 'queued', '', ?4, ?5)",
+                params![link.game, link.mod_id, link.file_id, version, now_millis()],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(conn.last_insert_rowid())
@@ -3659,13 +3859,15 @@ impl ModsHandle {
                 let _ = self.db.with_conn(|conn| {
                     conn.execute(
                         "UPDATE mods_download
-                            SET name=?1, path=?2, bytes=?3, md5_ok=?4, status='done', error=''
-                          WHERE id=?5",
+                            SET name=?1, path=?2, bytes=?3, md5_ok=?4, status='done', error='',
+                                version=CASE WHEN ?5<>'' THEN ?5 ELSE version END
+                          WHERE id=?6",
                         params![
                             got.file_name,
                             got.path.to_string_lossy(),
                             got.bytes as i64,
                             md5_ok.map(|b| if b { 1i64 } else { 0i64 }),
+                            got.version,
                             id
                         ],
                     )
@@ -3729,7 +3931,7 @@ impl ModsHandle {
         let rows = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, game, mod_id, file_id, name, path, bytes, md5_ok, status, error, created_at
+                    "SELECT id, game, mod_id, file_id, name, path, bytes, md5_ok, status, error, version, created_at
                        FROM mods_download ORDER BY created_at DESC, id DESC LIMIT 200",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -3746,7 +3948,8 @@ impl ModsHandle {
                         r.get::<_, Option<i64>>(7)?,
                         r.get::<_, String>(8)?,
                         r.get::<_, String>(9)?,
-                        r.get::<_, i64>(10)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, i64>(11)?,
                     ))
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?
@@ -3786,7 +3989,7 @@ impl ModsHandle {
         let items: Vec<Value> = rows
             .into_iter()
             .map(
-                |(id, game, mod_id, file_id, name, path, bytes, md5_ok, status, error, created_at)| {
+                |(id, game, mod_id, file_id, name, path, bytes, md5_ok, status, error, version, created_at)| {
                     let file_exists = !path.is_empty() && Path::new(&path).is_file();
                     let dl_lower = name.trim().to_lowercase();
                     let dl_stem = dl_lower
@@ -3818,6 +4021,7 @@ impl ModsHandle {
                         "md5Ok": md5_ok.map(|v| v == 1),
                         "status": out_status,
                         "error": out_error,
+                        "version": version,
                         "createdAt": created_at,
                         "fileExists": file_exists,
                         "installed": installed,
@@ -4145,36 +4349,65 @@ impl ModsHandle {
     fn frameworks(&self) -> Result<Value, KernelError> {
         let profile = self.active_game();
         let game = PathBuf::from(self.settings_get()["gameDir"].as_str().unwrap_or(""));
-        // 库里已有的 MOD（含从 GitHub 自动下载安装的前置框架）：当游戏目录尚未部署时也算「已安装」
+        // 库里已有的 MOD（含从 N 网自动下载 / 手动下载安装的前置框架）：当游戏目录尚未部署时也算「已安装」
         let gid = profile.id;
+        let lib: Vec<(String, String, Option<i64>, bool)> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, name, nexus_mod_id, enabled FROM mods_item
+                          WHERE game_id=?1 AND kind='mod'",
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([gid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, i64>(3)? == 1,
+                        ))
+                    })
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
         let mut items = Vec::new();
         for f in profile.frameworks {
             let deployed = !game.as_os_str().is_empty()
                 && (game.join(f.path).exists()
                     || f.alts.iter().any(|alt| game.join(alt).exists()));
-            let lib_hit: Option<bool> = self.db.with_conn(|conn| {
-                let enabled: Option<i64> = conn
-                    .query_row(
-                        "SELECT enabled FROM mods_item
-                          WHERE game_id=?1 AND kind='mod' AND lower(name)=lower(?2)
-                          ORDER BY created_at DESC LIMIT 1",
-                        params![gid, f.name],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| KernelError::Db(e.to_string()))?;
-                Ok(enabled.map(|v| v == 1))
-            }).ok().flatten();
-            let in_library = lib_hit.is_some();
-            let enabled = lib_hit.unwrap_or(false);
+            // 识别顺序：N 网 modId → 框架名精确 → 归一化 → 别名映射（N 网安装的「Cyber Engine Tweaks」= CET）
+            let hit = f
+                .nexus_mod
+                .and_then(|mid| lib.iter().find(|(_, _, nx, _)| *nx == Some(mid)))
+                .or_else(|| lib.iter().find(|(_, n, _, _)| n.eq_ignore_ascii_case(f.name)))
+                .or_else(|| {
+                    let fwn = norm_dep_name(f.name);
+                    lib.iter().find(|(_, n, _, _)| norm_dep_name(n) == fwn)
+                })
+                .or_else(|| {
+                    lib.iter().find(|(_, n, _, _)| {
+                        framework_for_dep(profile, n, "")
+                            .map(|x| x.name == f.name)
+                            .unwrap_or(false)
+                    })
+                });
+            let in_library = hit.is_some();
+            let enabled = hit.map(|h| h.3).unwrap_or(false);
             // 已安装 = 游戏目录里已有文件，或库里已装且启用（等待点「部署」写入游戏目录）
             let present = deployed || enabled;
             items.push(json!({
                 "name": f.name, "path": f.path, "present": present, "required": f.required,
                 "deployed": deployed, "inLibrary": in_library, "enabled": enabled,
                 "repo": f.repo,
-                "canDownload": f.repo.is_some(),
-                "pageUrl": f.repo.map(|r| format!("https://github.com/{r}/releases/latest")),
+                "nexusModId": f.nexus_mod,
+                "canDownload": f.nexus_mod.is_some(),
+                "pageUrl": framework_nexus_url(profile.id, f)
+                    .or_else(|| f.repo.map(|r| format!("https://github.com/{r}/releases/latest"))),
             }));
         }
         // 依赖链：某个框架缺失时，依赖它的那些会静默失效
@@ -4284,29 +4517,67 @@ impl ModsHandle {
             .flatten()
     }
 
-    /// 库里是否已有同名 MOD（用户之前装过/停用了框架时，直接启用并同步部署，不再重复下载）
-    fn framework_library_row(&self, name: &str) -> Option<String> {
-        let gid = self.active_game().id;
+    /// 库里是否已有对应前置框架的 MOD（用户之前装过/停用了框架，或手动从 N 网下载安装过：
+    /// 按 N 网 modId / 框架名 / 别名识别）。有则直接启用，不再重复下载。
+    fn framework_library_row(&self, profile: &game::GameProfile, fw: &game::Framework) -> Option<String> {
+        let gid = profile.id;
         self.db
             .with_conn(|conn| {
-                let row: rusqlite::Result<String> = conn.query_row(
-                    "SELECT id FROM mods_item WHERE game_id=?1 AND kind='mod' AND empty=0 AND lower(name)=lower(?2)
-                     ORDER BY created_at DESC LIMIT 1",
-                    params![gid, name],
-                    |r| r.get(0),
-                );
-                Ok(row.ok())
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, name, nexus_mod_id, empty FROM mods_item
+                          WHERE game_id=?1 AND kind='mod' ORDER BY created_at DESC",
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([gid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, i64>(3)? == 1,
+                        ))
+                    })
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let hit = rows
+                    .iter()
+                    .filter(|(_, _, _, empty)| !*empty)
+                    .find(|(_, _, nx, _)| fw.nexus_mod.is_some() && *nx == fw.nexus_mod)
+                    .or_else(|| {
+                        rows.iter()
+                            .filter(|(_, _, _, empty)| !*empty)
+                            .find(|(_, n, _, _)| n.eq_ignore_ascii_case(fw.name))
+                    })
+                    .or_else(|| {
+                        let fwn = norm_dep_name(fw.name);
+                        rows.iter().filter(|(_, _, _, empty)| !*empty).find(|(_, n, _, _)| {
+                            norm_dep_name(n) == fwn
+                        })
+                    })
+                    .or_else(|| {
+                        rows.iter().filter(|(_, _, _, empty)| !*empty).find(|(_, n, _, _)| {
+                            framework_for_dep(profile, n, "")
+                                .map(|x| x.name == fw.name)
+                                .unwrap_or(false)
+                        })
+                    });
+                Ok(hit.map(|h| h.0.clone()))
             })
             .ok()
             .flatten()
     }
 
-    /// 自动下载并安装一个缺失的前置框架（官方 GitHub Release → 入库 → 启用 → 部署）
+    /// 自动下载并安装一个缺失的前置框架（N 网 MAIN 文件 → 入库 → 启用；不自动部署）
     fn framework_download(&self, args: &Value) -> Result<Value, KernelError> {
-        self.framework_download_from(args, "https://api.github.com")
+        self.framework_download_from(args, "https://api.nexusmods.com")
     }
 
-    /// 内部实现；`api_base` 仅为测试可替换（默认 `https://api.github.com`）
+    /// 内部实现；`api_base` 仅为测试可替换（默认 `https://api.nexusmods.com`）
+    ///
+    /// 渠道：N 网。应用内直接下载需要 N 网 Premium 账号的 API key；免费账号请走
+    /// 前端提供的「N 网页面」按钮，在网页点 Mod Manager Download（nxm 深链会自动进下载队列）。
     fn framework_download_from(&self, args: &Value, api_base: &str) -> Result<Value, KernelError> {
         use std::sync::atomic::Ordering;
         if self
@@ -4350,8 +4621,8 @@ impl ModsHandle {
                     return Ok(json!({ "name": fw.name, "status": "present", "skipped": true }));
                 }
             }
-            // 库里已有同名条目（可能被停用/未部署）：先启用，不重复下载；部署由用户点「部署」触发
-            if let Some(id) = self.framework_library_row(fw.name) {
+            // 库里已有条目（含手动从 N 网装过的）：先启用，不重复下载；部署由用户点「部署」触发
+            if let Some(id) = self.framework_library_row(profile, fw) {
                 let _ = self.mod_set_enabled(&json!({ "id": id, "enabled": true }));
                 self.changed("framework");
                 return Ok(json!({
@@ -4359,61 +4630,107 @@ impl ModsHandle {
                     "pending": true
                 }));
             }
-            let repo = fw.repo.ok_or_else(|| {
+            let mod_id = fw.nexus_mod.ok_or_else(|| {
                 KernelError::Module(format!(
-                    "「{}」随游戏附带（或没有可自动下载的发布包），请用游戏启动器校验文件完整性",
+                    "「{}」随游戏附带（N 网上没有可自动下载的前置包），请用游戏启动器校验文件完整性",
                     fw.name
                 ))
             })?;
-
+            let key = self.setting("nexusApiKey").unwrap_or_default();
+            let page_url = framework_nexus_url(profile.id, fw).unwrap_or_default();
+            if key.trim().is_empty() {
+                return Err(KernelError::Module(format!(
+                    "还没填 N 网 API Key（设置 → N 网）。也可以打开 N 网页面手动下载：{page_url}"
+                )));
+            }
+            let game = profile.id.to_string();
             self.framework_progress(fw.name, "release", 0, 0);
-            let rel = github::latest_release_from(repo, api_base)?;
+            let (file_id, mut version, _fname) =
+                nexus::latest_main(api_base, &key, &game, mod_id).map_err(|e| {
+                    KernelError::Module(format!(
+                        "读取 N 网前置文件失败：{e}（N 网页面：{page_url}）"
+                    ))
+                })?;
+            let link = nexus::NxmLink {
+                game: game.clone(),
+                mod_id,
+                file_id,
+                key: String::new(),
+                expires: String::new(),
+                user_id: None,
+            };
             let dest = mods_dir.join("downloads").join("frameworks");
             let bus = self.bus.clone();
             let fw_name = fw.name.to_string();
-            let path = github::download_asset(&rel.asset, &dest, &mut |done, total| {
-                bus.publish(
-                    "mods.framework.progress",
-                    &json!({
-                        "name": fw_name, "phase": "downloading", "done": done, "total": total
-                    }),
-                );
+            let got = nexus::download_with_progress(
+                &link,
+                &key,
+                api_base,
+                &dest,
+                &mut |done, total| {
+                    bus.publish(
+                        "mods.framework.progress",
+                        &json!({
+                            "name": fw_name, "phase": "downloading", "done": done, "total": total
+                        }),
+                    );
+                },
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("403") || msg.to_lowercase().contains("premium") {
+                    KernelError::Module(format!(
+                        "{msg}。免费账号请打开 N 网页面手动下载：{page_url}"
+                    ))
+                } else {
+                    KernelError::Module(format!("{msg}（N 网页面：{page_url}）"))
+                }
             })?;
+            if version.trim().is_empty() {
+                version = got.version.clone();
+            }
 
             self.framework_progress(fw.name, "installing", 0, 0);
             let mut install_args = json!({
-                "path": path.to_string_lossy(),
+                "path": got.path.to_string_lossy(),
                 "name": fw.name,
+                "nexus": {
+                    "game": game,
+                    "modId": mod_id,
+                    "fileId": file_id,
+                    "version": version,
+                },
             });
             if let Some(cat) = self.ensure_prereq_category() {
                 install_args["categoryId"] = json!(cat);
             }
             let installed = self.install_zip(&install_args)?;
-            let mod_id = installed["id"].as_str().unwrap_or("").to_string();
-            let version = rel.tag.trim_start_matches('v').to_string();
-            let author = repo.split('/').next().unwrap_or("");
+            let id = installed["id"].as_str().unwrap_or("").to_string();
             let _ = self.mod_update(&json!({
-                "id": mod_id,
+                "id": id,
                 "version": version,
-                "author": author,
-                "sourceUrl": rel.html_url,
-                "notes": format!("部署中心自动下载的前置框架（{repo} {}）", rel.tag),
+                "sourceUrl": page_url,
+                "notes": if version.trim().is_empty() {
+                    format!("从 N 网自动下载的前置框架（mod {mod_id}）")
+                } else {
+                    format!("从 N 网自动下载的前置框架（mod {mod_id} · v{version}）")
+                },
             }));
             // 显式启用；不自动部署（留给用户点「部署」）
-            self.mod_set_enabled(&json!({ "id": mod_id, "enabled": true }))?;
+            self.mod_set_enabled(&json!({ "id": id, "enabled": true }))?;
             self.changed("framework");
             self.framework_progress(fw.name, "done", 1, 1);
             Ok(json!({
                 "name": fw.name,
                 "status": "installed",
-                "modId": mod_id,
+                "modId": id,
                 "version": version,
-                "tag": rel.tag,
-                "asset": rel.asset.name,
-                "bytes": rel.asset.size,
-                "path": path.to_string_lossy(),
-                "repo": repo,
-                "pageUrl": rel.html_url,
+                "tag": if version.trim().is_empty() { String::new() } else { format!("v{version}") },
+                "asset": got.file_name,
+                "bytes": got.bytes,
+                "path": got.path.to_string_lossy(),
+                "nexusModId": mod_id,
+                "pageUrl": page_url,
                 "pending": true,
             }))
         })();
@@ -5223,16 +5540,21 @@ impl ModsHandle {
             return Err(KernelError::Module("压缩包里没有文件".into()));
         }
         let id = new_id("mod");
-        let name = opt_str(args, "name")
+        let path_stem = Path::new(&path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let given_name = opt_str(args, "name")
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                Path::new(&path)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "未命名 MOD".into())
-            });
-        let category = opt_str(args, "categoryId").filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty());
+        let mut name = given_name.clone().unwrap_or_else(|| {
+            if path_stem.is_empty() {
+                "未命名 MOD".into()
+            } else {
+                path_stem.clone()
+            }
+        });
+        let mut category = opt_str(args, "categoryId").filter(|s| !s.is_empty());
         let staging = mods_dir.join("mods").join(staging_dir_name(&name, &id));
         // 解压过程中向前端推送真实文件进度（节流 80ms，首尾必报）。
         // 之前的进度条只在每个包安装完才 +1，单包安装时始终停在 0% 看起来像假的。
@@ -5306,11 +5628,17 @@ impl ModsHandle {
         let mut nx_game = nexus.get("game").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let mut nx_mod = nexus.get("modId").and_then(|v| v.as_i64());
         let mut nx_file = nexus.get("fileId").and_then(|v| v.as_i64());
-        if nx_game.trim().is_empty() || nx_mod.is_none() {
-            let from_dl: Option<(String, Option<i64>, Option<i64>)> =
+        let mut nx_version = nexus
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if nx_game.trim().is_empty() || nx_mod.is_none() || nx_version.is_empty() {
+            let from_dl: Option<(String, Option<i64>, Option<i64>, String)> =
                 self.db.with_conn(|conn| {
                     conn.query_row(
-                        "SELECT game, mod_id, file_id FROM mods_download
+                        "SELECT game, mod_id, file_id, version FROM mods_download
                           WHERE path=?1 AND mod_id IS NOT NULL ORDER BY id DESC LIMIT 1",
                         params![path],
                         |r| {
@@ -5318,13 +5646,14 @@ impl ModsHandle {
                                 r.get::<_, String>(0)?,
                                 r.get::<_, Option<i64>>(1)?,
                                 r.get::<_, Option<i64>>(2)?,
+                                r.get::<_, String>(3)?,
                             ))
                         },
                     )
                     .optional()
                     .map_err(|e| KernelError::Db(e.to_string()))
                 })?;
-            if let Some((g, m, f)) = from_dl {
+            if let Some((g, m, f, v)) = from_dl {
                 if nx_game.trim().is_empty() {
                     nx_game = g;
                 }
@@ -5334,8 +5663,44 @@ impl ModsHandle {
                 if nx_file.is_none() {
                     nx_file = f;
                 }
+                if nx_version.is_empty() {
+                    nx_version = v.trim().to_string();
+                }
             }
         }
+        // 从 N 网手动下载安装的前置框架：统一用框架名入库（与自动下载一致），并归到「基础前置」，
+        // 这样部署中心体检 / 依赖体检都能直接认出来（识别也兼容 N 网 modId 与别名）。
+        let fw_hit: Option<game::Framework> = match nx_mod {
+            Some(mid) => profile
+                .frameworks
+                .iter()
+                .find(|f| f.nexus_mod == Some(mid))
+                .copied(),
+            None => None,
+        };
+        if let Some(f) = fw_hit {
+            let came_from_file = given_name.is_none()
+                || given_name.as_deref() == Some(path_stem.as_str());
+            if came_from_file {
+                name = f.name.to_string();
+            }
+            if category.is_none() {
+                category = self.ensure_prereq_category();
+            }
+        }
+        // 版本号：N 网下载记录/元数据优先；本地包从文件名兜底猜一个，列表就能像前置框架一样显示 vX.Y.Z
+        if nx_version.is_empty() {
+            nx_version = guess_version_from_name(&path_stem);
+        }
+        let source_url = if nx_mod.is_some() && !nx_game.trim().is_empty() {
+            format!(
+                "https://www.nexusmods.com/{}/mods/{}",
+                nx_game,
+                nx_mod.unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
         let staging_str = staging.to_string_lossy().to_string();
         let gid_install = self.active_game().id;
         self.db.with_conn(|conn| {
@@ -5349,8 +5714,8 @@ impl ModsHandle {
             conn.execute(
                 "INSERT INTO mods_item (id, name, category_id, empty, sort_order, install_kind,
                     staging_dir, file_count, bytes, created_at, updated_at, game_id,
-                    nexus_game, nexus_mod_id, nexus_file_id, kind)
-                 VALUES (?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,'mod')",
+                    nexus_game, nexus_mod_id, nexus_file_id, kind, version, source_url)
+                 VALUES (?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,'mod',?14,?15)",
                 params![
                     id,
                     name,
@@ -5364,7 +5729,9 @@ impl ModsHandle {
                     gid_install,
                     nx_game,
                     nx_mod,
-                    nx_file
+                    nx_file,
+                    nx_version,
+                    source_url
                 ],
             )
             .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -6269,6 +6636,10 @@ impl DomainModule for ModsModule {
                 let h = self.handle.clone();
                 move |args| h.nexus_requirements(&args)
             }),
+            wrap("nexus_fill_versions", {
+                let h = self.handle.clone();
+                move |_| h.nexus_fill_versions()
+            }),
             wrap("mod_thumbnails", {
                 let h = self.handle.clone();
                 move |args| h.mod_thumbnails(&args)
@@ -6981,14 +7352,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 自动下载前置框架：走 GitHub 发布页 → 下载 zip → 入库 → 启用 → 部署；
-    /// 已在游戏目录时跳过；随游戏附带的 REDmod 明确报错不联网。
+    /// 自动下载前置框架：走 N 网 MAIN 文件 → 下载 zip → 入库 → 启用 → 部署（需 Premium 直连；
+    /// 免费账号走 N 网页面手动下载，见前端跳转）。已在游戏目录时跳过；随游戏附带的 REDmod 明确报错不联网。
     #[test]
     fn framework_download_auto_installs_and_deploys() {
         use std::io::{BufRead, BufReader, Write as _};
         use std::net::TcpListener;
 
         let (db, reg, game, base) = setup_with_game("fw-auto");
+        call(&db, &reg, "nexus_set_key", json!({ "key": "dummy-key" })).unwrap();
         let src_zip = base.join("red4ext-src.zip");
         make_zip(
             &src_zip,
@@ -7001,18 +7373,11 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let api = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let release = json!({
-            "tag_name": "v1.39.2",
-            "html_url": "https://github.com/WopsS/RED4ext/releases/tag/v1.39.2",
-            "assets": [
-                { "name": "red4ext-symbols-1.39.2.zip", "browser_download_url": format!("{api}/symbols.zip"), "size": 1 },
-                { "name": "red4ext-1.39.2.zip", "browser_download_url": format!("{api}/red4ext.zip"), "size": zip_bytes.len() },
-            ],
-        });
-        let release_body = release.to_string().into_bytes();
+        let api_srv = api.clone();
         let zip_srv = zip_bytes.clone();
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            // 4 次请求：files.json → download_link.json → files/9.json → 文件本体
+            for _ in 0..4 {
                 let (mut sock, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(sock.try_clone().unwrap());
                 let mut line = String::new();
@@ -7023,8 +7388,26 @@ mod tests {
                         break;
                     }
                 }
-                let (ctype, body) = if line.contains("/releases/latest") {
-                    ("application/json", release_body.clone())
+                let (ctype, body): (&str, Vec<u8>) = if line.contains("/files.json") {
+                    (
+                        "application/json",
+                        r#"{"files":[{"file_id":9,"category_name":"MAIN","uploaded_timestamp":100,"mod_version":"1.39.2","file_name":"red4ext-1.39.2.zip"}]}"#
+                            .as_bytes()
+                            .to_vec(),
+                    )
+                } else if line.contains("download_link.json") {
+                    (
+                        "application/json",
+                        format!(r#"[{{"name":"Nexus","URI":"{api_srv}/file.zip"}}]"#)
+                            .into_bytes(),
+                    )
+                } else if line.contains("/files/9.json") {
+                    (
+                        "application/json",
+                        r#"{"md5":"","file_name":"red4ext-1.39.2.zip","mod_version":"1.39.2"}"#
+                            .as_bytes()
+                            .to_vec(),
+                    )
                 } else {
                     ("application/zip", zip_srv.clone())
                 };
@@ -7044,11 +7427,11 @@ mod tests {
             data_dir: base.join("data"),
             deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                downloads: Arc::new(std::sync::Mutex::new(DownloadState::default())),
+            downloads: Arc::new(std::sync::Mutex::new(DownloadState::default())),
             deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
         };
 
-        // 初始体检：RED4ext 缺失，且带可自动下载信息
+        // 初始体检：RED4ext 缺失，且带可自动下载信息（N 网 modId / 页面）
         let before = call(&db, &reg, "frameworks", json!({})).unwrap();
         let red = before["items"]
             .as_array()
@@ -7058,7 +7441,9 @@ mod tests {
             .unwrap();
         assert_eq!(red["present"], false);
         assert_eq!(red["canDownload"], true);
+        assert_eq!(red["nexusModId"], 2380);
         assert_eq!(red["repo"], "WopsS/RED4ext");
+        assert!(red["pageUrl"].as_str().unwrap().contains("nexusmods.com/cyberpunk2077/mods/2380"));
         let redmod = before["items"]
             .as_array()
             .unwrap()
@@ -7066,6 +7451,7 @@ mod tests {
             .find(|i| i["name"] == "REDmod")
             .unwrap();
         assert_eq!(redmod["canDownload"], false);
+        assert_eq!(redmod["nexusModId"], Value::Null);
 
         let out = handle
             .framework_download_from(&json!({ "name": "RED4ext" }), &api)
@@ -7073,6 +7459,7 @@ mod tests {
         assert_eq!(out["status"], "installed");
         assert_eq!(out["version"], "1.39.2");
         assert_eq!(out["asset"], "red4ext-1.39.2.zip");
+        assert_eq!(out["nexusModId"], 2380);
         let mod_id = out["modId"].as_str().unwrap().to_string();
         assert_eq!(out["pending"], true, "{out}");
         assert!(!game.join("red4ext/RED4ext.dll").exists(), "安装后不自动部署，点部署才落盘");
@@ -7091,7 +7478,7 @@ mod tests {
         assert!(game.join("red4ext/RED4ext.dll").is_file(), "点部署后才落到游戏目录");
         assert_eq!(std::fs::read(game.join("red4ext/RED4ext.dll")).unwrap(), b"RED4EXT-DLL");
 
-        // 部署后体检变为已安装；MOD 列表里有一条启用且带版本/作者的记录，并归入「基础前置」
+        // 部署后体检变为已安装；MOD 列表里有一条启用且带版本号的记录，并归入「基础前置」
         let after = call(&db, &reg, "frameworks", json!({})).unwrap();
         let red = after["items"]
             .as_array()
@@ -7109,9 +7496,8 @@ mod tests {
             .unwrap();
         assert_eq!(row["name"], "RED4ext");
         assert_eq!(row["version"], "1.39.2");
-        assert_eq!(row["author"], "WopsS");
         assert_eq!(row["enabled"], true);
-        assert!(row["sourceUrl"].as_str().unwrap().contains("github.com/WopsS/RED4ext"));
+        assert!(row["sourceUrl"].as_str().unwrap().contains("nexusmods.com/cyberpunk2077/mods/2380"));
         let cats = call(&db, &reg, "category_list", json!({})).unwrap();
         let base_cat = cats["items"]
             .as_array()
@@ -7139,6 +7525,219 @@ mod tests {
         assert!(err.to_string().contains("没有名为"), "{err}");
 
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 版本号：N 网下载记录里的版本写入下载列表与安装后的 MOD；本地包从文件名兜底猜；
+    /// 手动从 N 网装的前置框架能按 modId 识别为框架（CET）并归入基础前置。
+    #[test]
+    fn install_writes_version_and_recognizes_nexus_framework() {
+        let (db, reg, _game, base) = setup_with_game("ver");
+        let handle = ModsHandle {
+            db: db.clone(),
+            bus: Arc::new(EventBus::new()),
+            data_dir: base.join("data"),
+            deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            downloads: Arc::new(std::sync::Mutex::new(DownloadState::default())),
+            deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
+        };
+        let dl_dir = base.join("data").join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        // ① N 网下载的前置框架（手动 Mod Manager Download 后从下载列表安装）
+        let cet = dl_dir.join("Cyber Engine Tweaks-107-1-0-123.zip");
+        make_zip(&cet, &[("bin/x64/plugins/cyber_engine_tweaks.asi", b"CET")]);
+        let bytes = std::fs::metadata(&cet).unwrap().len();
+        handle.record_download(
+            "cyberpunk2077",
+            107,
+            22,
+            "Cyber Engine Tweaks-107-1-0-123.zip",
+            &cet.to_string_lossy(),
+            bytes,
+            Some(true),
+            "done",
+            "",
+            "1.0.0",
+        );
+        let list = call(&db, &reg, "download_list", json!({})).unwrap();
+        assert_eq!(list["items"][0]["version"], "1.0.0");
+        let ins = call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({
+                "path": cet.to_string_lossy(),
+                "name": "Cyber Engine Tweaks-107-1-0-123",
+                "nexus": { "game": "cyberpunk2077", "modId": 107, "fileId": 22 },
+            }),
+        )
+        .unwrap();
+        let cet_id = ins["id"].as_str().unwrap().to_string();
+        let mods = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let row = mods["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == cet_id)
+            .unwrap();
+        assert_eq!(row["name"], "CET", "N 网手动安装的前置框架应统一用框架名入库");
+        assert_eq!(row["version"], "1.0.0", "版本号来自下载记录的 N 网元数据");
+        assert_eq!(row["nexusModId"], 107);
+        assert!(row["sourceUrl"].as_str().unwrap().contains("nexusmods.com/cyberpunk2077/mods/107"));
+        let fws = call(&db, &reg, "frameworks", json!({})).unwrap();
+        let cet_fw = fws["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "CET")
+            .unwrap();
+        assert_eq!(cet_fw["present"], true, "按 nexusModId 识别为已安装的 CET：{fws}");
+        assert_eq!(cet_fw["inLibrary"], true);
+
+        // ② 普通 N 网下载：安装时按路径回查下载记录的版本号
+        let cool = dl_dir.join("Cool Mod-2.5.zip");
+        make_zip(&cool, &[("r6/scripts/cool.reds", b"COOL")]);
+        handle.record_download(
+            "cyberpunk2077",
+            555,
+            9,
+            "Cool Mod-2.5.zip",
+            &cool.to_string_lossy(),
+            10,
+            None,
+            "done",
+            "",
+            "2.5",
+        );
+        let ins2 = call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({ "path": cool.to_string_lossy(), "name": "Cool Mod-2.5" }),
+        )
+        .unwrap();
+        let id2 = ins2["id"].as_str().unwrap().to_string();
+        let mods = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let row2 = mods["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id2)
+            .unwrap();
+        assert_eq!(row2["version"], "2.5");
+
+        // ③ 本地 zip 没有 N 网元数据：从文件名兜底提取版本号
+        let local = base.join("Local Mod v3.1.4.zip");
+        make_zip(&local, &[("r6/scripts/local.reds", b"LOCAL")]);
+        let ins3 = call(&db, &reg, "install_zip", json!({ "path": local.to_string_lossy() })).unwrap();
+        let id3 = ins3["id"].as_str().unwrap().to_string();
+        let mods = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let row3 = mods["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id3)
+            .unwrap();
+        assert_eq!(row3["version"], "3.1.4");
+        assert_eq!(row3["name"], "Local Mod v3.1.4");
+
+        assert_eq!(guess_version_from_name("Cool Mod 1.2.3a"), "", "字母紧跟版本后不误判");
+        assert_eq!(guess_version_from_name("Some-2025-build"), "");
+        assert_eq!(guess_version_from_name("ArchiveXL 1.19.0"), "1.19.0");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 回填旧 MOD 版本号：按 N 网文件元数据补空版本，不覆盖已有版本
+    #[test]
+    fn nexus_fill_versions_backfills_empty_versions() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let (db, reg, _game, base) = setup_with_game("fillver");
+        let z = base.join("old.zip");
+        make_zip(&z, &[("r6/scripts/old.reds", b"OLD")]);
+        let ins = call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({
+                "path": z.to_string_lossy(), "name": "Old Mod",
+                "nexus": { "game": "cyberpunk2077", "modId": 41666, "fileId": 7 }
+            }),
+        )
+        .unwrap();
+        let id = ins["id"].as_str().unwrap().to_string();
+        let z2 = base.join("manual.zip");
+        make_zip(&z2, &[("r6/scripts/m.reds", b"M")]);
+        let ins2 = call(
+            &db,
+            &reg,
+            "install_zip",
+            json!({
+                "path": z2.to_string_lossy(), "name": "Manual",
+                "nexus": { "game": "cyberpunk2077", "modId": 41667, "fileId": 8, "version": "9.9.9" }
+            }),
+        )
+        .unwrap();
+        let id2 = ins2["id"].as_str().unwrap().to_string();
+        // 清空第一条版本模拟旧版本安装的记录
+        db.with_conn(|conn| {
+            conn.execute("UPDATE mods_item SET version='' WHERE id=?1", params![id])
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        })
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let body = r#"{"mod_version":"4.2.0","version":"4.2.0"}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).unwrap();
+            sock.write_all(body.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        });
+
+        call(&db, &reg, "nexus_set_key", json!({ "key": "dummy-key" })).unwrap();
+        let handle = ModsHandle {
+            db: db.clone(),
+            bus: Arc::new(EventBus::new()),
+            data_dir: base.join("data"),
+            deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            downloads: Arc::new(std::sync::Mutex::new(DownloadState::default())),
+            deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
+        };
+        let out = handle.nexus_fill_versions_with(&api).unwrap();
+        assert_eq!(out["checked"], 1, "已有版本的条目不再请求：{out}");
+        assert_eq!(out["updated"], 1);
+        srv.join().unwrap();
+        let mods = call(&db, &reg, "mod_list", json!({})).unwrap();
+        let items = mods["items"].as_array().unwrap();
+        assert_eq!(
+            items.iter().find(|m| m["id"] == id).unwrap()["version"],
+            "4.2.0"
+        );
+        assert_eq!(
+            items.iter().find(|m| m["id"] == id2).unwrap()["version"],
+            "9.9.9",
+            "已有版本不能被覆盖"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -8781,8 +9380,9 @@ mod tests {
             Some(true),
             "done",
             "",
+            "1.0",
         );
-        handle.record_download("cyberpunk2077", 108, 5, "", "", 0, None, "error", "请求超时");
+        handle.record_download("cyberpunk2077", 108, 5, "", "", 0, None, "error", "请求超时", "");
 
         let list = call(&db, &reg, "download_list", json!({})).unwrap();
         let items = list["items"].as_array().unwrap();
@@ -8827,6 +9427,7 @@ mod tests {
             Some(true),
             "done",
             "",
+            "1.0",
         );
         let _ = std::fs::remove_file(&ok_path);
         let list = call(&db, &reg, "download_list", json!({})).unwrap();

@@ -25,9 +25,12 @@ pub struct Framework {
     pub required: bool,
     /// 依赖链说明：缺失时谁会跟着失效
     pub feeds: &'static [&'static str],
-    /// 官方 GitHub 仓库（owner/repo）：部署中心「自动下载缺失前置」从这里取最新 Release；
-    /// None 表示随游戏附带或没有可自动安装的发布包（如 REDmod）。
+    /// 官方 GitHub 仓库（owner/repo）：仅用于把依赖里的 GitHub 外链识别为对应前置框架；
+    /// 渠道已改走 N 网，不再从这里下载。
     pub repo: Option<&'static str>,
+    /// N 网 MOD id：部署中心「从 N 网下载缺失前置」与依赖页「下载前置」取该 MOD 的 MAIN 文件；
+    /// None 表示随游戏附带或 N 网上没有对应条目（如 REDmod）。
+    pub nexus_mod: Option<i64>,
 }
 
 pub struct GameProfile {
@@ -54,6 +57,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
         required: true,
         feeds: &["ArchiveXL", "TweakXL", "Codeware"],
         repo: Some("WopsS/RED4ext"),
+        nexus_mod: Some(2380),
     },
     Framework {
         name: "redscript",
@@ -62,6 +66,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
         required: true,
         feeds: &[],
         repo: Some("jac3km4/redscript"),
+        nexus_mod: Some(1511),
     },
     Framework {
         name: "ArchiveXL",
@@ -70,6 +75,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
         required: false,
         feeds: &[],
         repo: Some("psiberx/cp2077-archive-xl"),
+        nexus_mod: Some(4198),
     },
     Framework {
         name: "TweakXL",
@@ -78,6 +84,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
         required: false,
         feeds: &[],
         repo: Some("psiberx/cp2077-tweak-xl"),
+        nexus_mod: Some(4197),
     },
     Framework {
         name: "Codeware",
@@ -86,6 +93,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
         required: false,
         feeds: &[],
         repo: Some("psiberx/cp2077-codeware"),
+        nexus_mod: Some(7780),
     },
     Framework {
         name: "CET",
@@ -94,6 +102,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
         required: false,
         feeds: &[],
         repo: Some("maximegmd/CyberEngineTweaks"),
+        nexus_mod: Some(107),
     },
     Framework {
         name: "Input Loader",
@@ -102,6 +111,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
         required: false,
         feeds: &[],
         repo: Some("jackhumbert/cyberpunk2077-input-loader"),
+        nexus_mod: Some(4575),
     },
     Framework {
         name: "REDmod",
@@ -110,6 +120,7 @@ const CP2077_FRAMEWORKS: &[Framework] = &[
         required: false,
         feeds: &[],
         repo: None,
+        nexus_mod: None,
     },
 ];
 

@@ -8,6 +8,8 @@ import { defineStore } from 'pinia'
 import { ipc } from '@ck/kernel'
 
 let undoTimer: ReturnType<typeof setTimeout> | null = null
+/** 拖动排序请求序号：连续拖动时只让最后一次的后台刷新落地，避免旧响应把新顺序盖回去 */
+let moveSeq = 0
 
 export type InstallKind = 'hardlink' | 'copy'
 
@@ -32,6 +34,8 @@ export interface DownloadRow {
   md5Ok: boolean | null
   status: 'queued' | 'downloading' | 'done' | 'error'
   error: string
+  /** N 网文件声明的版本号（拿不到为空串） */
+  version?: string
   createdAt: number
   fileExists: boolean
   /** 这个 MOD 是否已安装进当前游戏库（下载列表显示「已安装」标识） */
@@ -96,6 +100,8 @@ export interface NexusRequirementRow {
   name: string
   modId: number | null
   url: string
+  /** 跳转页面（前置框架统一给 N 网页面；普通依赖给 N 网 / 外链地址） */
+  pageUrl?: string
   notes: string
   kind: 'mod' | 'external' | 'dlc'
   inLibrary: boolean
@@ -254,11 +260,13 @@ export interface FrameworkItem {
   inLibrary?: boolean
   enabled?: boolean
   required: boolean
-  /** 官方 GitHub 仓库（owner/repo）；null 表示随游戏附带或没有可自动下载的发布包 */
+  /** 官方 GitHub 仓库（owner/repo）；仅用于依赖里的 GitHub 外链识别 */
   repo?: string | null
-  /** 是否支持在部署中心一键自动下载 */
+  /** 对应的 N 网 MOD id（null 表示随游戏附带或 N 网没有条目） */
+  nexusModId?: number | null
+  /** 是否支持在部署中心一键从 N 网下载 */
   canDownload?: boolean
-  /** 官方发布页（手动兜底用） */
+  /** N 网页面（免费账号手动点 Mod Manager Download 用） */
   pageUrl?: string | null
 }
 
@@ -841,14 +849,51 @@ export const useModsStore = defineStore('mods', {
       return r
     },
 
+    /** 轻量刷新列表（只拉 mod_list + category_list）：拖动排序后不跑整包 load，避免卡顿 */
+    async refreshModsLight(seq?: number) {
+      try {
+        const [mods, cats] = await Promise.all([
+          ipc<{ items: ModRow[] }>('mods', 'mod_list'),
+          ipc<{ items: CategoryRow[] }>('mods', 'category_list'),
+        ])
+        if (seq !== undefined && seq !== moveSeq) return
+        this.items = mods.items ?? []
+        this.categories = cats.items ?? []
+      } catch {
+        /* 轻量刷新失败不影响下次 load */
+      }
+    },
+
     /** 拖动落点：插到 beforeId 之前（beforeId 为空 = 放最后）。只改列表展示顺序 */
     async moveMod(id: string, beforeId: string | null) {
-      const r = await ipc<{ id: string; sortOrder: number }>('mods', 'mod_move', {
-        id,
-        beforeId: beforeId ?? '',
-      })
-      await this.load()
-      return r
+      const seq = ++moveSeq
+      const prev = this.items
+      const idx = prev.findIndex((x) => x.id === id)
+      // 先乐观重排本地列表：松手即到位，不等往返 + 整包刷新，拖动手感不卡
+      if (idx >= 0) {
+        const moving = prev[idx]
+        const rest = prev.filter((x) => x.id !== id)
+        let pos = rest.length
+        if (beforeId) {
+          const p = rest.findIndex((x) => x.id === beforeId)
+          if (p >= 0) pos = p
+        }
+        rest.splice(pos, 0, moving)
+        this.items = rest
+      }
+      try {
+        const r = await ipc<{ id: string; sortOrder: number }>('mods', 'mod_move', {
+          id,
+          beforeId: beforeId ?? '',
+        })
+        // 落点跨过分割线时后端会同步分类：后台拉一次轻量列表对齐分类列，不阻塞拖动
+        if (seq === moveSeq) void this.refreshModsLight(seq)
+        return r
+      } catch (e) {
+        this.items = prev
+        if (seq === moveSeq) await this.refreshModsLight(seq)
+        throw e
+      }
     },
 
     /** 安装前预览：只看压缩包结构，不落盘 */
@@ -918,7 +963,7 @@ export const useModsStore = defineStore('mods', {
       )
     },
 
-    /** 自动下载并安装一个缺失的前置框架（官方 GitHub Release → 入库 → 启用 → 部署） */
+    /** 自动下载并安装一个缺失的前置框架（N 网 MAIN 文件 → 入库 → 启用；Premium 直连） */
     async frameworkDownload(name: string) {
       return await ipc<{
         name: string
@@ -929,10 +974,18 @@ export const useModsStore = defineStore('mods', {
         asset?: string
         bytes?: number
         path?: string
-        repo?: string
+        nexusModId?: number
         pageUrl?: string
         skipped?: boolean
       }>('mods', 'framework_download', { name })
+    },
+
+    /** 回填库里已有 N 网来源但缺版本号的旧 MOD（N 网文件元数据） */
+    async fillVersions(): Promise<{ checked: number; updated: number; failed: string[] }> {
+      return await ipc<{ checked: number; updated: number; failed: string[] }>(
+        'mods',
+        'nexus_fill_versions'
+      )
     },
 
     /** 从 N 网读取某个 MOD 的依赖列表（公开 GraphQL v2，不需要 key） */
