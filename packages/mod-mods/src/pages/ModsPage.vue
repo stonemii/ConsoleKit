@@ -200,6 +200,10 @@ const installOpen = ref(false)
 /** 批量安装进度与取消（取消 = 当前这个装完就停，已装的保留） */
 const installCancel = ref(false)
 const installDone = ref(0)
+/** 当前正在安装第几个 / 共几个包，以及当前包的解压文件进度（后端 mods.install.progress 事件驱动） */
+const installIndex = ref(0)
+const installTotal = ref(0)
+const installFile = ref<{ done: number; total: number } | null>(null)
 /** 多选模式下不在详情里显示单条（避免误以为操作的是它） */
 
 /** 部署历史 / 重复检测 */
@@ -394,17 +398,7 @@ const treeFocus = ref('')
 /** 批量操作的"归类/加组"目标 */
 const bulkCat = ref<string>('')
 const bulkGroup = ref<string>('')
-/** N 网下载队列：粘贴 nxm:// 或由协议处理器带进来 */
-interface NxmDownloadItem {
-  id: string
-  url: string
-  name: string
-  status: 'downloading' | 'done' | 'error'
-  error?: string
-  bytes?: number
-  md5Ok?: boolean | null
-  at: number
-}
+/** N 网下载：nxm 链接统一进入后端下载队列，进度与状态都在「下载列表」里看 */
 const nxmOpen = ref(false)
 const nxmUrl = ref('')
 const nxmError = ref('')
@@ -417,8 +411,15 @@ async function refreshNexusNetwork() {
     nxmNet.value = null
   }
 }
-const nxmDownloads = ref<NxmDownloadItem[]>([])
-const nxmDownloading = computed(() => nxmDownloads.value.filter((d) => d.status === 'downloading').length)
+const nxmBusy = ref(false)
+/** 下载中 / 排队中的实时进度（key = 下载记录 id） */
+const dlProgress = ref<Record<number, { done: number; total: number | null }>>({})
+const dlActiveCount = computed(
+  () => store.downloads.filter((d) => d.status === 'queued' || d.status === 'downloading').length
+)
+/** 移除下载记录的确认框：只删记录还是连文件一起删 */
+const dlRemoveTarget = ref<DownloadRow | null>(null)
+const dlRemoveBusy = ref(false)
 /** 设置里的 N 网 key 草稿 */
 const keyDraft = ref('')
 /** nxm:// 协议关联自检状态 */
@@ -597,6 +598,14 @@ const treeShown = computed(() => {
 
 const pendingOk = computed(() => pending.value.filter((p) => p.status === 'ok'))
 const pendingChecked = computed(() => pendingOk.value.filter((p) => p.checked))
+/** 批量安装的真实进度：已安装包数 + 当前包解压文件进度 */
+const installPct = computed(() => {
+  if (!installingAll.value) return 0
+  const total = installTotal.value || pendingChecked.value.length || 1
+  const f = installFile.value
+  const frac = f && f.total > 0 ? Math.min(1, f.done / f.total) : 0
+  return Math.min(100, Math.round(((installIndex.value + frac) / total) * 100))
+})
 const deploying = ref(false)
 /** 最近一次部署的异常（失败 / 取消），用于在状态条上持续可见，直到下次部署成功 */
 const deployIssue = ref('')
@@ -1787,6 +1796,9 @@ async function confirmInstallAll() {
   installingAll.value = true
   installCancel.value = false
   installDone.value = 0
+  installTotal.value = list.length
+  installIndex.value = 0
+  installFile.value = null
   let ok = 0
   let fail = 0
   let lastId = ''
@@ -1797,6 +1809,8 @@ async function confirmInstallAll() {
         store.flash('error', `已取消安装 · 已完成 ${ok} 个，剩余 ${list.length - ok} 个未装`)
         break
       }
+      installIndex.value = i
+      installFile.value = null
       installingText.value = `安装中 ${i + 1}/${list.length} · ${item.name}`
       try {
         const r = await store.installZip(
@@ -1815,6 +1829,8 @@ async function confirmInstallAll() {
     }
     if (lastId) selectedId.value = lastId
     pending.value = []
+    // 安装完刷新下载列表：下载记录的「已安装」标识要立刻反映出来
+    void store.loadDownloads().catch(() => {})
     // 失败原因当场亮出来，别让用户以为「点完没反应/卡死」
     if (errors.length) {
       store.flash('error', `${errors[0]}${errors.length > 1 ? `（另有 ${errors.length - 1} 个失败）` : ''}`)
@@ -1839,6 +1855,9 @@ async function confirmInstallAll() {
     installingAll.value = false
     installingText.value = ''
     installCancel.value = false
+    installIndex.value = 0
+    installTotal.value = 0
+    installFile.value = null
   }
 }
 
@@ -2238,7 +2257,7 @@ function scrollRowIntoView(idx: number) {
   else if (bottom > el.scrollTop + el.clientHeight) el.scrollTop = bottom - el.clientHeight
 }
 
-/** 打开「从 N 网链接安装」 */
+/** 打开「从 N 网下载」（手动粘贴 nxm 链接） */
 function openNxm(url = '') {
   nxmUrl.value = url
   nxmError.value = ''
@@ -2262,74 +2281,54 @@ function nexusPageOf(game: string) {
   return `https://www.nexusmods.com/${game || store.settings?.gameId || ''}/mods`
 }
 
+function cleanIpcError(e: unknown): string {
+  return String((e as { message?: string })?.message ?? e).replace(/^module error:\s*/, '')
+}
+
 /**
- * 拿 nxm 链接换文件：下载完直接进安装队列（不跳步骤）。
- * 手动点「下载并加入队列」与深链自动下载走同一个入口；每条链接在下载面板里保留状态与错误，可重试。
+ * 把一条 nxm 链接加入后端下载队列（NMM 自动回调 / 手动粘贴共用）。
+ * 下载本身在后台串行执行，状态（排队中 / 下载中 / 已完成 / 失败）统一在「下载列表」里展示。
  */
-async function startNxmDownload(rawUrl: string) {
+async function startNxmDownload(rawUrl: string): Promise<boolean> {
   const url = rawUrl.trim()
-  if (!url) return
-  nxmUrl.value = url
+  if (!url) return false
   nxmError.value = ''
-  nxmOpen.value = true
-  void refreshNexusNetwork()
-  // 弹窗里已有「还没填 API key —— 去设置里填」提示
-  if (!store.nexus.hasKey) return
-
-  // 同一链接已在下载就不重复触发；失败/完成的重试复用并置顶原条目
-  const existing = nxmDownloads.value.find((d) => d.url === url)
-  if (existing?.status === 'downloading') return
-  let item: NxmDownloadItem
-  if (existing) {
-    item = { ...existing, status: 'downloading', error: undefined }
-    nxmDownloads.value = [item, ...nxmDownloads.value.filter((d) => d.id !== existing.id)]
-  } else {
-    const label = /^nxm:\/\/([^/?#]+)\/mods\/(\d+)\/files\/(\d+)/.exec(url)?.slice(1, 4).join('/')
-    item = {
-      id: `nxm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      url,
-      name: label || 'N 网 MOD',
-      status: 'downloading',
-      at: Date.now(),
-    }
-    nxmDownloads.value = [item, ...nxmDownloads.value]
+  if (!store.nexus.hasKey) {
+    nxmError.value = '还没填 N 网 API key（设置 → N 网），填好后重试'
+    nxmOpen.value = true
+    return false
   }
-  const id = item.id
-  /** 通过替换数组元素更新状态，保证 Vue 一定看见变化（直接改旧对象可能不触发重渲染） */
-  const patchItem = (patch: Partial<NxmDownloadItem>) => {
-    nxmDownloads.value = nxmDownloads.value.map((d) => (d.id === id ? { ...d, ...patch } : d))
+  const linkGame = /^nxm:\/\/([^/?#]+)\//.exec(url)?.[1] ?? ''
+  if (linkGame && store.games.length && !store.games.some((g) => g.id === linkGame)) {
+    nxmError.value = `这个链接属于「${linkGame}」，当前没有管理这款游戏（先在设置里切换游戏）`
+    nxmOpen.value = true
+    return false
   }
+  nxmBusy.value = true
   try {
-    const r = await store.nxmDownload(url)
-    patchItem({ status: 'done', name: r.name, bytes: r.bytes, md5Ok: r.md5Ok, error: undefined })
-    nexusByPath.set(r.path, { game: r.game, modId: r.modId, fileId: r.fileId })
-    // 用户可能已经粘贴/下拉了下一条链接，只清掉同一条的输入框
+    await store.enqueueNxm(url)
     if (nxmUrl.value.trim() === url) nxmUrl.value = ''
-    void store.loadDownloads().catch(() => {})
-    if (r.md5Ok === false) store.flash('error', 'MD5 对不上：文件可能损坏，建议重新下载')
-    try {
-      await addPaths([r.path])
-    } catch (e) {
-      store.flash('error', `下载完成，但加入安装队列失败：${String(e)}`)
-    }
-    if (r.md5Ok === true) store.flash('info', `已下载并校验通过：${r.name}`)
+    await store.loadDownloads()
+    return true
   } catch (e) {
-    const msg = String(e).replace(/^module error:\s*/, '')
-    patchItem({ status: 'error', error: msg })
-    if (nxmUrl.value.trim() === url) nxmError.value = msg
-    void store.loadDownloads().catch(() => {})
+    nxmError.value = cleanIpcError(e)
+    store.flash('error', nxmError.value)
+    return false
+  } finally {
+    nxmBusy.value = false
   }
 }
 
-function doNxmDownload() {
-  void startNxmDownload(nxmUrl.value)
+/** 手动粘贴链接：加入下载队列后关掉粘贴窗，直接看下载列表里的状态 */
+async function doNxmDownload() {
+  const ok = await startNxmDownload(nxmUrl.value)
+  if (ok) {
+    nxmOpen.value = false
+    openDownloads()
+  }
 }
 
-function nxmQStatus(d: NxmDownloadItem): string {
-  return d.status === 'downloading' ? '下载中…' : d.status === 'done' ? '已完成' : '失败'
-}
-
-/** 打开下载列表并刷新后端记录（成功与失败都留档） */
+/** 打开下载列表并刷新后端记录（下载中 / 已完成 / 失败都在这里） */
 function openDownloads() {
   downloadsOpen.value = true
   void store.loadDownloads().catch((e: unknown) => store.flash('error', String(e)))
@@ -2341,24 +2340,70 @@ async function installFromDownload(d: DownloadRow) {
     store.flash('error', '文件已不在磁盘上，无法安装')
     return
   }
+  if (d.modId) {
+    nexusByPath.set(d.path, { game: d.game, modId: d.modId, fileId: d.fileId ?? 0 })
+  }
   downloadsOpen.value = false
   await addPaths([d.path])
 }
 
-async function removeDownloadRecord(id: number) {
+/** 移除确认：只删记录，或连同磁盘压缩包一起删 */
+function askRemoveDownload(d: DownloadRow) {
+  dlRemoveTarget.value = d
+}
+
+async function doRemoveDownload(deleteFile: boolean) {
+  const d = dlRemoveTarget.value
+  if (!d) return
+  dlRemoveBusy.value = true
   try {
-    await store.removeDownload(id)
+    const r = await store.removeDownload(d.id, deleteFile)
+    store.flash(
+      'info',
+      deleteFile && r.fileDeleted ? `已删除记录与文件：${d.name || d.path}` : '已移除记录（保留磁盘文件）'
+    )
+    dlRemoveTarget.value = null
   } catch (e) {
-    store.flash('error', String(e))
+    store.flash('error', cleanIpcError(e))
+  } finally {
+    dlRemoveBusy.value = false
   }
 }
 
 async function clearDownloadRecords() {
   try {
     await store.clearDownloads()
+    store.flash('info', '已清空下载记录（磁盘上的文件保留）')
   } catch (e) {
-    store.flash('error', String(e))
+    store.flash('error', cleanIpcError(e))
   }
+}
+
+function dlStatusText(d: DownloadRow): string {
+  if (d.status === 'queued') return '排队中'
+  if (d.status === 'downloading') return '下载中'
+  if (d.status === 'done') return '已完成'
+  return '下载失败'
+}
+
+function dlPercent(d: DownloadRow): number {
+  const p = dlProgress.value[d.id]
+  if (!p || !p.total) return 0
+  return Math.min(100, Math.round((p.done / p.total) * 100))
+}
+
+function dlBytesText(d: DownloadRow): string {
+  const p = dlProgress.value[d.id]
+  if ((d.status === 'downloading' || d.status === 'queued') && p) {
+    return p.total ? `${kb(p.done)} / ${kb(p.total)}` : kb(p.done)
+  }
+  return d.bytes ? kb(d.bytes) : ''
+}
+
+function dlTitle(d: DownloadRow): string {
+  if (d.name) return d.name
+  if (d.modId) return `${d.game || 'MOD'} · MOD #${d.modId}${d.fileId ? ` / 文件 #${d.fileId}` : ''}`
+  return 'N 网 MOD'
 }
 
 function dlTime(ts: number): string {
@@ -2387,22 +2432,27 @@ async function consumeDeepLink() {
     const q = { ...route.query }
     delete q.nxm
     await router.replace({ path: route.path, query: q })
+    let opened = false
+    // 深链自动下载 = 自动加入下载队列：先把队列状态拉下来，避免重复入队
+    await store.loadDownloads().catch(() => {})
     for (const url of urls) {
-      // 链接属于别的游戏：别装进当前游戏库，给一句清楚的原因
-      const linkGame = /^nxm:\/\/([^/?#]+)\//.exec(url)?.[1] ?? ''
-      if (linkGame && store.games.length && !store.games.some((g) => g.id === linkGame)) {
-        nxmUrl.value = url
-        nxmError.value = `这个链接属于「${linkGame}」，当前没有管理这款游戏（先在设置里切换游戏）`
-        nxmOpen.value = true
+      const m = /^nxm:\/\/([^/?#]+)\/mods\/(\d+)\/files\/(\d+)/.exec(url)
+      if (
+        m &&
+        store.downloads.some(
+          (d) =>
+            (d.status === 'queued' || d.status === 'downloading') &&
+            d.modId === Number(m[2]) &&
+            d.fileId === Number(m[3])
+        )
+      ) {
         continue
       }
-      // 同一条已完成/正在下的不重复触发（合并 query 时可能把旧链接也带回来）
-      const seen = nxmDownloads.value.find(
-        (d) => d.url === url && (d.status === 'downloading' || d.status === 'done')
-      )
-      if (seen) continue
-      void startNxmDownload(url)
+      const ok = await startNxmDownload(url)
+      if (ok) opened = true
     }
+    // 自动回调进来的链接直接把下载列表打开，能立刻看到排队 / 下载状态
+    if (opened) openDownloads()
   } finally {
     deepLinkReading = false
     // replace 期间若又来了新的深链，watcher 可能被吞掉，这里补一次检查
@@ -2432,6 +2482,10 @@ async function saveNexusKey() {
 let offDrop: (() => void) | null = null
 let offDeploy: (() => void) | null = null
 let offFw: (() => void) | null = null
+let offInstallProgress: (() => void) | null = null
+let offDlProgress: (() => void) | null = null
+let offDlChanged: (() => void) | null = null
+let offDlDone: (() => void) | null = null
 
 async function setupDrop() {
   if (offDrop) return
@@ -2465,13 +2519,64 @@ async function setupDrop() {
       fwTasks.value = { ...fwTasks.value, [p.name]: { ...cur, state: 'installing' } }
     }
   })
+  offInstallProgress = await listenTopic<{ done: number; total: number }>(
+    'mods.install.progress',
+    (p) => {
+      if (!installingAll.value || !p) return
+      installFile.value = { done: p.done ?? 0, total: p.total ?? 0 }
+    }
+  )
+  offDlProgress = await listenTopic<{ id: number; done: number; total: number | null }>(
+    'mods.download.progress',
+    (p) => {
+      if (!p || typeof p.id !== 'number') return
+      dlProgress.value = {
+        ...dlProgress.value,
+        [p.id]: { done: p.done ?? 0, total: p.total ?? null },
+      }
+    }
+  )
+  offDlChanged = await listenTopic<{ id: number; status?: string }>('mods.download.changed', () => {
+    void store.loadDownloads().catch(() => {})
+  })
+  offDlDone = await listenTopic<{
+    id: number
+    ok: boolean
+    name?: string
+    error?: string
+    md5Ok?: boolean | null
+  }>('mods.download.done', (p) => {
+    if (!p) return
+    const next = { ...dlProgress.value }
+    delete next[p.id]
+    dlProgress.value = next
+    void store.loadDownloads().catch(() => {})
+    if (p.ok) {
+      if (p.md5Ok === false) {
+        store.flash('error', `下载完成但 MD5 不匹配：${p.name ?? ''}（建议重新下载）`)
+      } else {
+        store.flash('info', `下载完成：${p.name ?? ''} · 可在下载列表安装`)
+      }
+    } else {
+      const msg = String(p.error ?? '').replace(/^module error:\s*/, '')
+      store.flash('error', `下载失败：${msg}`)
+    }
+  })
   onUnmounted(() => {
     offDrop?.()
     offDeploy?.()
     offFw?.()
+    offInstallProgress?.()
+    offDlProgress?.()
+    offDlChanged?.()
+    offDlDone?.()
     offDrop = null
     offDeploy = null
     offFw = null
+    offInstallProgress = null
+    offDlProgress = null
+    offDlChanged = null
+    offDlDone = null
   })
 }
 
@@ -2809,7 +2914,9 @@ function coverMono(name: string): string {
   return (s.slice(0, 2) || '??').toUpperCase()
 }
 function categoryNameOf(it: { categoryId: string | null }): string {
-  return catLabel(it.categoryId)
+  if (!it.categoryId) return '未分类'
+  const c = catMap.value.get(it.categoryId)
+  return c?.name ?? '未分类'
 }
 
 function kb(n: number): string {
@@ -2917,8 +3024,8 @@ function kb(n: number): string {
               role="menuitem"
               @click="installOpen = false; openNxm()"
             >
-              <span>N 网下载{{ nxmDownloads.length ? `队列（${nxmDownloads.length}）` : '…' }}</span>
-              <span class="ctx-hint">nxm</span>
+              <span>从 N 网链接下载…</span>
+              <span class="ctx-hint">手动粘贴 nxm</span>
             </button>
             <button
               class="ctx-item"
@@ -2927,7 +3034,7 @@ function kb(n: number): string {
               @click="installOpen = false; openDownloads()"
             >
               <span>下载列表{{ store.downloads.length ? `（${store.downloads.length}）` : '' }}</span>
-              <span class="ctx-hint">记录</span>
+              <span class="ctx-hint">{{ dlActiveCount ? `下载中 ${dlActiveCount}` : '队列 / 记录' }}</span>
             </button>
           </div>
         </div>
@@ -4932,14 +5039,14 @@ function kb(n: number): string {
         </template>
     </Modal>
 
-    <!-- 从 N 网下载：粘贴 nxm:// 或由浏览器协议处理器带进来，附下载队列 -->
-        <Modal
-          :open="nxmOpen"
-          @close="nxmOpen = false"
-          title="从 N 网下载"
-          :subtitle="nxmDownloading ? `下载中 ${nxmDownloading}` : ''"
-          :layer="40"
-        >
+    <!-- 从 N 网链接下载：只做人工粘贴 nxm:// 链接，加入下载列表统一排队下载 -->
+    <Modal
+      :open="nxmOpen"
+      @close="nxmOpen = false"
+      title="从 N 网链接下载"
+      subtitle="手动粘贴 nxm 链接"
+      :layer="40"
+    >
       <ol class="nxm-steps">
         <li>
           打开 N 网页面，找到想装的 MOD
@@ -4951,8 +5058,8 @@ function kb(n: number): string {
             打开 N 网 ↗
           </button>
         </li>
-        <li>点「Mod Manager Download」（免费账号即可）</li>
-        <li>浏览器把 <code class="mono">nxm://…</code> 交给本应用，或把链接粘到下面</li>
+        <li>点「Mod Manager Download」（免费账号即可）——安装本应用后会自动加入下载列表</li>
+        <li>若浏览器没有唤起本应用：复制浏览器里的 <code class="mono">nxm://…</code> 链接，粘贴到下面</li>
       </ol>
       <textarea
         v-model="nxmUrl"
@@ -4968,72 +5075,41 @@ function kb(n: number): string {
       </p>
       <p v-if="nxmError" class="warn-line">{{ nxmError }}</p>
       <p class="dlg-hint">
-        只有链接自带 key/expires 才能下（这是免费账号的合法路径）；应用内直接搜下载需要 Premium。
+        这里只做人工复制链接使用：链接加入下载队列后，进度和结果都在「下载列表」里看，完成后可随时安装。
       </p>
       <p class="dlg-hint nxm-net-line">
         下载网络：<b>{{ nxmNet?.label ?? '检测中…' }}</b>
         <button class="link" type="button" @click="refreshNexusNetwork">重新检测</button>
       </p>
 
-      <div v-if="nxmDownloads.length" class="nxm-queue">
-        <div class="nxm-q-head">
-          <span>下载队列 · {{ nxmDownloads.length }} 条</span>
-          <button
-            class="link"
-            type="button"
-            @click="nxmDownloads = nxmDownloads.filter((d) => d.status === 'downloading')"
-          >
-            清空记录
-          </button>
-        </div>
-        <div v-for="d in nxmDownloads" :key="d.id" class="nxm-q-row">
-          <div class="nxm-q-line">
-            <span class="nxm-q-name">{{ d.name }}</span>
-            <span class="nxm-q-state" :class="d.status">{{ nxmQStatus(d) }}</span>
-          </div>
-          <div v-if="d.error" class="nxm-q-err">{{ d.error }}</div>
-          <div v-else class="nxm-q-meta">
-            <template v-if="d.status === 'done'">
-              {{ kb(d.bytes ?? 0) }}
-              <span v-if="d.md5Ok === true">· MD5 校验通过</span>
-              <span v-else-if="d.md5Ok === false">· MD5 不匹配</span>
-              <span v-else>· 未校验</span>
-            </template>
-            <template v-else-if="d.status === 'downloading'">正在换直链并下载…</template>
-          </div>
-          <button
-            v-if="d.status === 'error'"
-            class="mini"
-            type="button"
-            @click="startNxmDownload(d.url)"
-          >
-            重试
-          </button>
-        </div>
-      </div>
-
-      <template #foot><button class="btn ghost" type="button" @click="openDownloads()">下载列表</button>
+      <template #foot>
+        <button class="btn ghost" type="button" @click="openDownloads()">下载列表{{ dlActiveCount ? `（下载中 ${dlActiveCount}）` : '' }}</button>
         <button class="btn ghost" type="button" @click="nxmOpen = false">关闭</button>
-        <button class="btn primary" type="button" :disabled="!nxmUrl.trim()" @click="doNxmDownload">
-          下载并加入队列
+        <button
+          class="btn primary"
+          type="button"
+          :disabled="!nxmUrl.trim() || nxmBusy"
+          @click="doNxmDownload"
+        >
+          {{ nxmBusy ? '加入中…' : '加入下载列表' }}
         </button>
-        </template>
+      </template>
     </Modal>
 
-    <!-- 下载列表：所有经 N 网 nxm 下载的文件与记录（持久化在后端 mods_download） -->
+    <!-- 下载列表：下载队列与下载记录合并为一个入口（持久化在后端 mods_download） -->
     <Modal
       :open="downloadsOpen"
       wide
       :layer="50"
       title="下载列表"
-      :subtitle="`${store.downloads.length} 条记录`"
+      :subtitle="`${store.downloads.length} 条记录${dlActiveCount ? ` · ${dlActiveCount} 个任务进行中` : ''}`"
       @close="downloadsOpen = false"
     >
       <div class="dl-list">
         <div v-if="!store.downloads.length" class="dl-empty">
           <div class="dl-empty-title">还没有 N 网下载记录</div>
           <p class="dl-empty-sub">
-            在 N 网页面点「Mod Manager Download」后，文件与结果会记录在这里，可随时重新安装或打开所在目录。
+            在 N 网页面点「Mod Manager Download」会自动加入这里并开始下载；也可以从「安装 MOD → 从 N 网链接下载」手动粘贴 nxm:// 链接。
           </p>
         </div>
         <div
@@ -5045,17 +5121,32 @@ function kb(n: number): string {
           <div class="dl-main">
             <div class="dl-title">
               <span class="dl-dot" :class="d.status" />
-              <span class="dl-name">{{ d.name || `MOD ${d.modId ?? '?'}` }}</span>
-              <span v-if="d.status === 'done'" class="dl-badge" :class="{ ok: d.md5Ok === true, bad: d.md5Ok === false }">
+              <span class="dl-name">{{ dlTitle(d) }}</span>
+              <span class="dl-badge st" :class="d.status">{{ dlStatusText(d) }}</span>
+              <span v-if="d.installed" class="dl-badge installed" title="MOD 库中已有这条 MOD">已安装</span>
+              <span
+                v-if="d.status === 'done'"
+                class="dl-badge"
+                :class="{ ok: d.md5Ok === true, bad: d.md5Ok === false }"
+              >
                 {{ d.md5Ok === true ? 'MD5 通过' : d.md5Ok === false ? 'MD5 不匹配' : '未校验' }}
               </span>
-              <span v-else class="dl-badge bad">下载失败</span>
+            </div>
+            <div v-if="d.status === 'downloading' || d.status === 'queued'" class="dl-prog">
+              <span
+                class="dl-prog-fill"
+                :class="{ indet: !dlProgress[d.id]?.total }"
+                :style="{ width: (dlProgress[d.id]?.total ? dlPercent(d) : 35) + '%' }"
+              />
             </div>
             <div class="dl-meta">
               <span>{{ dlTime(d.createdAt) }}</span>
-              <span v-if="d.bytes" class="mono">{{ kb(d.bytes) }}</span>
+              <span v-if="dlBytesText(d)" class="mono">{{ dlBytesText(d) }}</span>
+              <span v-if="d.status === 'downloading' && dlProgress[d.id]?.total">已下载 {{ dlPercent(d) }}%</span>
+              <span v-else-if="d.status === 'queued'">等待前面的下载完成…</span>
               <span v-if="d.modId" class="mono">{{ d.game }} · #{{ d.modId }}{{ d.fileId ? '/' + d.fileId : '' }}</span>
               <span v-if="d.status === 'done' && !d.fileExists" class="dl-gone">文件已不在磁盘</span>
+              <span v-if="d.installed" class="dl-inst">MOD 库已有，可直接启用</span>
             </div>
             <div v-if="d.error" class="dl-err">{{ d.error }}</div>
             <div v-if="d.path" class="dl-path mono" :title="d.path">{{ d.path }}</div>
@@ -5067,23 +5158,24 @@ function kb(n: number): string {
               type="button"
               @click="installFromDownload(d)"
             >
-              安装
+              {{ d.installed ? '重新安装' : '安装' }}
             </button>
             <button
               v-if="d.path && d.status === 'done'"
               class="dl-mini"
               type="button"
               :disabled="!d.fileExists"
-              title="在系统文件管理器中显示这个文件"
+              title="在系统文件管理器中定位并选中这个文件"
               @click="revealPath(d.path)"
             >
               打开目录
             </button>
             <button
+              v-if="d.status !== 'queued' && d.status !== 'downloading'"
               class="dl-mini danger"
               type="button"
-              title="只移除记录，不删除磁盘上的文件"
-              @click="removeDownloadRecord(d.id)"
+              title="移除前可选择只删记录或连同文件一起删"
+              @click="askRemoveDownload(d)"
             >
               移除
             </button>
@@ -5095,11 +5187,36 @@ function kb(n: number): string {
           class="btn ghost"
           type="button"
           :disabled="!store.downloads.length"
+          title="只清空已完成/失败的记录，磁盘上的文件保留"
           @click="clearDownloadRecords"
         >
           清空记录
         </button>
         <button class="btn ghost" type="button" @click="downloadsOpen = false">关闭</button>
+      </template>
+    </Modal>
+
+    <!-- 移除下载记录：区分「只删记录」与「连文件一起删」 -->
+    <Modal
+      :open="!!dlRemoveTarget"
+      :layer="70"
+      title="移除下载记录"
+      @close="dlRemoveTarget = null"
+    >
+      <p class="dlg-hint">选择如何处理「{{ dlRemoveTarget ? dlTitle(dlRemoveTarget) : '' }}」：</p>
+      <ul class="dl-rm-notes">
+        <li><b>只移除记录</b>：下载列表里不再显示，磁盘上的压缩包保留，仍可手动找到安装。</li>
+        <li><b>删除记录和文件</b>：记录与下载目录里的压缩包一起删除（已安装进 MOD 库的 MOD 不受影响）。</li>
+      </ul>
+      <p v-if="dlRemoveTarget?.path" class="dl-path mono" :title="dlRemoveTarget.path">{{ dlRemoveTarget.path }}</p>
+      <template #foot>
+        <button class="btn ghost" type="button" :disabled="dlRemoveBusy" @click="dlRemoveTarget = null">取消</button>
+        <button class="btn ghost" type="button" :disabled="dlRemoveBusy" @click="doRemoveDownload(false)">
+          只移除记录
+        </button>
+        <button class="btn danger" type="button" :disabled="dlRemoveBusy" @click="doRemoveDownload(true)">
+          删除记录和文件
+        </button>
       </template>
     </Modal>
 
@@ -5154,23 +5271,19 @@ function kb(n: number): string {
       </div>
       
       
-      <template #foot><span v-if="installingText" class="muted">{{ installingText }}{{ deploying ? ` ${deployPct}%` : '' }}</span>
+      <template #foot><span v-if="installingText" class="muted">
+          {{ installingText }}<template v-if="installFile && installFile.total"> · 解压 {{ installFile.done }}/{{ installFile.total }} 个文件</template> · {{ installPct }}%
+        </span>
         <div
           v-if="installingAll"
           class="inst-bar"
-          :title="deploying ? `部署 ${deployPct}%` : `${installDone} / ${pendingChecked.length} 个已装`"
+          :title="
+            installFile && installFile.total
+              ? `正在解压 ${installFile.done}/${installFile.total} 个文件（第 ${installIndex + 1}/${installTotal} 个包）`
+              : `已安装 ${installDone} / ${installTotal} 个包`
+          "
         >
-          <span
-            class="inst-fill"
-            :style="{
-              width:
-                (deploying
-                  ? deployPct
-                  : pendingChecked.length
-                    ? Math.round((installDone / pendingChecked.length) * 100)
-                    : 100) + '%',
-            }"
-          />
+          <span class="inst-fill" :style="{ width: installPct + '%' }" />
         </div>
         <button
           v-if="installingAll && deploying"
@@ -5200,7 +5313,7 @@ function kb(n: number): string {
             installingAll
               ? deploying
                 ? `部署中… ${deployPct}%`
-                : '安装中…'
+                : `安装中… ${installPct}%`
               : `安装选中的 ${pendingChecked.length} 个`
           }}
         </button>
@@ -5449,25 +5562,31 @@ function kb(n: number): string {
       <p class="dlg-hint">
         跨盘时硬链接会失败（EXDEV），部署时会自动降级为复制并提示。
       </p>
-      <div class="d-row vtop">
-        <span class="k">N 网 key</span>
-        <span class="v wrap">
+      <div class="nk-field">
+        <div class="nk-head">
+          <span class="nk-label">N 网 API key</span>
+          <span class="nk-state" :class="{ on: store.nexus.hasKey }">
+            {{ store.nexus.hasKey ? `已保存 ${store.nexus.keyHint}` : '未设置' }}
+          </span>
+        </div>
+        <div class="nk-row">
           <input
             v-model="keyDraft"
-            class="tag-input"
+            class="nk-input"
             type="password"
             placeholder="粘贴 personal API key"
             spellcheck="false"
+            autocomplete="off"
+            @keydown.enter.prevent="saveNexusKey"
           />
-          <button class="mini" type="button" @click="saveNexusKey">保存</button>
-          <span class="muted">
-            {{ store.nexus.hasKey ? `已保存 ${store.nexus.keyHint}` : '未设置' }}
-          </span>
-        </span>
+          <button class="btn ghost sm" type="button" :disabled="!keyDraft.trim()" @click="saveNexusKey">
+            保存
+          </button>
+        </div>
+        <p class="nk-hint">
+          免费账号也有 key：N 网 → 设置 → API Access。只用于换下载直链与读取 MOD 缩略图（只在本地缓存），不会上传到别处。
+        </p>
       </div>
-      <p class="d-hint">
-        免费账号也有 key：N 网 → 设置 → API Access。只用于换下载直链与读取 MOD 缩略图（只在本地缓存），不会上传到别处。
-      </p>
       <p class="d-hint nxm-net-line">
         下载网络出口：<b>{{ nxmNet?.label ?? '检测中…' }}</b>
         <button class="link" type="button" @click="refreshNexusNetwork">重新检测</button>
@@ -6351,8 +6470,8 @@ function kb(n: number): string {
   justify-content: center;
 }
 .list-head .col-drag {
-  font-size: 10.5px;
-  letter-spacing: -0.5px;
+  font-size: 11px;
+  letter-spacing: 0;
 }
 
 .ctx-scrim {
@@ -8295,13 +8414,13 @@ function kb(n: number): string {
 }
 .mods-page .list-head {
   flex: none;
-  height: 28px;
+  height: 32px;
   padding: 0 20px;
   border-bottom: 1px solid var(--m-line);
   background: rgba(12, 10, 6, 0.5);
-  font: 600 8.5px/1 var(--m-mono);
-  letter-spacing: 0.14em;
-  color: var(--m-text-3);
+  font: 600 11px/1 var(--m-mono);
+  letter-spacing: 0.08em;
+  color: var(--m-text-2);
 }
 .mods-page .list-head > span {
   text-align: center;
@@ -9262,6 +9381,50 @@ function kb(n: number): string {
   background: #ff6b95;
   box-shadow: 0 0 8px #ff6b95;
 }
+.dl-dot.queued {
+  background: #ffd75e;
+  box-shadow: 0 0 8px rgba(255, 215, 94, 0.8);
+}
+.dl-dot.downloading {
+  background: #6fc3ff;
+  box-shadow: 0 0 8px #6fc3ff;
+  animation: dl-pulse 1.1s ease-in-out infinite;
+}
+@keyframes dl-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+}
+.dl-prog {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.dl-prog-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #6fc3ff, #3df0a5);
+  transition: width 0.25s linear;
+}
+.dl-prog-fill.indet {
+  animation: dl-indet 1.2s ease-in-out infinite;
+}
+@keyframes dl-indet {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
 .dl-name {
   min-width: 0;
   overflow: hidden;
@@ -9289,6 +9452,37 @@ function kb(n: number): string {
   color: #ff8aac;
   background: rgba(255, 107, 149, 0.12);
   border-color: rgba(255, 107, 149, 0.3);
+}
+.dl-badge.st.done {
+  color: #3df0a5;
+  background: rgba(61, 240, 165, 0.1);
+  border-color: rgba(61, 240, 165, 0.3);
+}
+.dl-badge.st.queued {
+  color: #ffd75e;
+  background: rgba(255, 215, 94, 0.1);
+  border-color: rgba(255, 215, 94, 0.3);
+}
+.dl-badge.st.downloading {
+  color: #6fc3ff;
+  background: rgba(111, 195, 255, 0.12);
+  border-color: rgba(111, 195, 255, 0.35);
+}
+.dl-badge.st.error {
+  color: #ff8aac;
+  background: rgba(255, 107, 149, 0.12);
+  border-color: rgba(255, 107, 149, 0.3);
+}
+.dl-badge.installed {
+  color: #c9a7ff;
+  background: rgba(185, 140, 255, 0.14);
+  border-color: rgba(185, 140, 255, 0.42);
+  font-family: var(--ck-font);
+  font-size: 10.5px;
+  letter-spacing: 0;
+}
+.dl-inst {
+  color: #c9a7ff;
 }
 .dl-meta {
   display: flex;
@@ -10453,6 +10647,96 @@ html[data-ck-shell][data-module='mods'] {
   --ck-shadow-e1: 0 1px 2px rgba(0, 0, 0, 0.32);
   --ck-shadow-e2: 0 8px 22px rgba(0, 0, 0, 0.4);
   --ck-shadow-e3: 0 18px 48px rgba(0, 0, 0, 0.55);
+}
+/* 移除下载记录确认框 */
+.dl-rm-notes {
+  margin: 8px 0 10px;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ck-on-surface-2);
+}
+.dl-rm-notes b {
+  color: var(--ck-on-surface);
+}
+
+/* MOD 设置 · N 网 API key（大输入框 + 独立状态 + 明确区分的说明块） */
+.nk-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 12px 11px;
+  margin: 4px 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--ck-line);
+  background: rgba(255, 255, 255, 0.025);
+}
+.nk-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.nk-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ck-on-surface);
+  letter-spacing: 0.02em;
+}
+.nk-state {
+  font-size: 11.5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ck-line);
+  color: var(--ck-on-surface-3);
+  background: rgba(255, 255, 255, 0.04);
+}
+.nk-state.on {
+  color: #3df0a5;
+  border-color: rgba(61, 240, 165, 0.32);
+  background: rgba(61, 240, 165, 0.1);
+}
+.nk-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.nk-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ck-line-strong, var(--ck-line));
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
+  font-family: var(--ck-mono);
+  font-size: 13px;
+  letter-spacing: 0.02em;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.nk-input::placeholder {
+  color: var(--ck-on-surface-3);
+  font-family: var(--ck-font);
+  letter-spacing: 0;
+}
+.nk-input:focus {
+  border-color: var(--ck-accent);
+  box-shadow: 0 0 0 2px rgba(255, 215, 94, 0.18);
+}
+.nk-hint {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border-left: 2px solid rgba(255, 215, 94, 0.55);
+  background: rgba(255, 215, 94, 0.055);
+  color: var(--ck-on-surface-2);
+  font-size: 12px;
+  line-height: 1.65;
 }
 /* 弹窗字号与 MOD 页面对齐（Modal 在 body 下） */
 .ck-modal-scrim .ck-modal-head h2 {

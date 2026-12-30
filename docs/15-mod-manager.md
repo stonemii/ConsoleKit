@@ -810,3 +810,27 @@ pub struct GameProfile {
 - 现在 `get_json` 对连接失败 / TLS 握手 EOF / 响应体截断最多退避重试 **3 次**（300ms、600ms）；
   401 / 403 / 429 等确定性错误不重试，保留原有提示。新增单测 `get_json_retries_transient_eof`。
 - 说明：v0.4.11 的文件名修复只作用于成功换回直链之后，不会引发该 TLS 错误。
+
+## 下载队列、真实进度与体验修复（v0.4.21）
+
+- **安装进度改为真实解压进度**：`engine::extract_zip` / `extract_sevenz` / `extract_archive` 增加进度回调，按实际落地文件数回报
+  done/total；`install_zip` 以 80ms 节流发 `mods.install.progress { done, total }`（首尾必发）。前端安装弹窗按
+  「第 i/N 个包 + 当前包解压文件数」计算总进度，按钮显示 `安装中… xx%`，不再是用计时器估的假进度条。
+- **下载队列与下载列表合并**：`nxm_enqueue` 把 nxm 链接直接写入 `mods_download`（status=queued）并交给后台单线程下载；
+  事件 `mods.download.changed` / `mods.download.progress { id, done, total }` / `mods.download.done { ok, ... }`。
+  `download_list` 返回 `{ items, active }`，每项带 `installed`（按当前游戏 MOD 的 `nexus_mod_id` 或同名匹配），
+  前端只保留「下载列表」一个入口，按 `queued / downloading / done / error` 状态区分；应用重启后残留的未完成记录显示为
+  「下载已中断」并在错误提示里说明需要重新从网页加入。「从 N 网下载」弹窗改名为「从 N 网链接下载」，只用于人工粘贴 nxm 链接。
+  列表里已安装的 MOD 显示「已安装」徽标和「MOD 库已有，可直接启用」，安装按钮文案改为「重新安装」。
+- **移除下载记录可选是否删文件**：`download_remove` 支持 `deleteFile`（拒绝移除进行中的任务；删文件时一并清 `.part`），
+  前端移除前弹确认框提供「只移除记录」「删除记录和文件」两个按钮；「清空记录」只清非活跃记录。
+- **打开下载的压缩包报「拒绝访问压缩文件夹」**：Windows 上 `shell_reveal` 之前把 zip 文件路径直接交给 `explorer`，
+  explorer 会把 zip 当「压缩文件夹」挂载打开并拒绝访问。现在文件路径改用 `explorer /select,"<路径>"`（`raw_arg` 保证
+  `/select,` 和路径同参数、路径用反斜杠）定位选中；目录才直接打开。
+- **详情里「从 N 网获取依赖」时有时无**：安装时若没有携带 nexus 参数，会按 `mods_download.path == 压缩包路径` 回查补齐
+  `nexus_game/nexus_mod_id/nexus_file_id`；迁移 v18 后还会执行 `backfill_nexus_from_downloads`，把历史上
+  「MOD 名 == 下载文件名去扩展名（不区分大小写）」的记录回填到 `mods_item`。现在凡是从下载列表安装的 MOD 都有来源信息。
+- **二级分类名称**：列表分类列只显示分类自身名称，不再拼成「一级 > 二级」。
+- **表头字号**：列表表头由 10px 调到 32px 行高、11px 加粗等宽字体。
+- **MOD 设置里的 N 网 Key 输入框**：加高到 36px，加「已保存 / 未设置」状态胶囊徽标，说明文字独立成块并与主体区分，
+  支持回车保存、空值禁用保存。

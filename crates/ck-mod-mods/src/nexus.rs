@@ -456,6 +456,19 @@ pub fn download(
     api_base: &str,
     dest_dir: &Path,
 ) -> Result<Downloaded, KernelError> {
+    download_with_progress(link, api_key, api_base, dest_dir, &mut |_, _| {})
+}
+
+/// 与 `download` 相同，但下载过程中持续回报 `(已下载字节, 总字节)`。
+/// 总字节来自 Content-Length / Content-Range，服务器不给时为 None。
+/// 进度回调会节流（约 100ms 一次 + 首尾必报），避免大文件把事件队列刷爆。
+pub fn download_with_progress(
+    link: &NxmLink,
+    api_key: &str,
+    api_base: &str,
+    dest_dir: &Path,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Downloaded, KernelError> {
     if api_key.trim().is_empty() {
         return Err(bad("还没填 N 网 API key（设置 → N 网）"));
     }
@@ -526,6 +539,9 @@ pub fn download(
     const MAX_ATTEMPTS: usize = 5;
     let mut last_err = String::new();
     let mut finished = false;
+    let mut last_emit = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
     for attempt in 1..=MAX_ATTEMPTS {
         let existing = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         let mut req = api
@@ -611,6 +627,7 @@ pub fn download(
         let mut reader = resp.into_reader();
         let mut buf = [0u8; 64 * 1024];
         let mut have = if append { existing } else { 0 };
+        on_progress(have, total_expected);
         let mut read_err: Option<std::io::Error> = None;
         loop {
             match reader.read(&mut buf) {
@@ -620,6 +637,10 @@ pub fn download(
                         return Err(bad(format!("写文件失败：{e}")));
                     }
                     have += n as u64;
+                    if last_emit.elapsed() >= Duration::from_millis(100) {
+                        on_progress(have, total_expected);
+                        last_emit = std::time::Instant::now();
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
@@ -630,6 +651,7 @@ pub fn download(
         }
         let _ = file.flush();
         drop(file);
+        on_progress(have, total_expected);
 
         if let Some(e) = read_err {
             // 保留 .part，下一轮从 have 处续传

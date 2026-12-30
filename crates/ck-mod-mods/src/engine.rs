@@ -131,11 +131,13 @@ pub fn inspect_zip(
     Ok((files, wrapper))
 }
 
-/// 解压到 staging 目录（返回落地的文件清单，含内容指纹）
+/// 解压到 staging 目录（返回落地的文件清单，含内容指纹）。
+/// `on_progress(已处理文件数, 总文件数)` 用于前端展示真实解压进度。
 pub fn extract_zip(
     zip_path: &Path,
     dest: &Path,
     wrapper: Option<&str>,
+    on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<PlannedFile>, KernelError> {
     let f = std::fs::File::open(zip_path)
         .map_err(|e| KernelError::Module(format!("打开压缩包失败：{e}")))?;
@@ -144,7 +146,26 @@ pub fn extract_zip(
     std::fs::create_dir_all(dest)
         .map_err(|e| KernelError::Module(format!("创建 staging 失败：{e}")))?;
 
+    // 先数一遍会落地的条目数，进度才有真实分母
+    let w_prefix = wrapper.map(|w| format!("{w}/"));
+    let mut total = 0usize;
+    for i in 0..zip.len() {
+        let entry = zip
+            .by_index(i)
+            .map_err(|e| KernelError::Module(format!("读取压缩包条目失败：{e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        if let Some(rel) = sanitize_rel(entry.name()) {
+            if w_prefix.as_deref().is_none_or(|p| rel.starts_with(p)) {
+                total += 1;
+            }
+        }
+    }
+
     let mut out = Vec::new();
+    let mut done = 0usize;
+    on_progress(0, total);
     for i in 0..zip.len() {
         let mut entry = zip
             .by_index(i)
@@ -177,6 +198,8 @@ pub fn extract_zip(
             size: buf.len() as u64,
             hash: format!("{:016x}", fnv1a64(&buf)),
         });
+        done += 1;
+        on_progress(done, total.max(done));
     }
     Ok(out)
 }
@@ -264,10 +287,11 @@ pub fn extract_archive(
     path: &Path,
     dest: &Path,
     wrapper: Option<&str>,
+    on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<PlannedFile>, KernelError> {
     match detect_kind(path)? {
-        ArchiveKind::Zip => extract_zip(path, dest, wrapper),
-        ArchiveKind::SevenZ => extract_sevenz(path, dest, wrapper),
+        ArchiveKind::Zip => extract_zip(path, dest, wrapper, on_progress),
+        ArchiveKind::SevenZ => extract_sevenz(path, dest, wrapper, on_progress),
     }
 }
 
@@ -275,12 +299,30 @@ fn extract_sevenz(
     path: &Path,
     dest: &Path,
     wrapper: Option<&str>,
+    on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<PlannedFile>, KernelError> {
     use sevenz_rust::{Password, SevenZReader};
     let mut reader = SevenZReader::open(path, Password::empty())
         .map_err(|e| KernelError::Module(format!("不是有效的 7z：{e}")))?;
     std::fs::create_dir_all(dest)
         .map_err(|e| KernelError::Module(format!("创建 staging 失败：{e}")))?;
+
+    // 与 zip 一致：先按归档条目数算真实分母（目录 / wrapper 外的条目不计数）
+    let w_prefix = wrapper.map(|w| format!("{w}/"));
+    let total = reader
+        .archive()
+        .files
+        .iter()
+        .filter(|e| {
+            if e.is_directory() {
+                return false;
+            }
+            sanitize_rel(e.name())
+                .is_some_and(|rel| w_prefix.as_deref().is_none_or(|p| rel.starts_with(p)))
+        })
+        .count();
+    let mut done = 0usize;
+    on_progress(0, total);
 
     let mut out = Vec::new();
     reader
@@ -314,6 +356,8 @@ fn extract_sevenz(
                 size: buf.len() as u64,
                 hash: format!("{:016x}", fnv1a64(&buf)),
             });
+            done += 1;
+            on_progress(done, total.max(done));
             Ok(true)
         })
         .map_err(|e| KernelError::Module(format!("解压 7z 失败：{e}")))?;

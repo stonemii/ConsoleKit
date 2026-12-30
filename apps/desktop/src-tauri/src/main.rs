@@ -1106,7 +1106,31 @@ fn shell_reveal(path: String) -> Result<(), String> {
             return Err(if err.is_empty() { "open -R 失败".into() } else { err });
         }
     } else if cfg!(windows) {
-        std::process::Command::new("explorer").arg(&path).spawn().map_err(|e| e.to_string())?;
+        // 传目录 → 打开目录；传文件 → 在资源管理器里定位并选中它（/select）。
+        // 以前直接把文件路径交给 explorer，.zip 会被当成「压缩文件夹」挂载打开，
+        // 遇到占用/权限问题就弹「拒绝访问压缩文件夹」；按钮本意只是打开所在目录。
+        let raw = std::path::Path::new(&path);
+        if raw.is_file() {
+            // explorer /select 要求反斜杠路径，且 /select, 与路径必须在同一个参数里
+            let win_path = path.replace('/', "\\");
+            let mut cmd = std::process::Command::new("explorer");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.raw_arg(format!("/select,\"{win_path}\""));
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = &mut cmd;
+                cmd.arg(&win_path);
+            }
+            cmd.spawn().map_err(|e| e.to_string())?;
+        } else {
+            std::process::Command::new("explorer")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
     } else {
         std::process::Command::new("xdg-open").arg(&path).spawn().map_err(|e| e.to_string())?;
     }

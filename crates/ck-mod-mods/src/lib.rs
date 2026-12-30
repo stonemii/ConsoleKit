@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ck_kernel::{CommandEntry, DomainId, DomainModule, DomainStats, EventBus, KernelDb, KernelError};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 /// 安装方式：硬链接优先，跨盘降级
@@ -246,6 +246,12 @@ const MIGRATIONS: &[(i64, &str)] = &[(
          );",
     ),
     (
+        18,
+        // N 网下载记录升级为下载队列（queued / downloading / done / error），
+        // 并在 Rust 侧按下载记录回填老 MOD 的 N 网来源（见 backfill_nexus_from_downloads）。
+        "SELECT 1;",
+    ),
+    (
         17,
         // 分割线与分类统一：分割线就是分类（分割线下的 MOD 自动归为该分类）；
         // 分类支持两级（parent_id 指向一级分类）；分割线行用 category_id 绑定分类。
@@ -460,6 +466,22 @@ fn cache_slug(s: &str) -> String {
 
 const THUMB_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
+/// 单个 N 网下载任务（队列里排队，由后台工作线程串行执行）
+struct DownloadJob {
+    id: i64,
+    link: nexus::NxmLink,
+    key: String,
+    dest_dir: PathBuf,
+}
+
+#[derive(Default)]
+struct DownloadState {
+    queue: std::collections::VecDeque<DownloadJob>,
+    /// 已在队列里 / 正在下载的记录 id（用于判断下载列表里的状态是否还有活任务）
+    active: std::collections::HashSet<i64>,
+    running: bool,
+}
+
 pub struct ModsHandle {
     db: Arc<KernelDb>,
     bus: Arc<EventBus>,
@@ -468,6 +490,8 @@ pub struct ModsHandle {
     deploy_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// 同一时间只允许一个自动下载前置框架的任务（命令在后台线程执行，防止并发重复安装）
     framework_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// N 网下载队列（持久化记录在 mods_download，队列状态与活跃任务在内存）
+    downloads: Arc<std::sync::Mutex<DownloadState>>,
     /// 仅测试用：每个文件之间的延时（微秒），用来制造"部署进行中"的窗口
     #[cfg(test)]
     deploy_delay_us: std::sync::atomic::AtomicU64,
@@ -811,6 +835,82 @@ fn group_mods_by_category(conn: &rusqlite::Connection, gid: &str) -> Result<(), 
 }
 
 /// v17 数据整理：旧分割线 → 分类；旧分类 → 分割线；按分类重建列表段落并给颜色去重。
+/// v18：从下载记录回填已安装 MOD 的 N 网来源。
+///
+/// 老版本从「下载列表」/拖拽安装时只传了路径，没把 game/mod_id 带进入库参数，
+/// 结果同一批从 N 网下载的 MOD 里，有的详情能显示「从 N 网获取依赖」有的不能。
+/// 这里按「安装时的 MOD 名 == 下载文件名去掉扩展名」回填 nexus_game / nexus_mod_id / nexus_file_id。
+fn backfill_nexus_from_downloads(db: &KernelDb) -> Result<(), KernelError> {
+    db.with_conn(|conn| {
+        let downloads: Vec<(String, i64, Option<i64>, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT game, mod_id, file_id, name FROM mods_download
+                      WHERE status='done' AND mod_id IS NOT NULL AND name <> '' ORDER BY id ASC",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            rows.into_iter().filter(|r| r.1 > 0).collect()
+        };
+        if downloads.is_empty() {
+            return Ok(());
+        }
+        let mods: Vec<(String, String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, game_id FROM mods_item
+                      WHERE kind='mod' AND (nexus_mod_id IS NULL OR nexus_game = '')",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            rows
+        };
+        for (mid, mname, gid) in mods {
+            let key = mname.trim().to_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            let hit = downloads.iter().find(|(g, _, _, dname)| {
+                if !g.eq_ignore_ascii_case(&gid) {
+                    return false;
+                }
+                let dl = dname.trim().to_lowercase();
+                let stem = dl.rsplit_once('.').map(|(s, _)| s).unwrap_or(&dl);
+                stem == key || dl == key
+            });
+            if let Some((g, mod_id, file_id, _)) = hit {
+                conn.execute(
+                    "UPDATE mods_item SET nexus_game=?1, nexus_mod_id=?2, nexus_file_id=?3 WHERE id=?4",
+                    params![g, mod_id, file_id, mid],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn migrate_v17_data(db: &KernelDb) -> Result<(), KernelError> {
     db.with_conn(|conn| {
         let mut games: Vec<String> = {
@@ -3280,8 +3380,188 @@ impl ModsHandle {
         }
     }
 
-    /// 下载列表：按时间倒序，最多 200 条；附 `fileExists` 标出磁盘上文件是否还在
+    /// 把一条 nxm 链接加入下载队列（立即返回，后台线程串行下载）。
+    /// 下载记录先以 `queued` 入表，随后更新为 downloading → done / error，前端下载列表实时显示。
+    fn nxm_enqueue(self: &Arc<Self>, args: &Value) -> Result<Value, KernelError> {
+        let url = str_arg(args, "url")?;
+        let link = nexus::parse_nxm(&url)?;
+        let key = self.setting("nexusApiKey").unwrap_or_default();
+        if key.trim().is_empty() {
+            return Err(KernelError::Module("还没填 N 网 API key（设置 → N 网）".into()));
+        }
+        let mods_dir = self.mods_dir()?;
+        let dest_dir = mods_dir.join("downloads");
+        let id = self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mods_download
+                    (game, mod_id, file_id, name, path, bytes, md5_ok, status, error, created_at)
+                 VALUES (?1, ?2, ?3, '', '', 0, NULL, 'queued', '', ?4)",
+                params![link.game, link.mod_id, link.file_id, now_millis()],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(conn.last_insert_rowid())
+        })?;
+        {
+            let mut st = self
+                .downloads
+                .lock()
+                .map_err(|_| KernelError::Module("下载队列状态忙，请重试".into()))?;
+            st.active.insert(id);
+            st.queue.push_back(DownloadJob {
+                id,
+                link: link.clone(),
+                key,
+                dest_dir,
+            });
+        }
+        self.kick_downloads();
+        self.bus
+            .publish("mods.download.changed", &json!({ "id": id, "status": "queued" }));
+        Ok(json!({
+            "id": id,
+            "status": "queued",
+            "game": link.game,
+            "modId": link.mod_id,
+            "fileId": link.file_id,
+        }))
+    }
+
+    /// 队列没有工作线程在跑且有待下载任务时，拉起一个后台线程（串行处理队列）
+    fn kick_downloads(self: &Arc<Self>) {
+        let spawn = {
+            let Ok(mut st) = self.downloads.lock() else {
+                return;
+            };
+            if st.running || st.queue.is_empty() {
+                false
+            } else {
+                st.running = true;
+                true
+            }
+        };
+        if spawn {
+            let h = self.clone();
+            std::thread::spawn(move || h.download_worker());
+        }
+    }
+
+    fn download_worker(&self) {
+        loop {
+            let job = {
+                let Ok(mut st) = self.downloads.lock() else {
+                    return;
+                };
+                match st.queue.pop_front() {
+                    Some(j) => j,
+                    None => {
+                        st.running = false;
+                        return;
+                    }
+                }
+            };
+            self.run_download_job(job);
+        }
+    }
+
+    fn run_download_job(&self, job: DownloadJob) {
+        let id = job.id;
+        let _ = self.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE mods_download SET status='downloading', error='' WHERE id=?1",
+                params![id],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))?;
+            Ok(())
+        });
+        self.bus
+            .publish("mods.download.changed", &json!({ "id": id, "status": "downloading" }));
+
+        let bus = self.bus.clone();
+        let result = nexus::download_with_progress(
+            &job.link,
+            &job.key,
+            "https://api.nexusmods.com",
+            &job.dest_dir,
+            &mut |done, total| {
+                bus.publish(
+                    "mods.download.progress",
+                    &json!({ "id": id, "done": done, "total": total }),
+                );
+            },
+        );
+        match result {
+            Ok(got) => {
+                let md5_ok = got.md5_ok();
+                let _ = self.db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE mods_download
+                            SET name=?1, path=?2, bytes=?3, md5_ok=?4, status='done', error=''
+                          WHERE id=?5",
+                        params![
+                            got.file_name,
+                            got.path.to_string_lossy(),
+                            got.bytes as i64,
+                            md5_ok.map(|b| if b { 1i64 } else { 0i64 }),
+                            id
+                        ],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                    Ok(())
+                });
+                self.bus.publish(
+                    "mods.download.done",
+                    &json!({
+                        "id": id,
+                        "ok": true,
+                        "path": got.path.to_string_lossy(),
+                        "name": got.file_name,
+                        "bytes": got.bytes,
+                        "md5": got.md5_actual,
+                        "md5Expected": got.md5_expected,
+                        "md5Ok": md5_ok,
+                        "game": job.link.game,
+                        "modId": job.link.mod_id,
+                        "fileId": job.link.file_id,
+                    }),
+                );
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = self.db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE mods_download SET status='error', error=?1 WHERE id=?2",
+                        params![msg, id],
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                    Ok(())
+                });
+                self.bus.publish(
+                    "mods.download.done",
+                    &json!({
+                        "id": id,
+                        "ok": false,
+                        "error": msg,
+                        "game": job.link.game,
+                        "modId": job.link.mod_id,
+                        "fileId": job.link.file_id,
+                    }),
+                );
+            }
+        }
+        if let Ok(mut st) = self.downloads.lock() {
+            st.active.remove(&id);
+        }
+    }
+
+    /// 下载列表：按时间倒序，最多 200 条。
+    /// 附带 `fileExists`（磁盘上文件是否还在）、`installed`（该 MOD 是否已安装进当前游戏库）、
+    /// 以及把「应用重启后残留的 queued/downloading」识别为中断失败。
     fn download_list(&self) -> Result<Value, KernelError> {
+        let active: std::collections::HashSet<i64> = self
+            .downloads
+            .lock()
+            .map(|st| st.active.clone())
+            .unwrap_or_default();
         let rows = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -3310,11 +3590,59 @@ impl ModsHandle {
                 .map_err(|e| KernelError::Db(e.to_string()))?;
             Ok(rows)
         })?;
+        // 已安装索引：按 N 网 mod_id / 文件名去扩展名匹配当前游戏的 MOD
+        let gid = self.active_game().id;
+        let installed_idx = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT nexus_mod_id, lower(name) FROM mods_item
+                          WHERE game_id=?1 AND kind='mod'",
+                    )
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([&gid], |r| {
+                        Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
+        let installed_mod_ids: std::collections::HashSet<i64> =
+            installed_idx.iter().filter_map(|(m, _)| *m).collect();
+        let installed_names: std::collections::HashSet<String> = installed_idx
+            .iter()
+            .map(|(_, n)| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+
         let items: Vec<Value> = rows
             .into_iter()
             .map(
                 |(id, game, mod_id, file_id, name, path, bytes, md5_ok, status, error, created_at)| {
                     let file_exists = !path.is_empty() && Path::new(&path).is_file();
+                    let dl_lower = name.trim().to_lowercase();
+                    let dl_stem = dl_lower
+                        .rsplit_once('.')
+                        .map(|(s, _)| s)
+                        .unwrap_or(&dl_lower);
+                    let installed = mod_id
+                        .is_some_and(|m| installed_mod_ids.contains(&m))
+                        || (!dl_stem.is_empty() && installed_names.contains(dl_stem));
+                    // 状态还是 queued/downloading 但内存里没有活跃任务 → 上次被中断
+                    let (out_status, out_error) = if (status == "queued" || status == "downloading")
+                        && !active.contains(&id)
+                    {
+                        (
+                            "error".to_string(),
+                            "下载已中断（应用重启或任务被终止），请从 N 网重新点下载".to_string(),
+                        )
+                    } else {
+                        (status, error)
+                    };
                     json!({
                         "id": id,
                         "game": game,
@@ -3324,35 +3652,98 @@ impl ModsHandle {
                         "path": path,
                         "bytes": bytes,
                         "md5Ok": md5_ok.map(|v| v == 1),
-                        "status": status,
-                        "error": error,
+                        "status": out_status,
+                        "error": out_error,
                         "createdAt": created_at,
                         "fileExists": file_exists,
+                        "installed": installed,
                     })
                 },
             )
             .collect();
-        Ok(json!({ "items": items }))
+        Ok(json!({ "items": items, "active": active.len() }))
     }
 
-    /// 删除一条下载记录（不删磁盘上的文件）
+    /// 删除一条下载记录；`deleteFile=true` 时同时删除磁盘上的压缩包（及 .part 残留）。
     fn download_remove(&self, args: &Value) -> Result<Value, KernelError> {
         let id = args
             .get("id")
             .and_then(|v| v.as_i64())
             .ok_or_else(|| KernelError::Module("missing id".into()))?;
+        let delete_file = args
+            .get("deleteFile")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if self
+            .downloads
+            .lock()
+            .map(|st| st.active.contains(&id))
+            .unwrap_or(false)
+        {
+            return Err(KernelError::Module("这条记录正在下载中，暂时不能移除".into()));
+        }
+        let row: Option<(String, String)> = self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT path, status FROM mods_download WHERE id=?1",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|e| KernelError::Db(e.to_string()))
+        })?;
+        let mut file_deleted = false;
+        if delete_file {
+            if let Some((path, _)) = &row {
+                if !path.trim().is_empty() {
+                    let p = Path::new(path);
+                    if p.is_file() {
+                        std::fs::remove_file(p)
+                            .map_err(|e| KernelError::Module(format!("删除文件失败（{path}）：{e}")))?;
+                        file_deleted = true;
+                    }
+                    let part = PathBuf::from(format!("{path}.part"));
+                    if part.is_file() {
+                        let _ = std::fs::remove_file(&part);
+                    }
+                }
+            }
+        }
         let removed = self.db.with_conn(|conn| {
             conn.execute("DELETE FROM mods_download WHERE id=?1", params![id])
                 .map_err(|e| KernelError::Db(e.to_string()))
         })?;
-        Ok(json!({ "removed": removed }))
+        Ok(json!({ "removed": removed, "fileDeleted": file_deleted }))
     }
 
-    /// 清空全部下载记录（不删磁盘上的文件）
+    /// 清空已完成 / 失败的下载记录（不删磁盘上的文件；下载中的记录保留）
     fn download_clear(&self) -> Result<Value, KernelError> {
+        let active: std::collections::HashSet<i64> = self
+            .downloads
+            .lock()
+            .map(|st| st.active.clone())
+            .unwrap_or_default();
         let removed = self.db.with_conn(|conn| {
-            conn.execute("DELETE FROM mods_download", [])
-                .map_err(|e| KernelError::Db(e.to_string()))
+            let ids: Vec<i64> = {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM mods_download")
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, i64>(0))
+                    .map_err(|e| KernelError::Db(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+                rows
+            };
+            let mut n = 0usize;
+            for id in ids {
+                if active.contains(&id) {
+                    continue;
+                }
+                n += conn
+                    .execute("DELETE FROM mods_download WHERE id=?1", params![id])
+                    .map_err(|e| KernelError::Db(e.to_string()))?;
+            }
+            Ok(n)
         })?;
         Ok(json!({ "removed": removed }))
     }
@@ -4659,9 +5050,28 @@ impl ModsHandle {
             });
         let category = opt_str(args, "categoryId").filter(|s| !s.is_empty());
         let staging = mods_dir.join("mods").join(staging_dir_name(&name, &id));
-        // 解压失败要清掉半截目录：否则库里没有这条 MOD，磁盘上却留一堆文件，
-        // 用户只能自己去翻 mods/ 目录删（这种"看不见的垃圾"最难排查）
-        let extracted = match engine::extract_archive(Path::new(&path), &staging, wrapper.as_deref()) {
+        // 解压过程中向前端推送真实文件进度（节流 80ms，首尾必报）。
+        // 之前的进度条只在每个包安装完才 +1，单包安装时始终停在 0% 看起来像假的。
+        let bus = self.bus.clone();
+        let mut last_emit: Option<std::time::Instant> = None;
+        let extracted = match engine::extract_archive(
+            Path::new(&path),
+            &staging,
+            wrapper.as_deref(),
+            &mut |done, total| {
+                let now = std::time::Instant::now();
+                let due = last_emit
+                    .map(|t| now.duration_since(t).as_millis() >= 80)
+                    .unwrap_or(true);
+                if due || done == total || done == 0 {
+                    bus.publish(
+                        "mods.install.progress",
+                        &json!({ "done": done, "total": total }),
+                    );
+                    last_emit = Some(now);
+                }
+            },
+        ) {
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&staging);
@@ -4706,11 +5116,42 @@ impl ModsHandle {
             .as_str()
             .unwrap_or(DEPLOY_HARDLINK)
             .to_string();
-        // 从 nxm 下载来的包带上来源：更新检查要靠 nexus_mod_id
+        // 从 nxm 下载来的包带上来源：更新检查与「从 N 网获取依赖」靠 nexus_mod_id。
+        // 前端没传时（从下载列表安装、拖入下载目录里的包、旧版本）按下载记录路径回查补齐。
         let nexus = args.get("nexus").cloned().unwrap_or(Value::Null);
-        let nx_game = nexus.get("game").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let nx_mod = nexus.get("modId").and_then(|v| v.as_i64());
-        let nx_file = nexus.get("fileId").and_then(|v| v.as_i64());
+        let mut nx_game = nexus.get("game").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut nx_mod = nexus.get("modId").and_then(|v| v.as_i64());
+        let mut nx_file = nexus.get("fileId").and_then(|v| v.as_i64());
+        if nx_game.trim().is_empty() || nx_mod.is_none() {
+            let from_dl: Option<(String, Option<i64>, Option<i64>)> =
+                self.db.with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT game, mod_id, file_id FROM mods_download
+                          WHERE path=?1 AND mod_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+                        params![path],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<i64>>(1)?,
+                                r.get::<_, Option<i64>>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(|e| KernelError::Db(e.to_string()))
+                })?;
+            if let Some((g, m, f)) = from_dl {
+                if nx_game.trim().is_empty() {
+                    nx_game = g;
+                }
+                if nx_mod.is_none() {
+                    nx_mod = m;
+                }
+                if nx_file.is_none() {
+                    nx_file = f;
+                }
+            }
+        }
         let staging_str = staging.to_string_lossy().to_string();
         let gid_install = self.active_game().id;
         self.db.with_conn(|conn| {
@@ -5449,6 +5890,7 @@ impl ModsModule {
                 data_dir,
                 deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                downloads: Arc::new(std::sync::Mutex::new(DownloadState::default())),
                 #[cfg(test)]
                 deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
             }),
@@ -5473,11 +5915,25 @@ impl DomainModule for ModsModule {
                 .map(|n| n > 0)
             })
             .unwrap_or(false);
+        let had18: bool = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM kernel_migrations WHERE module='mods' AND version=18",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+                .map(|n| n > 0)
+            })
+            .unwrap_or(false);
         for (version, sql) in MIGRATIONS {
             db.migrate("mods", *version, sql)?;
         }
         if !had17 {
             let _ = migrate_v17_data(db);
+        }
+        if !had18 {
+            let _ = backfill_nexus_from_downloads(db);
         }
         Ok(())
     }
@@ -5636,6 +6092,10 @@ impl DomainModule for ModsModule {
             wrap("nxm_download", {
                 let h = self.handle.clone();
                 move |args| h.nxm_download(&args)
+            }),
+            wrap("nxm_enqueue", {
+                let h = self.handle.clone();
+                move |args| h.nxm_enqueue(&args)
             }),
             wrap("download_list", {
                 let h = self.handle.clone();
@@ -6299,6 +6759,7 @@ mod tests {
             data_dir: base.join("data"),
             deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                downloads: Arc::new(std::sync::Mutex::new(DownloadState::default())),
             deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
         };
         // 指向不可达地址：如果它尝试联网就会失败；应走「库内已有」分支直接返回
@@ -6374,6 +6835,7 @@ mod tests {
             data_dir: base.join("data"),
             deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                downloads: Arc::new(std::sync::Mutex::new(DownloadState::default())),
             deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
         };
 
@@ -8012,6 +8474,7 @@ mod tests {
             data_dir: base.join("data"),
             deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                downloads: Arc::new(std::sync::Mutex::new(DownloadState::default())),
             deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
         };
         assert_eq!(
@@ -8214,6 +8677,7 @@ mod tests {
             data_dir,
             deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                downloads: Arc::new(std::sync::Mutex::new(DownloadState::default())),
             deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
         };
         let out = handle
@@ -8265,6 +8729,7 @@ mod tests {
             data_dir: data_dir.clone(),
             deploy_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             framework_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                downloads: Arc::new(std::sync::Mutex::new(DownloadState::default())),
             deploy_delay_us: std::sync::atomic::AtomicU64::new(0),
         };
         call(&db, &reg, "nexus_set_key", json!({ "key": "dummy-key" })).unwrap();

@@ -30,10 +30,12 @@ export interface DownloadRow {
   path: string
   bytes: number
   md5Ok: boolean | null
-  status: 'done' | 'error'
+  status: 'queued' | 'downloading' | 'done' | 'error'
   error: string
   createdAt: number
   fileExists: boolean
+  /** 这个 MOD 是否已安装进当前游戏库（下载列表显示「已安装」标识） */
+  installed?: boolean
 }
 
 export interface ModRow {
@@ -715,16 +717,31 @@ export const useModsStore = defineStore('mods', {
       return this.downloads
     },
 
-    /** 删除一条下载记录（不删磁盘文件） */
-    async removeDownload(id: number) {
-      await ipc('mods', 'download_remove', { id })
+    /** 删除一条下载记录；deleteFile=true 时连同磁盘压缩包一起删除 */
+    async removeDownload(id: number, deleteFile = false) {
+      const r = await ipc<{ removed: number; fileDeleted?: boolean }>('mods', 'download_remove', {
+        id,
+        deleteFile,
+      })
       await this.loadDownloads()
+      return r
     },
 
-    /** 清空全部下载记录（不删磁盘文件） */
+    /** 清空已完成/失败的下载记录（不删磁盘文件） */
     async clearDownloads() {
       await ipc('mods', 'download_clear', {})
       await this.loadDownloads()
+    },
+
+    /** 把 nxm 链接加入后端下载队列（立即返回，下载进度与完成通过事件通知） */
+    async enqueueNxm(url: string) {
+      return await ipc<{
+        id: number
+        status: string
+        game: string
+        modId: number
+        fileId: number
+      }>('mods', 'nxm_enqueue', { url })
     },
 
     async setNexusKey(key: string) {
