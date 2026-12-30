@@ -1,14 +1,14 @@
 <script setup lang="ts">
 /**
- * W-01 工作台首页（2026-12-27 启动器式 Bento 改版）：
- * - 身份栏已移到壳层左侧抽屉（LeftSidebar，默认隐藏，边缘触发）；
- * - Bento 卡片网格占满内容区 —— 日历 + 实时时钟大卡、7 个模块彩色卡、模块自报区块（快速启动 / 运行中）
- *
- * 模块卡与模块页底色共用 `moduleThemes.ts`；新增模块仍然自动出现在网格里。
+ * W-01 工作台首页（Win10 磁贴改版）：
+ * - 左侧保留「日期与时间」卡片（实时时钟 + 月历）；
+ * - 右侧模块卡片改为 Win10 开始菜单式磁贴板：小（1×1）/ 中（2×2）/ 大（4×4）三档尺寸，
+ *   拖动磁贴可自由调整排列顺序，右键或磁贴右上角按钮可改尺寸；
+ * - 磁贴顺序与尺寸持久化到 localStorage（ck.hub.tiles.v1），可一键恢复默认；
+ * - 模块自报区块（快速启动 / 运行中）仍在底部整行展示，拔掉模块自动消失。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Skeleton } from '@ck/ui'
 import type { DomainStats } from '@ck/kernel'
 import { registry } from '../registry'
 import { iconPaths, skinOf, type ModuleSkin } from './moduleThemes'
@@ -32,38 +32,330 @@ async function loadStats() {
   statsLoaded.value = true
 }
 
-onMounted(() => {
-  void loadStats()
-  // 保持旧行为：记录停留在工作台（草稿页用于「上次停在」提示）
-  if (router.currentRoute.value.path !== '/') {
-    void settings.touchLastPath(router.currentRoute.value.fullPath)
-  }
-})
+// ---------------------------------------------------------------------------
+// 磁贴尺寸与布局模型
+// ---------------------------------------------------------------------------
+type TileSize = 'small' | 'medium' | 'large'
 
-/** 模块卡的期望顺序（14 天内的主次关系）：mods 占两列，放在中间一排；未知模块排最后 */
-const CARD_ORDER = ['app', 'skill', 'command', 'bookmark', 'mods', 'clippings', 'screenshot', 'notes']
-const moduleCards = computed(() => {
-  const all = registry.all()
-  const rank = (id: string) => {
-    const i = CARD_ORDER.indexOf(id)
-    return i === -1 ? 99 : i
-  }
-  return [...all]
-    .sort((a, b) => rank(a.id) - rank(b.id))
-    .map((m) => {
-      const skin: ModuleSkin = skinOf(m.id)
-      return {
-        id: m.id,
-        skin,
-        icon: iconPaths(m.id),
-        wide: m.id === 'mods',
-        count: statsMap.value[m.id]?.count ?? null,
-        loaded: statsLoaded.value,
+interface SizeOption {
+  id: TileSize
+  label: string
+  hint: string
+  span: number
+}
+
+const SIZE_OPTIONS: SizeOption[] = [
+  { id: 'small', label: '小', hint: '1×1 · 仅图标', span: 1 },
+  { id: 'medium', label: '中', hint: '2×2 · 图标与名称', span: 2 },
+  { id: 'large', label: '大', hint: '4×4 · 数量与说明', span: 4 },
+]
+const SIZE_SPAN: Record<TileSize, number> = { small: 1, medium: 2, large: 4 }
+const SIZE_LABELS: Record<TileSize, string> = { small: '小', medium: '中', large: '大' }
+/** 首次使用的默认尺寸：MOD 磁贴保持旧版宽卡的存在感，其余中号 */
+const DEFAULT_SIZES: Record<string, TileSize> = { mods: 'large' }
+const LAYOUT_KEY = 'ck.hub.tiles.v1'
+const GRID_GAP = 8
+const TILE_MAX = 104
+const TILE_MIN = 56
+
+interface TileLayout {
+  order: string[]
+  sizes: Record<string, TileSize>
+}
+
+function isTileSize(v: unknown): v is TileSize {
+  return v === 'small' || v === 'medium' || v === 'large'
+}
+
+function loadLayout(): TileLayout {
+  const fallback: TileLayout = { order: [], sizes: {} }
+  try {
+    const raw = localStorage.getItem(LAYOUT_KEY)
+    if (!raw) return fallback
+    const parsed = JSON.parse(raw) as Partial<TileLayout> | null
+    const rawOrder = parsed?.order
+    const order = Array.isArray(rawOrder)
+      ? rawOrder.filter((id): id is string => typeof id === 'string')
+      : []
+    const sizes: Record<string, TileSize> = {}
+    if (parsed?.sizes && typeof parsed.sizes === 'object') {
+      for (const [k, v] of Object.entries(parsed.sizes)) {
+        if (isTileSize(v)) sizes[k] = v
       }
-    })
+    }
+    return { order, sizes }
+  } catch {
+    return fallback
+  }
+}
+
+const layout = ref<TileLayout>(loadLayout())
+
+function saveLayout() {
+  try {
+    localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout.value))
+  } catch {
+    /* 存储不可用时当前会话仍生效 */
+  }
+}
+
+/** 模块卡的默认主次顺序：未知模块排最后 */
+const CARD_ORDER = ['app', 'skill', 'command', 'bookmark', 'mods', 'clippings', 'screenshot', 'notes']
+const DEFAULT_UNIT = 104
+
+const orderedModules = computed(() => {
+  const all = [...registry.all()].sort((a, b) => {
+    const ra = CARD_ORDER.indexOf(String(a.id))
+    const rb = CARD_ORDER.indexOf(String(b.id))
+    return (ra === -1 ? 99 : ra) - (rb === -1 ? 99 : rb)
+  })
+  const byId = new Map(all.map((m) => [String(m.id), m]))
+  const out: typeof all = []
+  for (const id of layout.value.order) {
+    const m = byId.get(id)
+    if (m) {
+      out.push(m)
+      byId.delete(id)
+    }
+  }
+  for (const m of all) {
+    if (byId.has(String(m.id))) out.push(m)
+  }
+  return out
 })
 
-/** 模块自己报上来的首页区块（快速启动、运行中…），拔掉模块自然消失 */
+const moduleTiles = computed(() =>
+  orderedModules.value.map((m) => {
+    const id = String(m.id)
+    const skin: ModuleSkin = skinOf(id)
+    const savedSize = layout.value.sizes[id]
+    const size: TileSize = isTileSize(savedSize) ? savedSize : (DEFAULT_SIZES[id] ?? 'medium')
+    return {
+      id,
+      skin,
+      icon: iconPaths(id),
+      size,
+      count: statsMap.value[id]?.count ?? null,
+      loaded: statsLoaded.value,
+    }
+  })
+)
+
+function tileTitle(skin: ModuleSkin, size: TileSize): string {
+  return `${skin.title} · ${skin.desc}（${SIZE_LABELS[size]}磁贴，右键可调整大小）`
+}
+
+// ---------------------------------------------------------------------------
+// 响应式磁贴网格：按可用宽度决定列数与单元尺寸
+// ---------------------------------------------------------------------------
+const boardEl = ref<HTMLElement | null>(null)
+const boardW = ref(0)
+let boardRo: ResizeObserver | undefined
+
+const boardCols = computed(() => {
+  const w = boardW.value
+  if (w <= 0) return 8
+  if (w >= 800) return 8
+  if (w >= 580) return 6
+  if (w >= 420) return 4
+  return 3
+})
+
+const tileUnit = computed(() => {
+  const w = boardW.value
+  if (w <= 0) return DEFAULT_UNIT
+  const cols = boardCols.value
+  const fit = Math.floor((w - GRID_GAP * (cols - 1)) / cols)
+  return Math.max(TILE_MIN, Math.min(TILE_MAX, fit))
+})
+
+const gridStyle = computed(() => ({
+  '--cols': String(boardCols.value),
+  '--unit': `${tileUnit.value}px`,
+  '--gap': `${GRID_GAP}px`,
+}))
+
+function spanOf(size: TileSize): number {
+  return Math.min(SIZE_SPAN[size], boardCols.value)
+}
+
+// ---------------------------------------------------------------------------
+// 磁贴大小菜单（点击/右键触发；Teleport 避免被滚动容器裁切）
+// ---------------------------------------------------------------------------
+interface SizeMenuState {
+  id: string
+  x: number
+  y: number
+  current: TileSize
+}
+const sizeMenu = ref<SizeMenuState | null>(null)
+const MENU_W = 176
+const MENU_H = 168
+
+function openSizeMenu(e: MouseEvent, id: string) {
+  e.preventDefault()
+  e.stopPropagation()
+  const tile = moduleTiles.value.find((t) => t.id === id)
+  if (!tile) return
+  let x = e.clientX
+  let y = e.clientY
+  if (e.type === 'click') {
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    x = rect.right - MENU_W
+    y = rect.bottom + 6
+  } else {
+    x += 2
+    y += 2
+  }
+  x = Math.max(8, Math.min(x, window.innerWidth - MENU_W - 8))
+  if (y + MENU_H > window.innerHeight - 8) y = Math.max(8, y - MENU_H - 12)
+  sizeMenu.value = { id, x, y, current: tile.size }
+}
+
+function closeSizeMenu() {
+  sizeMenu.value = null
+}
+
+function applyTileSize(id: string, size: TileSize) {
+  layout.value = { ...layout.value, sizes: { ...layout.value.sizes, [id]: size } }
+  saveLayout()
+  closeSizeMenu()
+}
+
+const layoutCustomized = computed(
+  () => layout.value.order.length > 0 || Object.keys(layout.value.sizes).length > 0
+)
+
+function resetLayout() {
+  layout.value = { order: [], sizes: {} }
+  saveLayout()
+  closeSizeMenu()
+}
+
+// ---------------------------------------------------------------------------
+// 拖动排列：按下后移动超过阈值才算拖动，松手时按目标磁贴插入前后
+// ---------------------------------------------------------------------------
+const dragId = ref<string | null>(null)
+const dragOverId = ref<string | null>(null)
+const dragPos = ref<'before' | 'after'>('before')
+const dragPoint = ref({ x: 0, y: 0 })
+const dragTile = computed(() => moduleTiles.value.find((t) => t.id === dragId.value) ?? null)
+
+const ghostSize = computed(() => {
+  const t = dragTile.value
+  if (!t) return DEFAULT_UNIT
+  const span = Math.min(SIZE_SPAN[t.size], boardCols.value)
+  return Math.min(230, span * tileUnit.value + (span - 1) * GRID_GAP)
+})
+
+interface PendingDrag {
+  id: string
+  pointerId: number
+  x: number
+  y: number
+  active: boolean
+}
+let pendingDrag: PendingDrag | null = null
+let suppressClick = false
+
+function onTilePointerDown(e: PointerEvent, id: string) {
+  if (e.button !== 0) return
+  const target = e.target as HTMLElement | null
+  if (target?.closest('.tile-resize')) return
+  closeSizeMenu()
+  pendingDrag = { id, pointerId: e.pointerId, x: e.clientX, y: e.clientY, active: false }
+  window.addEventListener('pointermove', onTilePointerMove)
+  window.addEventListener('pointerup', onTilePointerUp)
+  window.addEventListener('pointercancel', onTilePointerCancel)
+}
+
+function detachDragListeners() {
+  window.removeEventListener('pointermove', onTilePointerMove)
+  window.removeEventListener('pointerup', onTilePointerUp)
+  window.removeEventListener('pointercancel', onTilePointerCancel)
+}
+
+function onTilePointerMove(e: PointerEvent) {
+  if (!pendingDrag || e.pointerId !== pendingDrag.pointerId) return
+  const dx = e.clientX - pendingDrag.x
+  const dy = e.clientY - pendingDrag.y
+  if (!pendingDrag.active) {
+    if (Math.hypot(dx, dy) < 7) return
+    pendingDrag.active = true
+    dragId.value = pendingDrag.id
+    dragPoint.value = { x: e.clientX, y: e.clientY }
+    document.documentElement.classList.add('ck-tile-dragging')
+  }
+  e.preventDefault()
+  dragPoint.value = { x: e.clientX, y: e.clientY }
+  const el = document.elementFromPoint(e.clientX, e.clientY)
+  const slot = el?.closest<HTMLElement>('[data-tile-id]')
+  const overId = slot?.dataset.tileId ?? null
+  if (slot && overId && overId !== pendingDrag.id) {
+    const rect = slot.getBoundingClientRect()
+    dragOverId.value = overId
+    dragPos.value = e.clientX < rect.left + rect.width / 2 ? 'before' : 'after'
+  } else {
+    dragOverId.value = null
+  }
+}
+
+function moveTile(fromId: string, targetId: string, pos: 'before' | 'after') {
+  const order = orderedModules.value.map((m) => String(m.id))
+  const from = order.indexOf(fromId)
+  if (from < 0 || fromId === targetId) return
+  order.splice(from, 1)
+  let insert = order.indexOf(targetId)
+  if (insert < 0) return
+  if (pos === 'after') insert += 1
+  order.splice(insert, 0, fromId)
+  layout.value = { ...layout.value, order }
+  saveLayout()
+}
+
+function finishDrag(commit: boolean) {
+  const pending = pendingDrag
+  detachDragListeners()
+  pendingDrag = null
+  if (!pending) return
+  if (pending.active) {
+    if (commit && dragOverId.value) moveTile(pending.id, dragOverId.value, dragPos.value)
+    suppressClick = true
+    window.setTimeout(() => {
+      suppressClick = false
+    }, 0)
+  }
+  dragId.value = null
+  dragOverId.value = null
+  document.documentElement.classList.remove('ck-tile-dragging')
+}
+
+function onTilePointerUp(e: PointerEvent) {
+  if (!pendingDrag || e.pointerId !== pendingDrag.pointerId) return
+  finishDrag(true)
+}
+
+function onTilePointerCancel(e: PointerEvent) {
+  if (!pendingDrag || e.pointerId !== pendingDrag.pointerId) return
+  finishDrag(false)
+}
+
+function openModule(id: string) {
+  if (suppressClick) return
+  closeSizeMenu()
+  void router.push(`/${id}`)
+}
+
+function onHubKey(e: KeyboardEvent) {
+  if (e.key === 'Escape' && sizeMenu.value) {
+    e.stopPropagation()
+    closeSizeMenu()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 模块自报区块与问候
+// ---------------------------------------------------------------------------
 const sections = computed(() => registry.all().flatMap((m) => m.hubSections ?? []))
 
 const greeting = computed(() => {
@@ -80,14 +372,6 @@ const greeting = computed(() => {
 // ---------------------------------------------------------------------------
 const now = ref(new Date())
 let ticker: number | undefined
-onMounted(() => {
-  ticker = window.setInterval(() => {
-    now.value = new Date()
-  }, 1000)
-})
-onBeforeUnmount(() => {
-  if (ticker !== undefined) window.clearInterval(ticker)
-})
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
 const timeMain = computed(() => `${pad2(now.value.getHours())}:${pad2(now.value.getMinutes())}`)
@@ -162,13 +446,41 @@ function pickDay(c: CalCell) {
   selectedKey.value = c.key
   if (!c.inMonth) viewMonth.value = new Date(c.date.getFullYear(), c.date.getMonth(), 1)
 }
+
+onMounted(() => {
+  void loadStats()
+  // 保持旧行为：记录停留在工作台（草稿页用于「上次停在」提示）
+  if (router.currentRoute.value.path !== '/') {
+    void settings.touchLastPath(router.currentRoute.value.fullPath)
+  }
+  ticker = window.setInterval(() => {
+    now.value = new Date()
+  }, 1000)
+  window.addEventListener('keydown', onHubKey)
+  void nextTick(() => {
+    const el = boardEl.value
+    if (!el) return
+    boardW.value = Math.floor(el.getBoundingClientRect().width)
+    boardRo = new ResizeObserver((entries) => {
+      boardW.value = Math.floor(entries[0]?.contentRect.width ?? 0)
+    })
+    boardRo.observe(el)
+  })
+})
+
+onBeforeUnmount(() => {
+  if (ticker !== undefined) window.clearInterval(ticker)
+  window.removeEventListener('keydown', onHubKey)
+  boardRo?.disconnect()
+  detachDragListeners()
+  document.documentElement.classList.remove('ck-tile-dragging')
+})
 </script>
 
 <template>
   <div class="home">
-    <!-- 右侧 Bento 卡片 -->
-    <section class="bento" aria-label="工作台卡片">
-      <!-- 日历与时间 -->
+    <div class="home-main">
+      <!-- 日期与时间 -->
       <article class="bcard clock-card">
         <header class="bcard-head">
           <span class="bc-title">
@@ -224,47 +536,203 @@ function pickDay(c: CalCell) {
         </div>
       </article>
 
-      <!-- 模块入口卡 -->
-      <button
-        v-for="m in moduleCards"
-        :key="m.id"
-        class="bcard mod-card"
-        :class="{ wide: m.wide }"
-        :style="{ '--mc-accent': m.skin.accent }"
-        type="button"
-        @click="router.push(`/${m.id}`)"
-      >
-        <header class="mc-head">
-          <span class="mc-tile" :style="{ background: m.skin.tile, color: m.skin.tileInk }" aria-hidden="true">
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
-              <path v-for="(d, i) in m.icon" :key="i" :d="d" />
-            </svg>
-          </span>
-          <span class="mc-title">{{ m.skin.title }}</span>
-          <span class="mc-arrow" aria-hidden="true">↗</span>
+      <!-- Win10 磁贴板 -->
+      <section class="tile-board" aria-label="模块磁贴">
+        <header class="board-head">
+          <div class="board-title">
+            <span class="bt-ico" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3">
+                <rect x="2.2" y="2.2" width="5" height="5" rx="0.8" />
+                <rect x="8.8" y="2.2" width="5" height="5" rx="0.8" />
+                <rect x="2.2" y="8.8" width="5" height="5" rx="0.8" />
+                <rect x="8.8" y="8.8" width="5" height="5" rx="0.8" />
+              </svg>
+            </span>
+            模块磁贴
+            <span class="board-hint">拖动排列 · 小 / 中 / 大三种尺寸</span>
+          </div>
+          <div class="board-actions">
+            <button
+              v-if="layoutCustomized"
+              class="board-btn"
+              type="button"
+              title="恢复默认顺序与尺寸"
+              @click="resetLayout"
+            >
+              恢复默认
+            </button>
+          </div>
         </header>
 
-        <div class="mc-body">
-          <div class="mc-count">
-            <template v-if="m.loaded">
-              <b>{{ m.count }}</b>
-              <small>{{ m.skin.unit }}</small>
-            </template>
-            <Skeleton v-else width="64px" height="18px" />
-          </div>
-          <div class="mc-en">{{ m.skin.en }}</div>
-          <p class="mc-desc">{{ m.skin.desc }}</p>
-        </div>
-        <span v-if="m.wide" class="mc-watermark" aria-hidden="true">{{ m.skin.en }}</span>
-      </button>
+        <div ref="boardEl" class="tile-grid" :style="gridStyle">
+          <div
+            v-for="m in moduleTiles"
+            :key="m.id"
+            class="tile-slot"
+            :class="[
+              `s-${m.size}`,
+              {
+                dragging: dragId === m.id,
+                'drop-before': dragOverId === m.id && dragPos === 'before',
+                'drop-after': dragOverId === m.id && dragPos === 'after',
+              },
+            ]"
+            :data-tile-id="m.id"
+            :style="{
+              gridColumn: `span ${spanOf(m.size)}`,
+              gridRow: `span ${spanOf(m.size)}`,
+              '--tile-bg': m.skin.tile,
+              '--tile-ink': m.skin.tileInk,
+              '--mc-accent': m.skin.accent,
+            }"
+          >
+            <button
+              class="tile"
+              :class="m.size"
+              type="button"
+              :title="tileTitle(m.skin, m.size)"
+              :aria-label="`打开${m.skin.title}`"
+              @pointerdown="onTilePointerDown($event, m.id)"
+              @click="openModule(m.id)"
+              @contextmenu.prevent="openSizeMenu($event, m.id)"
+            >
+              <template v-if="m.size === 'small'">
+                <span class="tile-ico sm" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+                    <path v-for="(d, i) in m.icon" :key="i" :d="d" />
+                  </svg>
+                </span>
+              </template>
 
-      <!-- 模块自报区块（快速启动 / 运行中） -->
-      <div v-if="sections.length" class="bento-extra">
-        <div v-for="(sec, i) in sections" :key="i" class="bcard extra-card">
-          <component :is="sec" />
+              <template v-else-if="m.size === 'medium'">
+                <span class="tile-ico" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+                    <path v-for="(d, i) in m.icon" :key="i" :d="d" />
+                  </svg>
+                </span>
+                <span class="tile-meta">
+                  <span class="tile-name">{{ m.skin.title }}</span>
+                  <span v-if="m.loaded" class="tile-sub">{{ m.count }} {{ m.skin.unit }}</span>
+                  <span v-else class="tile-sub dim">加载中…</span>
+                </span>
+                <span class="tile-wm" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">
+                    <path v-for="(d, i) in m.icon" :key="i" :d="d" />
+                  </svg>
+                </span>
+              </template>
+
+              <template v-else>
+                <header class="tile-top">
+                  <span class="tile-ico lg" aria-hidden="true">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+                      <path v-for="(d, i) in m.icon" :key="i" :d="d" />
+                    </svg>
+                  </span>
+                  <span class="tile-name lg">{{ m.skin.title }}</span>
+                </header>
+                <div class="tile-big">
+                  <b v-if="m.loaded">{{ m.count }}</b>
+                  <b v-else class="dim">…</b>
+                  <small>{{ m.skin.unit }}</small>
+                </div>
+                <footer class="tile-foot">
+                  <span class="tile-en">{{ m.skin.en }}</span>
+                  <p class="tile-desc">{{ m.skin.desc }}</p>
+                </footer>
+                <span class="tile-wm lg" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+                    <path v-for="(d, i) in m.icon" :key="i" :d="d" />
+                  </svg>
+                </span>
+              </template>
+            </button>
+
+            <button
+              class="tile-resize"
+              type="button"
+              :title="`调整「${m.skin.title}」磁贴大小`"
+              :aria-label="`调整${m.skin.title}磁贴大小`"
+              @pointerdown.stop
+              @click="openSizeMenu($event, m.id)"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9.5 2.5h4v4" />
+                <path d="M13.5 2.5 9 7" />
+                <path d="M6.5 13.5h-4v-4" />
+                <path d="M2.5 13.5 7 9" />
+              </svg>
+            </button>
+          </div>
         </div>
+      </section>
+    </div>
+
+    <!-- 模块自报区块（快速启动 / 运行中） -->
+    <div v-if="sections.length" class="home-extra">
+      <div v-for="(sec, i) in sections" :key="i" class="bcard extra-card">
+        <component :is="sec" />
       </div>
-    </section>
+    </div>
+
+    <!-- 磁贴大小菜单与拖动幽灵 -->
+    <Teleport to="body">
+      <template v-if="sizeMenu">
+        <div
+          class="tile-menu-scrim"
+          aria-hidden="true"
+          @pointerdown="closeSizeMenu"
+          @contextmenu.prevent="closeSizeMenu"
+        />
+        <div
+          class="tile-menu"
+          :style="{ left: sizeMenu.x + 'px', top: sizeMenu.y + 'px' }"
+          role="menu"
+          aria-label="磁贴大小"
+          @contextmenu.prevent
+        >
+          <div class="tm-title">磁贴大小</div>
+          <button
+            v-for="opt in SIZE_OPTIONS"
+            :key="opt.id"
+            class="tm-item"
+            :class="{ active: sizeMenu.current === opt.id }"
+            type="button"
+            role="menuitemradio"
+            :aria-checked="sizeMenu.current === opt.id"
+            @click="applyTileSize(sizeMenu.id, opt.id)"
+          >
+            <span class="tm-preview" :class="opt.id" aria-hidden="true"><i /></span>
+            <span class="tm-text">
+              <b>{{ opt.label }}</b>
+              <small>{{ opt.hint }}</small>
+            </span>
+            <span v-if="sizeMenu.current === opt.id" class="tm-check" aria-hidden="true">✓</span>
+          </button>
+        </div>
+      </template>
+
+      <div
+        v-if="dragTile"
+        class="tile-ghost"
+        :style="{
+          left: dragPoint.x + 'px',
+          top: dragPoint.y + 'px',
+          width: ghostSize + 'px',
+          height: ghostSize + 'px',
+          '--tile-bg': dragTile.skin.tile,
+          '--tile-ink': dragTile.skin.tileInk,
+        }"
+        aria-hidden="true"
+      >
+        <span class="tg-ico">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+            <path v-for="(d, i) in dragTile.icon" :key="i" :d="d" />
+          </svg>
+        </span>
+        <span class="tg-name">{{ dragTile.skin.title }}</span>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -272,30 +740,31 @@ function pickDay(c: CalCell) {
 .home {
   height: 100%;
   min-height: 0;
-}
-/* ---- Bento 网格 ---- */
-.bento {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
   overflow-y: auto;
   padding-right: 4px;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  grid-auto-rows: minmax(152px, auto);
-  gap: 12px;
-  align-content: start;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
-.bento::-webkit-scrollbar {
+.home::-webkit-scrollbar {
   width: 6px;
 }
-.bento::-webkit-scrollbar-thumb {
+.home::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.16);
   border-radius: 999px;
 }
-.bento::-webkit-scrollbar-track {
+.home::-webkit-scrollbar-track {
   background: transparent;
 }
+
+.home-main {
+  display: grid;
+  grid-template-columns: minmax(300px, 348px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+/* ---- 卡片基础（时钟卡 / 额外区块） ---- */
 .bcard {
   position: relative;
   padding: 14px 16px;
@@ -308,10 +777,8 @@ function pickDay(c: CalCell) {
   text-align: left;
 }
 
-/* 日历时钟卡：2 × 2 */
+/* ---- 日历时钟卡 ---- */
 .clock-card {
-  grid-column: span 2;
-  grid-row: span 2;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -502,129 +969,490 @@ function pickDay(c: CalCell) {
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
 }
 
-/* 模块卡 */
-.mod-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  font-family: var(--ck-font);
-  cursor: pointer;
-  background:
-    radial-gradient(120% 105% at 100% 0%, color-mix(in srgb, var(--mc-accent) 30%, transparent) 0%, transparent 56%),
-    linear-gradient(162deg, color-mix(in srgb, var(--mc-accent) 15%, rgba(255, 255, 255, 0.06)) 0%, rgba(255, 255, 255, 0.04) 100%);
-  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), border-color 160ms ease,
-    box-shadow 180ms ease;
+/* ==========================================================================
+ * Win10 式磁贴板
+ * ========================================================================== */
+.tile-board {
+  min-width: 0;
+  padding: 13px 14px 16px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
-.mod-card:hover {
-  transform: translateY(-2px);
-  border-color: color-mix(in srgb, var(--mc-accent) 48%, transparent);
-  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.28), 0 0 0 1px color-mix(in srgb, var(--mc-accent) 24%, transparent);
-}
-.mod-card.wide {
-  grid-column: span 2;
-}
-.mc-head {
+.board-head {
   display: flex;
   align-items: center;
-  gap: 9px;
-  min-width: 0;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 0 2px;
 }
-.mc-tile {
-  flex: none;
+.board-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.92);
+  white-space: nowrap;
+}
+.bt-ico {
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
-  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.86);
 }
-.mc-tile svg {
-  width: 17px;
-  height: 17px;
+.bt-ico svg {
+  width: 13px;
+  height: 13px;
 }
-.mc-title {
-  min-width: 0;
+.board-hint {
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(236, 244, 255, 0.46);
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 14.5px;
-  font-weight: 700;
-  letter-spacing: 0.01em;
+}
+.board-actions {
+  flex: none;
+}
+.board-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(240, 246, 255, 0.78);
+  font-family: var(--ck-font);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+.board-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
   color: #fff;
 }
-.mc-arrow {
-  margin-left: auto;
-  font-size: 13px;
-  color: rgba(255, 255, 255, 0.42);
-  transition: transform 160ms ease, color 160ms ease;
+
+.tile-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 8), var(--unit, 104px));
+  grid-auto-rows: var(--unit, 104px);
+  gap: var(--gap, 8px);
+  grid-auto-flow: row dense;
+  justify-content: start;
+  align-content: start;
+  min-width: 0;
 }
-.mod-card:hover .mc-arrow {
-  color: #fff;
-  transform: translate(2px, -2px);
+
+.tile-slot {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
 }
-.mc-body {
+.tile-slot.dragging {
+  opacity: 0.32;
+}
+.tile-slot.drop-before::before,
+.tile-slot.drop-after::after {
+  content: '';
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--ck-accent, #a5c8ff);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--ck-accent, #a5c8ff) 75%, transparent);
+  z-index: 4;
+  pointer-events: none;
+}
+.tile-slot.drop-before::before {
+  left: -6px;
+}
+.tile-slot.drop-after::after {
+  right: -6px;
+}
+
+/* 磁贴本体：Win10 风格纯色方块、直角、按下收缩 */
+.tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  padding: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+  background: var(--tile-bg);
+  color: var(--tile-ink);
+  font-family: var(--ck-font);
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.18);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 160ms ease,
+    filter 140ms ease, border-color 140ms ease;
+}
+.tile::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0) 45%);
+  opacity: 0;
+  transition: opacity 160ms ease;
+  pointer-events: none;
+}
+.tile:hover {
+  filter: brightness(1.05);
+  border-color: rgba(255, 255, 255, 0.42);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+  transform: translateY(-1px);
+}
+.tile:hover::after {
+  opacity: 1;
+}
+.tile:active {
+  transform: scale(0.972);
+}
+.tile:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+
+.tile-ico {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--tile-ink) 14%, transparent);
+}
+.tile-ico svg {
+  width: 18px;
+  height: 18px;
+}
+.tile-ico.sm {
+  width: 34px;
+  height: 34px;
+  background: transparent;
+}
+.tile-ico.sm svg {
+  width: 30px;
+  height: 30px;
+}
+.tile-ico.lg {
+  width: 40px;
+  height: 40px;
+}
+.tile-ico.lg svg {
+  width: 24px;
+  height: 24px;
+}
+
+.tile.small {
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+}
+.tile.medium {
+  gap: 8px;
+}
+.tile-meta {
+  position: relative;
+  z-index: 1;
   margin-top: auto;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
 }
-.mc-count {
+.tile-name {
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tile-name.lg {
+  font-size: 17px;
+}
+.tile-sub {
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.68;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tile-sub.dim {
+  opacity: 0.45;
+}
+
+.tile-wm {
+  position: absolute;
+  right: -6px;
+  bottom: -10px;
+  color: var(--tile-ink);
+  opacity: 0.1;
+  pointer-events: none;
+}
+.tile-wm svg {
+  display: block;
+  width: 96px;
+  height: 96px;
+}
+.tile-wm.lg {
+  right: -18px;
+  bottom: -24px;
+}
+.tile-wm.lg svg {
+  width: 220px;
+  height: 220px;
+}
+
+.tile.large {
+  gap: 10px;
+  padding: 18px;
+}
+.tile-top {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.tile-big {
+  position: relative;
+  z-index: 1;
+  margin-top: auto;
   display: flex;
   align-items: baseline;
-  gap: 5px;
-  font-family: var(--ck-mono);
-  min-height: 22px;
+  gap: 8px;
 }
-.mc-count b {
-  font-size: 25px;
-  line-height: 1;
-  font-weight: 700;
-  color: #fff;
+.tile-big b {
+  font-family: var(--ck-mono);
+  font-size: 50px;
+  line-height: 0.95;
+  font-weight: 800;
   font-variant-numeric: tabular-nums;
 }
-.mc-count small {
-  font-size: 10.5px;
-  color: rgba(238, 244, 255, 0.6);
+.tile-big b.dim {
+  opacity: 0.5;
 }
-.mc-en {
-  font-family: var(--ck-mono);
-  font-size: 9px;
+.tile-big small {
+  font-size: 13px;
   font-weight: 600;
-  letter-spacing: 0.14em;
-  color: color-mix(in srgb, var(--mc-accent) 78%, #fff);
-  opacity: 0.86;
+  opacity: 0.7;
 }
-.mc-desc {
-  margin: 2px 0 0;
-  font-size: 11px;
-  line-height: 1.55;
-  color: rgba(240, 246, 255, 0.6);
+.tile-foot {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 78%;
+}
+.tile-en {
+  font-family: var(--ck-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  opacity: 0.6;
+}
+.tile-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0.74;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.mc-watermark {
+
+/* 磁贴右上角尺寸按钮：悬停或键盘聚焦时出现 */
+.tile-resize {
   position: absolute;
-  right: 12px;
-  bottom: 2px;
-  font-family: var(--ck-mono);
-  font-size: 34px;
-  font-weight: 800;
-  letter-spacing: 0.08em;
-  color: rgba(255, 255, 255, 0.055);
-  white-space: nowrap;
-  pointer-events: none;
+  top: 6px;
+  right: 6px;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--tile-ink) 22%, transparent);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--tile-ink) 12%, transparent);
+  color: var(--tile-ink);
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(0.9);
+  transition: opacity 140ms ease, transform 140ms ease, background 140ms ease;
 }
-.mod-card.wide .mc-body {
-  margin-top: auto;
-  max-width: 62%;
+.tile-resize svg {
+  width: 13px;
+  height: 13px;
+}
+.tile-slot:hover .tile-resize,
+.tile-slot:focus-within .tile-resize {
+  opacity: 1;
+  transform: none;
+}
+.tile-resize:hover {
+  background: color-mix(in srgb, var(--tile-ink) 26%, transparent);
 }
 
-/* 模块自报区块（快速启动 / 运行中…） */
-.bento-extra {
-  grid-column: 1 / -1;
+/* ---- 大小菜单（Teleport 到 body，但仍带组件 scope 属性） ---- */
+.tile-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 4500;
+}
+.tile-menu {
+  position: fixed;
+  z-index: 4501;
+  width: 176px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--ck-line-strong, rgba(255, 255, 255, 0.22));
+  background: var(--ck-panel-solid, #141b28);
+  box-shadow: var(--ck-shadow-e3, 0 18px 48px rgba(0, 0, 0, 0.4));
+  color: var(--ck-on-surface, #f2f6ff);
+  font-family: var(--ck-font);
+  animation: tm-in 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes tm-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.tm-title {
+  padding: 4px 8px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--ck-on-surface-3, rgba(220, 230, 247, 0.56));
+}
+.tm-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+.tm-item:hover {
+  background: var(--ck-panel-hover, rgba(255, 255, 255, 0.1));
+}
+.tm-item.active {
+  background: color-mix(in srgb, var(--ck-accent, #a5c8ff) 18%, transparent);
+}
+.tm-preview {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.06);
+}
+.tm-preview i {
+  display: block;
+  border-radius: 2px;
+  background: linear-gradient(155deg, #a5c8ff, #6f9cff);
+}
+.tm-preview.small i {
+  width: 8px;
+  height: 8px;
+}
+.tm-preview.medium i {
+  width: 15px;
+  height: 15px;
+}
+.tm-preview.large i {
+  width: 21px;
+  height: 21px;
+}
+.tm-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.tm-text b {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.tm-text small {
+  font-size: 10.5px;
+  color: var(--ck-on-surface-3, rgba(220, 230, 247, 0.56));
+}
+.tm-check {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--ck-accent, #a5c8ff);
+}
+
+/* ---- 拖动时跟随指针的磁贴幽灵 ---- */
+.tile-ghost {
+  position: fixed;
+  z-index: 4600;
+  transform: translate(-50%, -50%) rotate(-1.5deg) scale(1.03);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  background: var(--tile-bg);
+  color: var(--tile-ink);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.42);
+  pointer-events: none;
+  opacity: 0.92;
+  font-family: var(--ck-font);
+}
+.tg-ico svg {
+  width: 28px;
+  height: 28px;
+}
+.tg-name {
+  max-width: 100%;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- 模块自报区块 ---- */
+.home-extra {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
   gap: 12px;
@@ -643,12 +1471,18 @@ function pickDay(c: CalCell) {
     top: -19px;
   }
 }
-@media (max-width: 980px) {
-  .bento {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+@media (max-width: 1080px) {
+  .home-main {
+    grid-template-columns: minmax(0, 1fr);
   }
-  .mod-card.wide {
-    grid-column: span 2;
+  .clock-card {
+    width: 100%;
+    max-width: 560px;
+  }
+}
+@media (max-width: 720px) {
+  .board-hint {
+    display: none;
   }
   .extra-card {
     padding: 12px;
