@@ -736,8 +736,8 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .home {
-  height: 100%;
-  min-height: 0;
+  /* 不固定高度：让内容把卡片撑开，滚动交给外层 .app-content（否则网格定高会把自动行压扁） */
+  min-height: 100%;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -774,10 +774,8 @@ onBeforeUnmount(() => {
 
 /* ---- Bento 网格 ---- */
 .bento {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
-  min-height: 0;
-  overflow-y: auto;
   padding-right: 4px;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -785,21 +783,12 @@ onBeforeUnmount(() => {
   gap: 12px;
   align-content: start;
 }
-.bento::-webkit-scrollbar {
-  width: 6px;
-}
-.bento::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
-  border-radius: 999px;
-}
-.bento::-webkit-scrollbar-track {
-  background: transparent;
-}
 
 /* 每个元素一个网格槽：小 / 中 / 大只决定跨几列（长度） */
 .bento-item {
   position: relative;
   min-width: 0;
+  display: flex;
 }
 .bento-item.s-small {
   grid-column: span 1;
@@ -813,8 +802,10 @@ onBeforeUnmount(() => {
 .bento-item.is-clock {
   grid-row: span 2;
 }
+/* 卡片用 flex 撑满槽位高度（不用 height:100%，否则网格行不会随内容自动长高，快速启动图标多时会溢出边框） */
 .bento-item > .bcard {
-  height: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   width: 100%;
 }
 .bento-item.dragging {

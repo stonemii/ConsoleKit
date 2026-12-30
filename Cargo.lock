@@ -686,7 +686,7 @@ checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
 
 [[package]]
 name = "ck-kernel"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "base64 0.22.1",
  "parking_lot",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-app"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-bookmark"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-clippings"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-command"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "ck-kernel",
  "libc",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-mods"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "ck-kernel",
  "md5",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-notes"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "ck-kernel",
  "rusqlite",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-screenshot"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-skill"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "consolekit"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
