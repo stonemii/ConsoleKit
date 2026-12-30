@@ -70,13 +70,35 @@ function tileColor(name: string): string {
   letter-spacing: 0.2px;
 }
 .tiles {
+  /* 按卡片可用宽度自适应列数并撑满整行：图标少时单格最大 168px 并居中，
+     不会在右侧留下大片空白；图标多时自动换行 */
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 10px;
+  /* 最多显示 3 行，超出在卡片内部滚动（96px 行高 + 2 个 10px 间距） */
+  max-height: calc(96px * 3 + 10px * 2);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+.tiles::-webkit-scrollbar {
+  width: 6px;
+}
+.tiles::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+}
+.tiles::-webkit-scrollbar-track {
+  background: transparent;
 }
 .tile {
-  width: 125px;
+  flex: 1 1 104px;
+  min-width: 0;
+  max-width: 168px;
   height: 96px;
+  padding: 0 6px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -104,7 +126,7 @@ function tileColor(name: string): string {
   font-weight: 600;
 }
 .tile-name {
-  max-width: 104px;
+  max-width: 100%;
   font-size: 11px;
   color: var(--ck-on-surface-2);
   overflow: hidden;
