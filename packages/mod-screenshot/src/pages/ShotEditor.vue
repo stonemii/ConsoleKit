@@ -8,6 +8,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { escStack, shellPinShow, shellSavePng } from '@ck/kernel'
 import {
   COLORS,
+  RECT_STYLES,
   TOOLS,
   clampCrop,
   drawAnnotations,
@@ -22,9 +23,11 @@ import {
   type NumberAnn,
   type Rect,
   type RectAnn,
+  type RectStyle,
   type TextAnn,
   type ToolId,
 } from '../annotation'
+import PickerDropdown from '../components/PickerDropdown.vue'
 import { useScreenshotStore, type ShotItem } from '../store'
 import { shotIcon } from '../icons'
 
@@ -51,6 +54,17 @@ const selectedId = ref<string | null>(null)
 
 const tool = ref<ToolId>('crop')
 const color = ref(COLORS[0])
+const rectStyle = ref<RectStyle>('outline')
+const COLOR_NAMES = ['红', '橙', '黄', '绿', '蓝', '紫', '白', '黑']
+const colorOptions = COLORS.map((c, i) => ({ id: c, color: c, label: COLOR_NAMES[i] ?? c }))
+const rectStyleOptions = RECT_STYLES
+const selectedIsRect = computed(() =>
+  anns.value.some((a) => a.id === selectedId.value && a.type === 'rect')
+)
+const currentRectStyle = computed<RectStyle>(() => {
+  const a = anns.value.find((x) => x.id === selectedId.value)
+  return a?.type === 'rect' && a.style ? a.style : rectStyle.value
+})
 const stroke = ref(4)
 const fontSize = ref(26)
 const mosaicBlock = ref(12)
@@ -124,6 +138,17 @@ function setColor(c: string) {
       a.color = c
       render()
     }
+  }
+}
+
+function setRectStyle(s: string) {
+  const style: RectStyle = s === 'highlighter' ? 'highlighter' : 'outline'
+  rectStyle.value = style
+  const a = anns.value.find((x) => x.id === selectedId.value)
+  if (a?.type === 'rect' && a.style !== style) {
+    pushHistory()
+    a.style = style
+    render()
   }
 }
 
@@ -233,7 +258,7 @@ function onPointerDown(e: PointerEvent) {
   if (tool.value === 'arrow') {
     draft.value = { ...common, type: 'arrow', x1: x, y1: y, x2: x, y2: y } as ArrowAnn
   } else if (tool.value === 'rect') {
-    draft.value = { ...common, type: 'rect', x, y, w: 0, h: 0 } as RectAnn
+    draft.value = { ...common, type: 'rect', x, y, w: 0, h: 0, style: rectStyle.value } as RectAnn
   } else if (tool.value === 'mosaic') {
     draft.value = { ...common, type: 'mosaic', x, y, w: 0, h: 0, block: mosaicBlock.value } as MosaicAnn
   } else if (tool.value === 'brush') {
@@ -478,6 +503,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <!-- 挂到 body：脱离壳层 isolation / 布局上下文，确保全屏遮住工作台与导航 -->
+  <Teleport to="body">
   <div class="ed-mask">
     <!-- 顶栏：工具 + 颜色 + 参数 -->
     <div class="ed-top">
@@ -497,20 +524,23 @@ onBeforeUnmount(() => {
           <span class="ic" v-html="shotIcon(t.id, 17)"></span>
         </button>
         <span class="ed-sep" />
-        <button
-          v-for="c in COLORS"
-          :key="c"
-          class="ed-swatch"
-          :class="{ active: color === c }"
-          type="button"
-          :style="{ background: c }"
-          :title="`换色 ${c}`"
-          @click="setColor(c)"
+        <PickerDropdown
+          :model-value="color"
+          :options="colorOptions"
+          kind="color"
+          title="选择标注颜色"
+          aria-label="选择标注颜色"
+          @update:model-value="setColor"
         />
-        <label class="ed-custom" title="自定义颜色">
-          <input v-model="color" type="color" @change="setColor(color)" />
-          <span>＋</span>
-        </label>
+        <PickerDropdown
+          v-if="tool === 'rect' || selectedIsRect"
+          :model-value="currentRectStyle"
+          :options="rectStyleOptions"
+          kind="rect-style"
+          title="方框效果"
+          aria-label="方框效果"
+          @update:model-value="setRectStyle"
+        />
         <span class="ed-sep" />
         <label class="ed-field" title="标注粗细">
           <span class="ic" v-html="shotIcon('stroke', 15)"></span>
@@ -611,19 +641,22 @@ onBeforeUnmount(() => {
       </button>
     </div>
   </div>
+  </Teleport>
 </template>
 
 <style scoped>
 .ed-mask {
   position: fixed;
   inset: 0;
-  z-index: 200;
+  z-index: 9999;
   display: flex;
   flex-direction: column;
   background: #171622;
   color: #f0ecfa;
 }
 .ed-top {
+  position: relative;
+  z-index: 10;
   flex: none;
   background: var(--ck-panel);
   color: var(--ck-on-surface);
@@ -695,38 +728,6 @@ onBeforeUnmount(() => {
   border-color: var(--ck-accent);
   color: var(--ck-accent);
   font-weight: 600;
-}
-.ed-swatch {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  border: 2px solid transparent;
-  padding: 0;
-  cursor: pointer;
-  box-shadow: 0 0 0 1px rgba(100, 90, 140, 0.25);
-}
-.ed-swatch.active {
-  border-color: var(--ck-on-surface);
-  transform: scale(1.12);
-}
-.ed-custom {
-  position: relative;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  border: 1px dashed var(--ck-line-strong);
-  display: grid;
-  place-items: center;
-  font-size: 12px;
-  color: var(--ck-on-surface-3);
-  cursor: pointer;
-  overflow: hidden;
-}
-.ed-custom input {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  cursor: pointer;
 }
 .ed-field {
   display: flex;

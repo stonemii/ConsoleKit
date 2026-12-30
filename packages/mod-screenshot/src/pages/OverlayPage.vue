@@ -27,6 +27,7 @@ import {
 } from '@ck/kernel'
 import {
   COLORS,
+  RECT_STYLES,
   TOOLS,
   annBounds,
   annHandles,
@@ -40,8 +41,10 @@ import {
   type AnnHandleId,
   type Annotation,
   type BrushAnn,
+  type RectStyle,
   type ToolId,
 } from '../annotation'
+import PickerDropdown from '../components/PickerDropdown.vue'
 import { shotIcon } from '../icons'
 import {
   clampRect,
@@ -91,6 +94,12 @@ const toast = ref('')
 // 标注状态
 const tool = ref<ToolId>('arrow')
 const color = ref(COLORS[0])
+const rectStyle = ref<RectStyle>('outline')
+const COLOR_NAMES = ['红', '橙', '黄', '绿', '蓝', '紫', '白', '黑']
+const colorOptions = COLORS.map((c, i) => ({ id: c, color: c, label: COLOR_NAMES[i] ?? c }))
+const rectStyleOptions = RECT_STYLES
+// 标注阶段已有独立的「重选区域」按钮，避免与 TOOLS 里的 crop 图标重复
+const annTools = TOOLS.filter((t) => t.id !== 'crop')
 const stroke = ref(3)
 const fontSize = ref(16)
 const mosaicBlock = ref(10)
@@ -570,6 +579,25 @@ function setColor(c: string) {
   }
 }
 
+const selectedIsRect = computed(() =>
+  anns.value.some((v) => v.id === selectedId.value && v.type === 'rect')
+)
+const currentRectStyle = computed<RectStyle>(() => {
+  const a = anns.value.find((v) => v.id === selectedId.value)
+  return a?.type === 'rect' && a.style ? a.style : rectStyle.value
+})
+
+function setRectStyle(s: string) {
+  const style: RectStyle = s === 'highlighter' ? 'highlighter' : 'outline'
+  rectStyle.value = style
+  const a = anns.value.find((v) => v.id === selectedId.value)
+  if (a?.type === 'rect' && a.style !== style) {
+    pushUndo()
+    a.style = style
+    render()
+  }
+}
+
 let renderRaf = 0
 /** 指针高频移动时合并到每帧一次重绘，避免同帧多次清屏/绘制 */
 function scheduleRender() {
@@ -697,7 +725,7 @@ function onAnnDown(e: PointerEvent) {
   if (tool.value === 'arrow') {
     draft.value = { ...common, type: 'arrow', x1: p.x, y1: p.y, x2: p.x, y2: p.y }
   } else if (tool.value === 'rect') {
-    draft.value = { ...common, type: 'rect', x: p.x, y: p.y, w: 0, h: 0 }
+    draft.value = { ...common, type: 'rect', x: p.x, y: p.y, w: 0, h: 0, style: rectStyle.value }
   } else if (tool.value === 'mosaic') {
     draft.value = { ...common, type: 'mosaic', x: p.x, y: p.y, w: 0, h: 0, block: mosaicBlock.value }
   } else if (tool.value === 'brush') {
@@ -1068,7 +1096,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="ann-bar" :style="annBarStyle" :title="`${toolHint} · 点已有标注可拖动/缩放 · Alt+点击叠加 · Del 删除 · Esc 退出`" @pointerdown.stop>
-        <button v-for="t in TOOLS" :key="t.id" type="button" class="tool-btn ico-btn"
+        <button v-for="t in annTools" :key="t.id" type="button" class="tool-btn ico-btn"
           :class="{ active: tool === t.id }" :title="`${t.label} (${t.key})：${t.hint}`"
           :aria-label="t.label" @click="chooseTool(t.id)">
           <span class="ic" v-html="shotIcon(t.id)"></span>
@@ -1083,10 +1111,23 @@ onBeforeUnmount(() => {
           <span class="ic" v-html="shotIcon('redo')"></span>
         </button>
         <span class="sep" />
-        <span v-for="c in COLORS" :key="c" class="swatch" :class="{ active: color === c }"
-          :style="{ background: c }" :title="c" @click="setColor(c)" />
-        <input class="custom-color" type="color" :value="color" title="自定义颜色" aria-label="自定义颜色"
-          @change="setColor(($event.target as HTMLInputElement).value)" />
+        <PickerDropdown
+          :model-value="color"
+          :options="colorOptions"
+          kind="color"
+          title="选择标注颜色"
+          aria-label="选择标注颜色"
+          @update:model-value="setColor"
+        />
+        <PickerDropdown
+          v-if="tool === 'rect' || selectedIsRect"
+          :model-value="currentRectStyle"
+          :options="rectStyleOptions"
+          kind="rect-style"
+          title="方框效果"
+          aria-label="方框效果"
+          @update:model-value="setRectStyle"
+        />
         <span class="sep" />
         <button v-if="tool === 'number'" type="button" class="ico-btn num-ico"
           :title="`序号起始值：${numStart}（点击切换）`" aria-label="切换序号起始值"
@@ -1365,16 +1406,6 @@ html, body, #app {
 }
 .ann-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .row-label { font-size: 11px; color: rgba(232, 232, 238, 0.65); padding: 0 2px; }
-.swatch {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.25);
-  cursor: pointer;
-  flex: none;
-}
-.swatch.active { border-color: #fff; box-shadow: 0 0 0 1px #4da3ff; }
-.custom-color { width: 18px; height: 18px; padding: 0; border: none; background: none; cursor: pointer; }
 .ann-tip { font-size: 10px; color: rgba(232, 232, 238, 0.55); padding: 1px 2px 0; }
 .ann-hit {
   position: absolute;

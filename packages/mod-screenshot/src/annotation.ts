@@ -44,13 +44,22 @@ export interface ArrowAnn extends BaseAnn {
   y2: number
 }
 
+export type RectStyle = 'outline' | 'highlighter'
+
 export interface RectAnn extends BaseAnn {
   type: 'rect'
   x: number
   y: number
   w: number
   h: number
+  /** 描边方框或半透明荧光笔高亮（缺省按描边处理，兼容历史标注） */
+  style?: RectStyle
 }
+
+export const RECT_STYLES: Array<{ id: RectStyle; label: string; hint: string }> = [
+  { id: 'outline', label: '描边方框', hint: '只画方框轮廓' },
+  { id: 'highlighter', label: '荧光笔高亮', hint: '半透明色块高亮选中区域' },
+]
 
 export interface MosaicAnn extends BaseAnn {
   type: 'mosaic'
@@ -308,6 +317,20 @@ function drawArrow(ctx: CanvasRenderingContext2D, a: ArrowAnn): void {
 function drawRect(ctx: CanvasRenderingContext2D, a: RectAnn): void {
   const r = normalizeRect(a.x, a.y, a.x + a.w, a.y + a.h)
   if (r.w < 1 || r.h < 1) return
+  if (a.style === 'highlighter') {
+    // 荧光笔：半透明填充 + 极淡同色描边，保留底图细节又突出高亮区域
+    ctx.save()
+    ctx.globalAlpha = 0.34
+    ctx.fillStyle = a.color
+    ctx.fillRect(r.x, r.y, r.w, r.h)
+    ctx.globalAlpha = 0.55
+    ctx.strokeStyle = a.color
+    ctx.lineWidth = Math.min(2, Math.max(1, a.stroke / 2))
+    ctx.lineJoin = 'round'
+    ctx.strokeRect(r.x, r.y, r.w, r.h)
+    ctx.restore()
+    return
+  }
   ctx.strokeStyle = a.color
   ctx.lineWidth = a.stroke
   ctx.lineJoin = 'round'

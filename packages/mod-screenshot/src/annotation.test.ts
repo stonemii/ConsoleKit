@@ -6,6 +6,7 @@ import {
   annHandles,
   hitTest,
   hitTestAnnHandle,
+  drawAnnotations,
   normalizeRect,
   resizeAnnotation,
   shiftAnnotation,
@@ -146,5 +147,43 @@ describe('annotation geometry', () => {
 
     const text: Annotation = { id: 't1', type: 'text', x: 10, y: 20, text: 'abc', fontSize: 16, color: '#fff', stroke: 3 }
     expect(resizeAnnotation(text, 'se', 20, 20)).toMatchObject({ fontSize: 26 })
+  })
+})
+
+describe('rect highlighter style', () => {
+  it('fills translucent highlight instead of only stroking outline', () => {
+    const calls: string[] = []
+    const ctx = {
+      clearRect: () => calls.push('clearRect'),
+      drawImage: () => calls.push('drawImage'),
+      save: () => calls.push('save'),
+      restore: () => calls.push('restore'),
+      beginPath: () => {},
+      rect: () => {},
+      fill: () => {},
+      fillRect: () => calls.push('fillRect'),
+      strokeRect: () => calls.push('strokeRect'),
+      setLineDash: () => {},
+      globalAlpha: 1,
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      lineJoin: 'round',
+    } as unknown as CanvasRenderingContext2D
+    const base = { naturalWidth: 100, naturalHeight: 100 } as unknown as HTMLImageElement
+    const crop = { x: 0, y: 0, w: 100, h: 100 }
+
+    drawAnnotations(ctx, base, [
+      { id: 'h1', type: 'rect', x: 10, y: 20, w: 40, h: 30, color: '#f5c518', stroke: 4, style: 'highlighter' },
+    ], crop)
+    expect(calls).toContain('fillRect')
+    expect(calls).toContain('strokeRect')
+
+    calls.length = 0
+    drawAnnotations(ctx, base, [
+      { id: 'o1', type: 'rect', x: 10, y: 20, w: 40, h: 30, color: '#e5484d', stroke: 4 },
+    ], crop)
+    expect(calls).not.toContain('fillRect')
+    expect(calls).toContain('strokeRect')
   })
 })

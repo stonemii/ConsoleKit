@@ -178,3 +178,18 @@ v0.3.77 中 `.ann-selection` 已用绝对 CSS 坐标定位，而内部 `.ann-han
   - macOS 以主屏 backing scale 为基准统一像素密度后拼接，覆盖层仍按逻辑点几何铺设；
   - `capture_frame(display=0)` 走虚拟桌面拼接，`display=N` 保留单屏抓取；`desktop.bounds` 与窗口几何均改为联合包围盒，
     窗口枚举换算同步使用联合原点与缩放；壳层先落位再设物理尺寸，避免跨 DPI 显示器时 `WM_DPICHANGED` 改回单屏大小。
+
+## 编辑器浮层与工具栏优化（v0.4.16）
+
+- **历史截图编辑器全屏遮罩**：`ShotEditor.vue` 由内联渲染改为 `<Teleport to="body">`，`z-index` 提到 9999，
+  彻底脱离 `.app-root` 的 `isolation: isolate` 与壳层布局上下文；关闭编辑前完整遮住工作台、侧栏导航、
+  TopDock 与截图列表搜索框，解决工具栏与搜索框重叠、按钮点不动、画布上移遮挡模块按钮的问题。
+- **颜色选项改下拉**：覆盖层标注条与历史编辑器顶栏不再平铺 8 个色块，统一改用
+  `components/PickerDropdown.vue`（色块圆点 + 下拉箭头，展开 4×2 色板与自定义颜色输入；
+  自动按视口空间决定向上/向下展开，点击外部或 Esc 关闭）。
+- **去掉重复的重选图标**：`ann-bar` 过滤掉 `TOOLS` 中的 `crop`，只保留独立的「重选区域」按钮，
+  消除两个一模一样的裁剪图标；`ShotEditor` 的裁剪工具保持不变。
+- **方框荧光笔效果**：`RectAnn` 增加 `style?: 'outline' | 'highlighter'`（默认兼容旧标注的描边），
+  `drawAnnotations` 对 `highlighter` 以 0.34 透明度填充 + 淡描边渲染；
+  方框工具激活或选中已有矩形标注时，工具栏显示「描边方框 / 荧光笔高亮」下拉，
+  切换可作用于新标注与当前选中标注（支持撤销）。
