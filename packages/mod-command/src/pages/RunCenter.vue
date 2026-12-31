@@ -12,7 +12,12 @@ const router = useRouter()
 const route = useRoute()
 const store = useCommandStore()
 const confirmStop = ref<{ runId: number; name: string; mode: string } | null>(null)
+const confirmStopAll = ref(false)
 const toasts = ref<InstanceType<typeof ToastStack> | null>(null)
+
+function openTerminal(runId: number) {
+  void router.push({ path: '/command/terminal', query: { runId: String(runId) } })
+}
 
 /**
  * 三个视图：运行中 / 最近失败 / 全部历史。
@@ -81,6 +86,21 @@ async function confirmStopYes() {
   }
 }
 
+async function confirmStopAllYes() {
+  confirmStopAll.value = false
+  const n = store.runningList.length
+  try {
+    await store.stopAll()
+    toasts.value?.pushToast({
+      tone: 'success',
+      title: n > 0 ? `已停止 ${n} 个会话` : '没有运行中的会话',
+      subtitle: '已终止全部运行中的进程树（含子进程）',
+    })
+  } catch (e) {
+    toasts.value?.pushToast({ tone: 'error', title: '停止全部失败', subtitle: String(e) })
+  }
+}
+
 async function stopOrphanRun(runId: number, name: string) {
   try {
     await store.stopOrphan(runId)
@@ -136,30 +156,46 @@ function fmtTime(ms: number | null): string {
       <div class="section-head">
         <h3>运行中</h3>
         <span class="count">{{ store.runningList.length }}</span>
+        <span class="spacer" />
+        <button
+          v-if="store.runningList.length > 0"
+          class="btn ghost stop-all"
+          type="button"
+          @click="confirmStopAll = true"
+        >
+          全部停止
+        </button>
       </div>
       <div v-if="runningCards.length === 0" class="empty">当前没有任务在跑。去命令库启动一条。</div>
-      <div v-for="card in runningCards" :key="card.runId" class="run-card" @click="router.push({ path: '/command/terminal', query: { runId: String(card.runId) } })">
-        <div class="card-head">
-          <span class="dot" />
-          <span class="name">{{ card.item!.name }}</span>
-          <span class="card-id mono">#{{ card.runId }} · {{ card.mode === 'pty' ? '交互' : '管道' }}</span>
-        </div>
-        <pre class="tail mono">{{ card.lines.join('\n') || '（等待输出…）' }}</pre>
-        <div class="card-foot">
-          <button
-            class="btn ghost"
-            type="button"
-            @click.stop="router.push({ path: '/command/terminal', query: { runId: String(card.runId) } })"
-          >
-            进入会话
-          </button>
-          <button
-            class="btn danger"
-            type="button"
-            @click.stop="confirmStop = { runId: card.runId, name: card.item!.name, mode: card.mode }"
-          >
-            停止
-          </button>
+      <!-- 窗口式卡片网格：一屏统一管理多个会话，点击整张卡片进入对应终端 -->
+      <div v-else class="run-grid">
+        <div
+          v-for="card in runningCards"
+          :key="card.runId"
+          class="run-card"
+          role="button"
+          tabindex="0"
+          @click="openTerminal(card.runId)"
+          @keydown.enter.self="openTerminal(card.runId)"
+        >
+          <div class="win-bar">
+            <span class="dot" />
+            <span class="win-title">{{ card.item!.name }}</span>
+            <span class="win-tag">{{ card.mode === 'pty' ? '交互' : '管道' }}</span>
+          </div>
+          <pre class="tail mono">{{ card.lines.join('\n') || '（等待输出…）' }}</pre>
+          <div class="win-foot">
+            <span class="win-id mono">#{{ card.runId }}</span>
+            <span class="win-hint">点击进入终端</span>
+            <button
+              class="win-btn danger"
+              type="button"
+              title="关闭此会话（终止进程树）"
+              @click.stop="confirmStop = { runId: card.runId, name: card.item!.name, mode: card.mode }"
+            >
+              关闭
+            </button>
+          </div>
         </div>
       </div>
     </section>
@@ -232,6 +268,16 @@ function fmtTime(ms: number | null): string {
       danger
       @confirm="confirmStopYes"
       @cancel="confirmStop = null"
+    />
+    <ConfirmDialog
+      :open="confirmStopAll"
+      title="停止全部运行中的会话？"
+      :description="`这会终止全部 ${store.runningList.length} 个运行中会话及其子进程。已写入磁盘的文件不会回滚。`"
+      :detail="runningCards.map((c) => `#${c.runId} ${c.item!.name}`)"
+      confirm-text="全部停止"
+      danger
+      @confirm="confirmStopAllYes"
+      @cancel="confirmStopAll = false"
     />
     <ToastStack ref="toasts" />
   </div>
@@ -350,27 +396,105 @@ function fmtTime(ms: number | null): string {
   font-size: 11px;
   color: var(--ck-on-surface-3);
 }
+.section-head .spacer {
+  flex: 1;
+}
+.stop-all {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+/* 窗口式卡片网格：每张卡片是一扇会话窗口，点卡片进终端，右下角可单独关闭 */
+.run-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
 .run-card {
+  display: flex;
+  flex-direction: column;
+  height: 196px;
+  overflow: hidden;
   border-radius: var(--ck-radius-l);
   background: var(--ck-panel);
   border: 1px solid var(--ck-line);
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
 }
-.card-head {
+.run-card:hover,
+.run-card:focus-visible {
+  outline: none;
+  border-color: var(--ck-accent);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+  transform: translateY(-1px);
+}
+/* 窗口标题栏：三点装饰 + 名称 + 模式标签 */
+.win-bar {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
+  height: 34px;
+  padding: 0 10px 0 12px;
+  border-bottom: 1px solid var(--ck-line);
+  background: var(--ck-surface-2, var(--ck-panel));
 }
-.card-id {
-  margin-left: auto;
+.win-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ck-on-surface);
+}
+.win-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ck-line);
   font-size: 10px;
   color: var(--ck-on-surface-3);
 }
-.run-card {
+.win-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 10px 0 12px;
+  border-top: 1px solid var(--ck-line);
+}
+.win-id {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.win-hint {
+  flex: 1;
+  text-align: right;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.win-btn {
+  flex: none;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ck-line);
+  background: transparent;
+  color: var(--ck-on-surface-2);
+  font-size: 11px;
   cursor: pointer;
+}
+.win-btn:hover {
+  border-color: var(--ck-accent);
+  color: var(--ck-accent);
+}
+.win-btn.danger:hover {
+  border-color: var(--ck-danger);
+  color: var(--ck-danger);
 }
 .orphan-row {
   display: flex;
@@ -400,21 +524,17 @@ function fmtTime(ms: number | null): string {
   font-weight: 500;
 }
 .tail {
+  flex: 1;
+  min-height: 0;
   margin: 0;
-  padding: 8px 10px;
-  min-height: 54px;
-  border-radius: var(--ck-radius-m);
+  padding: 9px 12px;
   background: #0e1116;
   color: #c9d1d9;
   font-size: 11px;
   line-height: 16px;
   white-space: pre-wrap;
   word-break: break-all;
-}
-.card-foot {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
+  overflow: hidden;
 }
 .history {
   border-radius: var(--ck-radius-l);

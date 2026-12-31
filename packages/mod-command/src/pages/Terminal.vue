@@ -341,21 +341,47 @@ function switchSession(id: number) {
   void router.push({ path: '/command/terminal', query: { runId: String(id) } })
 }
 
+/** 关闭单个会话：终止对应进程树并从标签栏移除；关的是当前会话时自动切到下一个活跃会话 */
+async function closeSession(id: number) {
+  const name = sessions.value.find((s) => s.runId === id)?.name ?? `#${id}`
+  try {
+    const stopped = await store.stopRun(id)
+    // 双保险：即便后端已无活跃进程，也要从本地运行态移除，标签立即消失
+    store.dropRun(id)
+    if (id === runId.value) {
+      const next = sessions.value.find((s) => s.runId !== id)
+      if (next) {
+        void router.replace({ path: '/command/terminal', query: { runId: String(next.runId) } })
+      }
+    }
+    toasts.value?.pushToast(
+      stopped
+        ? { tone: 'success', title: `已关闭会话「${name}」`, subtitle: '已杀死整个进程树（含子进程）' }
+        : { tone: 'info', title: `会话「${name}」已结束`, subtitle: '没有正在运行的进程需要终止' }
+    )
+  } catch (e) {
+    toasts.value?.pushToast({ tone: 'error', title: '关闭会话失败', subtitle: String(e) })
+  }
+}
+
 async function stopSession() {
   if (!runId.value) return
+  await closeSession(runId.value)
+}
+
+/** 一次性停止全部活跃会话（多个 claude 实例等） */
+async function stopAllSessions() {
+  const n = sessions.value.length
+  if (n === 0) return
   try {
-    const stopped = await store.stopRun(runId.value)
-    if (stopped) {
-      toasts.value?.pushToast({
-        tone: 'success',
-        title: '已终止运行',
-        subtitle: '已杀死整个进程树（含子进程）',
-      })
-    } else {
-      toasts.value?.pushToast({ tone: 'info', title: '会话已结束', subtitle: '没有正在运行的进程需要终止' })
-    }
+    const stopped = await store.stopAll()
+    toasts.value?.pushToast({
+      tone: 'success',
+      title: `已停止全部会话${stopped ? `（${stopped}/${n}）` : ''}`,
+      subtitle: '已杀死所有会话的进程树（含子进程）',
+    })
   } catch (e) {
-    toasts.value?.pushToast({ tone: 'error', title: '终止失败', subtitle: String(e) })
+    toasts.value?.pushToast({ tone: 'error', title: '停止全部失败', subtitle: String(e) })
   }
 }
 </script>
@@ -367,23 +393,44 @@ async function stopSession() {
         <button class="btn ghost" type="button" title="按窗口大小重新适配终端尺寸" @click="refit">
           重排
         </button>
-        <button class="btn danger" type="button" :disabled="!isActive" @click="stopSession">停止</button>
+        <button
+          v-if="sessions.length > 1"
+          class="btn ghost"
+          type="button"
+          title="停止全部活跃会话"
+          @click="stopAllSessions"
+        >
+          全部停止
+        </button>
+        <button class="btn danger" type="button" :disabled="!isActive" title="停止当前会话" @click="stopSession">
+          停止当前
+        </button>
       </template>
     </PageHeader>
 
-    <div v-if="sessions.length > 1" class="sessions">
-      <button
+    <div v-if="sessions.length > 0" class="sessions">
+      <div
         v-for="s in sessions"
         :key="s.runId"
         class="session-tab"
         :class="{ on: s.runId === runId }"
-        type="button"
+        role="button"
+        tabindex="0"
         @click="switchSession(s.runId)"
+        @keydown.enter.self="switchSession(s.runId)"
       >
         <span class="tab-dot" />
-        {{ s.name }}
+        <span class="tab-name">{{ s.name }}</span>
         <span class="tab-id mono">#{{ s.runId }}</span>
-      </button>
+        <button
+          class="tab-close"
+          type="button"
+          :title="`关闭会话 #${s.runId}（终止进程）`"
+          @click.stop="closeSession(s.runId)"
+        >
+          ×
+        </button>
+      </div>
     </div>
 
     <div class="term" data-theme="dark">
@@ -600,13 +647,37 @@ async function stopSession() {
   align-items: center;
   gap: 6px;
   height: 26px;
-  padding: 0 10px;
+  padding: 0 4px 0 10px;
   border: 1px solid var(--ck-line);
   border-radius: 999px;
   background: var(--ck-panel);
   color: var(--ck-on-surface-2);
   font-size: 11px;
   cursor: pointer;
+}
+.tab-name {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tab-close {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ck-on-surface-3);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.tab-close:hover {
+  background: var(--ck-danger);
+  color: #fff;
 }
 .session-tab.on {
   border-color: var(--ck-accent);
