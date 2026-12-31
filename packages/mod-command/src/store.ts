@@ -78,6 +78,8 @@ interface OutputPayload {
   runId: number
   stream: 'out' | 'err' | 'pty'
   line: string
+  /** PTY 未换行的当前行刷新：替换上一条输出而不是追加 */
+  replace?: boolean
 }
 
 export interface OutputLine {
@@ -85,6 +87,28 @@ export interface OutputLine {
   stream: 'out' | 'err' | 'pty'
   line: string
 }
+
+/** PTY 原始字节块（base64）：xterm 完整终端仿真用，保留 ANSI/光标控制序列 */
+export interface PtyRawPayload {
+  runId: number
+  seq: number
+  data: string
+}
+
+/** 进入终端页时的后端原始流快照（seq 用于与实时事件去重） */
+export interface PtyRawSnapshot {
+  runId: number
+  startSeq: number
+  endSeq: number
+  data: string
+}
+
+/**
+ * PTY 原始流的中转站（不放进 Pinia state：全屏 TUI 每秒几十块，放进响应式会拖垮性能）。
+ * rawPending 缓存尚未被终端页消费的块（重进页面/拉取快照期间到达的事件），避免丢块。
+ */
+const rawPending = new Map<number, PtyRawPayload[]>()
+const rawListeners = new Map<number, Set<(p: PtyRawPayload) => void>>()
 
 interface FinishedPayload extends RunPayload {
   exitCode: number | null
@@ -269,17 +293,51 @@ export const useCommandStore = defineStore('command', {
     async syncRunOutput(runId: number) {
       if (!runId) return
       try {
-        const r = await ipc<{ runId: number; lines: OutputLine[] }>('command', 'run_output', {
-          runId,
-        })
+        const r = await ipc<{ runId: number; mode?: string; lines: OutputLine[] }>(
+          'command',
+          'run_output',
+          { runId }
+        )
         const fetched = (r.lines ?? []).map((l) =>
           l.stream === 'pty' ? stripAnsi(l.line) : l.line
         )
         const cur = this.outputs[runId] ?? []
         // 事件流已经收到更新（或等长）就保留现状；否则用后端完整缓冲覆盖
         if (fetched.length >= cur.length) this.outputs[runId] = fetched
+        // 重进已结束的会话：runModes 里没有记录时从运行记录恢复，PTY 会话仍用 xterm 回放
+        if (!this.runModes[runId] && r.mode) this.runModes[runId] = r.mode
       } catch {
         // 补拉失败不打断终端页；事件流仍会继续更新
+      }
+    },
+
+    /** 订阅某次 PTY 运行的原始字节流（xterm 实时写入）；返回取消订阅函数 */
+    attachPtyRaw(runId: number, fn: (p: PtyRawPayload) => void): () => void {
+      let set = rawListeners.get(runId)
+      if (!set) {
+        set = new Set()
+        rawListeners.set(runId, set)
+      }
+      set.add(fn)
+      return () => {
+        set!.delete(fn)
+        if (set!.size === 0) rawListeners.delete(runId)
+      }
+    },
+
+    /** 取出并清空某次运行缓存的原始块（只保留 seq > afterSeq 的，按序返回） */
+    takePtyRawPending(runId: number, afterSeq: number): PtyRawPayload[] {
+      const arr = rawPending.get(runId) ?? []
+      rawPending.delete(runId)
+      return arr.filter((p) => p.seq > afterSeq).sort((a, b) => a.seq - b.seq)
+    },
+
+    /** 拉取后端保存的 PTY 原始输出快照（重进/切换会话时回放历史） */
+    async syncPtyRaw(runId: number): Promise<PtyRawSnapshot> {
+      try {
+        return await ipc<PtyRawSnapshot>('command', 'pty_raw', { runId })
+      } catch {
+        return { runId, startSeq: 0, endSeq: 0, data: '' }
       }
     },
 
@@ -385,8 +443,27 @@ export const useCommandStore = defineStore('command', {
       })
       await listenTopic<OutputPayload>('command.run.output', (p) => {
         const lines = (this.outputs[p.runId] ??= [])
-        lines.push(p.stream === 'pty' ? stripAnsi(p.line) : p.line)
+        const text = p.stream === 'pty' ? stripAnsi(p.line) : p.line
+        if (p.replace && lines.length) lines[lines.length - 1] = text
+        else lines.push(text)
         if (lines.length > 2000) lines.splice(0, lines.length - 2000)
+      })
+      await listenTopic<PtyRawPayload>('command.run.pty', (p) => {
+        // 缓存在中转站（终端页可能正在切会话/拉快照），只保留最近 800 块避免长时间占内存
+        const arr = rawPending.get(p.runId) ?? []
+        arr.push(p)
+        if (arr.length > 800) arr.splice(0, arr.length - 800)
+        rawPending.set(p.runId, arr)
+        const set = rawListeners.get(p.runId)
+        if (set) {
+          for (const fn of set) {
+            try {
+              fn(p)
+            } catch {
+              /* 单个订阅者异常不影响其他订阅者 */
+            }
+          }
+        }
       })
       await listenTopic<FinishedPayload>('command.run.finished', (p) => {
         this.dropRun(p.runId)

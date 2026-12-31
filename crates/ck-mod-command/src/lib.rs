@@ -22,7 +22,9 @@ struct PtyEntry {
     master: Box<dyn MasterPty + Send>,
     /// 杀进程专用句柄（wait 线程持有 child 本体，kill 走这里）
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
-    writer: Box<dyn Write + Send>,
+    /// 共享给 pty_input 与输出泵：ConPTY 会发 DSR（\x1b[6n）查询光标位置，
+    /// 必须在同一写端应答，否则 PowerShell 卡在启动阶段不出任何输出。
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     /// 根进程 pid：Windows 用 taskkill /T 杀整棵进程树，Unix 杀进程组
     pid: Option<u32>,
 }
@@ -178,6 +180,25 @@ impl OutputStore {
         }
         payload
     }
+    /// 覆盖该 run 的最后一行（PTY 未换行的提示符 / TUI 重绘：同一逻辑行内容不断刷新）
+    fn replace_last(&mut self, run_id: i64, stream: &str, line: String) -> serde_json::Value {
+        let payload = serde_json::json!({ "runId": run_id, "stream": stream, "line": line, "replace": true });
+        if !self.lines.contains_key(&run_id) {
+            self.order.push_back(run_id);
+            while self.order.len() > RUN_OUTPUT_RUNS {
+                if let Some(old) = self.order.pop_front() {
+                    self.lines.remove(&old);
+                }
+            }
+        }
+        let entry = self.lines.entry(run_id).or_default();
+        if let Some(last) = entry.last_mut() {
+            *last = payload.clone();
+        } else {
+            entry.push(payload.clone());
+        }
+        payload
+    }
     fn get(&self, run_id: i64) -> Vec<serde_json::Value> {
         self.lines.get(&run_id).cloned().unwrap_or_default()
     }
@@ -192,6 +213,81 @@ fn publish_output(
 ) {
     let payload = outputs.lock().unwrap().push(run_id, stream, line);
     bus.publish("command.run.output", &payload);
+}
+
+fn publish_replace(
+    bus: &EventBus,
+    outputs: &Mutex<OutputStore>,
+    run_id: i64,
+    stream: &str,
+    line: String,
+) {
+    let payload = outputs.lock().unwrap().replace_last(run_id, stream, line);
+    bus.publish("command.run.output", &payload);
+}
+
+/// PTY 原始字节流缓冲：终端页用 xterm 渲染需要完整保留 ANSI 颜色、光标定位、清屏等序列，
+/// 不能再走「逐行 strip_ansi」的文本通道。事件 `command.run.pty` 实时推，`pty_raw` 补拉历史。
+/// 每个 run 只保留最近 2MB（全屏 TUI 每秒可能输出几十 KB），按 chunk 记录递增 seq 供前端去重。
+const PTY_RAW_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+const PTY_RAW_RUNS: usize = 24;
+
+#[derive(Default)]
+struct PtyRawRun {
+    next_seq: u64,
+    chunks: VecDeque<(u64, Vec<u8>)>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct PtyRawStore {
+    runs: HashMap<i64, PtyRawRun>,
+    order: VecDeque<i64>,
+}
+
+impl PtyRawStore {
+    fn push(&mut self, run_id: i64, data: &[u8]) -> serde_json::Value {
+        if !self.runs.contains_key(&run_id) {
+            self.order.push_back(run_id);
+            while self.order.len() > PTY_RAW_RUNS {
+                if let Some(old) = self.order.pop_front() {
+                    self.runs.remove(&old);
+                }
+            }
+        }
+        let run = self.runs.entry(run_id).or_default();
+        run.next_seq += 1;
+        let seq = run.next_seq;
+        run.chunks.push_back((seq, data.to_vec()));
+        run.bytes += data.len();
+        while run.bytes > PTY_RAW_LIMIT_BYTES && run.chunks.len() > 1 {
+            if let Some((_, old)) = run.chunks.pop_front() {
+                run.bytes -= old.len();
+            }
+        }
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+        serde_json::json!({ "runId": run_id, "seq": seq, "data": b64 })
+    }
+
+    fn snapshot(&self, run_id: i64) -> serde_json::Value {
+        use base64::Engine as _;
+        let Some(run) = self.runs.get(&run_id) else {
+            return serde_json::json!({ "runId": run_id, "startSeq": 0, "endSeq": 0, "data": "" });
+        };
+        let mut all = Vec::with_capacity(run.bytes);
+        for (_, b) in &run.chunks {
+            all.extend_from_slice(b);
+        }
+        let start_seq = run.chunks.front().map(|(s, _)| *s).unwrap_or(0);
+        let data = base64::engine::general_purpose::STANDARD.encode(&all);
+        serde_json::json!({
+            "runId": run_id,
+            "startSeq": start_seq,
+            "endSeq": run.next_seq,
+            "data": data,
+        })
+    }
 }
 
 // ---------------- 数据模型 ----------------
@@ -482,6 +578,8 @@ struct CommandHandle {
     bus: Arc<EventBus>,
     runs: Arc<RunRegistry>,
     outputs: Arc<Mutex<OutputStore>>,
+    /// PTY 原始字节流（xterm 完整终端仿真用）
+    pty_raw: Arc<Mutex<PtyRawStore>>,
 }
 
 impl CommandHandle {
@@ -891,6 +989,23 @@ impl CommandHandle {
         })
     }
 
+    /// 查询一次运行记录的模式（pty / pipe）：重进已结束的会话时前端据此恢复 xterm 视图
+    fn run_mode_of(&self, run_id: i64) -> String {
+        self.db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COALESCE(mode, 'pipe') FROM cmd_runs WHERE id=?1",
+                    [run_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| KernelError::Db(e.to_string()))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "pipe".into())
+    }
+
     fn start_run(&self, item_id: i64) -> Result<i64, KernelError> {
         let started = now_millis();
         self.db.with_conn(|conn| {
@@ -958,6 +1073,20 @@ impl CommandHandle {
             for (k, v) in std::env::vars() {
                 cmd.env(k, v);
             }
+            // 告诉子进程这是一个支持 256 色/真彩色的 xterm 兼容终端：
+            // claude 这类 TUI（ink / node）据此决定是否启用颜色、光标控制和交互模式。
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+            cmd.env("TERM_PROGRAM", "ConsoleKit");
+            #[cfg(not(windows))]
+            {
+                if std::env::var_os("LANG").is_none() {
+                    cmd.env("LANG", "en_US.UTF-8");
+                }
+                if std::env::var_os("LC_ALL").is_none() {
+                    cmd.env("LC_ALL", "en_US.UTF-8");
+                }
+            }
             for (k, v) in &env_pairs {
                 cmd.env(k, v);
             }
@@ -971,10 +1100,12 @@ impl CommandHandle {
                 .map_err(|e| KernelError::Module(format!("pty reader: {e}")))?;
             let killer = child.clone_killer();
             let pid = child.process_id();
-            let writer = pair
-                .master
-                .take_writer()
-                .map_err(|e| KernelError::Module(format!("pty writer: {e}")))?;
+            let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
+                pair.master
+                    .take_writer()
+                    .map_err(|e| KernelError::Module(format!("pty writer: {e}")))?,
+            ));
+            let pump_writer = writer.clone();
 
             self.runs.insert_pty(
                 run_id as u64,
@@ -1008,14 +1139,68 @@ impl CommandHandle {
             );
 
             // 输出泵：PTY 字节流 → 逐行事件（同时写入缓冲，供补拉）
+            // 1) 必须应答 ConPTY 的 DSR（\x1b[6n）：否则 shell 在启动阶段一直等光标位置，表现为「没有任何输出」
+            // 2) 未换行的内容（交互提示符 / 全屏重绘）用 replace 事件实时刷新最后一行，不憋到进程退出
             let (bus2, out2, rid) = (self.bus.clone(), self.outputs.clone(), run_id);
-            std::thread::spawn(move || {
+            let raw2 = self.pty_raw.clone();
+            let (pump_done_tx, pump_done_rx) = std::sync::mpsc::channel::<()>();
+            let pump = std::thread::spawn(move || {
                 let mut buf: Vec<u8> = Vec::new();
                 let mut chunk = [0u8; 4096];
+                // 未完成的 DSR 前缀（最多 4 字节）：不能把已处理过的序列尾部留进来，否则会重复应答
+                let mut probe_pending: Vec<u8> = Vec::new();
+                let mut partial_open = false;
                 loop {
                     match reader.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
+                            // 1) 原始字节流：保留全部 ANSI/光标控制序列，给前端 xterm 完整终端仿真
+                            let payload = raw2.lock().unwrap().push(rid, &chunk[..n]);
+                            bus2.publish("command.run.pty", &payload);
+
+                            // 2) 跨块扫描 DSR：ConPTY 启动时会发 CSI 6n / CSI ?6n 并等待终端应答，
+                            //    否则 shell 卡在启动阶段不输出任何东西。只保留可能是「未完成前缀」的尾部。
+                            probe_pending.extend_from_slice(&chunk[..n]);
+                            let mut reply_cur = 0usize;
+                            let mut reply_priv = 0usize;
+                            let mut i = 0usize;
+                            while i < probe_pending.len() {
+                                if probe_pending[i] == 0x1b {
+                                    let rest = &probe_pending[i..];
+                                    if rest.starts_with(b"\x1b[6n") {
+                                        reply_cur += 1;
+                                        i += 4;
+                                        continue;
+                                    }
+                                    if rest.starts_with(b"\x1b[?6n") {
+                                        reply_priv += 1;
+                                        i += 5;
+                                        continue;
+                                    }
+                                    let is_prefix = matches!(
+                                        rest,
+                                        b"\x1b" | b"\x1b[" | b"\x1b[6" | b"\x1b[?" | b"\x1b[?6"
+                                    );
+                                    if is_prefix {
+                                        break;
+                                    }
+                                }
+                                i += 1;
+                            }
+                            probe_pending.drain(..i);
+                            if reply_cur > 0 || reply_priv > 0 {
+                                if let Ok(mut w) = pump_writer.lock() {
+                                    for _ in 0..reply_cur {
+                                        let _ = w.write_all(b"\x1b[1;1R");
+                                    }
+                                    for _ in 0..reply_priv {
+                                        let _ = w.write_all(b"\x1b[?1;1R");
+                                    }
+                                    let _ = w.flush();
+                                }
+                            }
+
+                            // 3) 逐行文本（运行中心 tail / 首页摘要仍然使用清洗后的行文本）
                             buf.extend_from_slice(&chunk[..n]);
                             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                                 let mut line: Vec<u8> = buf.drain(..=pos).collect();
@@ -1024,18 +1209,54 @@ impl CommandHandle {
                                     line.pop();
                                 }
                                 let text = strip_ansi(&String::from_utf8_lossy(&line));
-                                publish_output(&bus2, &out2, rid, "pty", text);
+                                if text.is_empty() && !line.is_empty() {
+                                    // 纯控制序列行（清屏/光标移动）不产生可见行
+                                    continue;
+                                }
+                                if partial_open {
+                                    publish_replace(&bus2, &out2, rid, "pty", text);
+                                    partial_open = false;
+                                } else {
+                                    publish_output(&bus2, &out2, rid, "pty", text);
+                                }
+                            }
+                            // 未换行的当前行：实时发布（replace 覆盖上一次的临时行）
+                            if !buf.is_empty() {
+                                let text = strip_ansi(&String::from_utf8_lossy(&buf));
+                                if !text.is_empty() {
+                                    if partial_open {
+                                        publish_replace(&bus2, &out2, rid, "pty", text);
+                                    } else {
+                                        publish_output(&bus2, &out2, rid, "pty", text);
+                                        partial_open = true;
+                                    }
+                                }
+                                // 长时间没有换行的全屏重绘流：防止 buf 无限增长拖垮内存
+                                if buf.len() > 64 * 1024 {
+                                    buf.clear();
+                                    partial_open = false;
+                                }
                             }
                         }
                     }
                 }
                 if !buf.is_empty() {
                     let text = strip_ansi(&String::from_utf8_lossy(&buf));
-                    publish_output(&bus2, &out2, rid, "pty", text);
+                    if !text.is_empty() {
+                        if partial_open {
+                            publish_replace(&bus2, &out2, rid, "pty", text);
+                        } else {
+                            publish_output(&bus2, &out2, rid, "pty", text);
+                        }
+                    }
                 }
+                let _ = pump_done_tx.send(());
             });
 
             let status = child.wait().map_err(|e| KernelError::Module(format!("pty wait: {e}")))?;
+            // 给输出泵一点时间把最后一行冲完；不无限等（ConPTY 偶发不关读端时不能卡住收尾）
+            let _ = pump_done_rx.recv_timeout(Duration::from_millis(800));
+            drop(pump);
             let code: Option<i64> = Some(i64::from(status.exit_code()));
             // 0xC0000142 = STATUS_DLL_INIT_FAILED：ConPTY 起不来 shell 时就是这个码。
             // 返回 Err 而不是就地收尾：run() 会拿同一个 runId 改用管道重跑，
@@ -1622,7 +1843,18 @@ impl DomainModule for CommandModule {
                         .and_then(|v| v.as_i64())
                         .ok_or_else(|| KernelError::Module("run_output: missing runId".into()))?;
                     let lines = m.outputs.lock().unwrap().get(run_id);
-                    Ok(serde_json::json!({ "runId": run_id, "lines": lines }))
+                    let mode = m.run_mode_of(run_id);
+                    Ok(serde_json::json!({ "runId": run_id, "mode": mode, "lines": lines }))
+                }
+            }),
+            wrap("pty_raw", {
+                let m = self.handle.clone();
+                move |args| {
+                    let run_id = args
+                        .get("runId")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| KernelError::Module("pty_raw: missing runId".into()))?;
+                    Ok(m.pty_raw.lock().unwrap().snapshot(run_id))
                 }
             }),
             wrap("pty_input", {
@@ -1636,10 +1868,11 @@ impl DomainModule for CommandModule {
                     let entry = m.runs.pty.lock().unwrap().get(&run_id).cloned();
                     match entry {
                         Some(e) => {
-                            {
-                                let mut guard = e.lock().unwrap();
-                                let _ = guard.writer.write_all(data.as_bytes());
-                                let _ = guard.writer.flush();
+                            if let Ok(guard) = e.lock() {
+                                if let Ok(mut w) = guard.writer.lock() {
+                                    let _ = w.write_all(data.as_bytes());
+                                    let _ = w.flush();
+                                }
                             }
                             Ok(serde_json::json!({ "written": true }))
                         }
@@ -1680,6 +1913,7 @@ impl CommandModule {
                 bus,
                 runs: Arc::new(RunRegistry::default()),
                 outputs: Arc::new(Mutex::new(OutputStore::default())),
+                pty_raw: Arc::new(Mutex::new(PtyRawStore::default())),
             },
         }
     }
@@ -1988,11 +2222,9 @@ mod tests {
         let r = registry.call(&db, DomainId::Command, "batch", serde_json::json!({ "ids": [x, y] }));
         assert!(r.is_err(), "cycle must be rejected");
     }
-    /// PTY 运行：输出必须进事件流，也要落缓冲供晚订阅/重进终端页补拉。
-    /// ⚠ ConPTY 在部分 Windows 环境（无真实控制台/受限会话）会挂起子进程，默认运行走管道模式；
-    /// 该用例保留为真机交互终端自检：cargo test -p ck-mod-command -- --ignored
+    /// PTY 运行：ConPTY 会先发 DSR（CSI 6 n）询问光标位置，不回它 PowerShell 一个字节都不输出。
+    /// 该用例锁定：应答 DSR 后能立刻看到输出；输出进事件流并落缓冲供晚订阅/重进补拉。
     #[test]
-    #[ignore]
     fn pty_run_streams_output_and_buffers_for_late_subscribers() {
         let (db, bus, registry) = setup();
         let (tx, rx) = mpsc::channel::<(String, serde_json::Value)>();
@@ -2000,12 +2232,16 @@ mod tests {
             let _ = tx.send((topic.to_string(), payload.clone()));
         }));
         let id = create(&registry, &db, "pty-echo", None);
+        #[cfg(windows)]
+        let body = "Write-Host -ForegroundColor Red 'PTY-HELLO'";
+        #[cfg(not(windows))]
+        let body = "printf '\\033[31mPTY-HELLO\\033[0m\\n'";
         registry
             .call(
                 &db,
                 DomainId::Command,
                 "upsert",
-                serde_json::json!({ "id": id, "name": "pty-echo", "body": "echo PTY-HELLO" }),
+                serde_json::json!({ "id": id, "name": "pty-echo", "body": body }),
             )
             .unwrap();
         let r = registry
@@ -2013,12 +2249,31 @@ mod tests {
             .unwrap();
         let run_id = r["runId"].as_i64().unwrap();
         let mut lines: Vec<String> = Vec::new();
+        let mut raw_live: Vec<u8> = Vec::new();
+        let mut saw_hello = false;
         let mut finished = false;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
             if let Ok((topic, payload)) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                if topic == "command.run.pty" && payload["runId"].as_i64() == Some(run_id) {
+                    use base64::Engine as _;
+                    if let Ok(b) = base64::engine::general_purpose::STANDARD
+                        .decode(payload["data"].as_str().unwrap_or(""))
+                    {
+                        raw_live.extend_from_slice(&b);
+                    }
+                }
                 if topic == "command.run.output" && payload["runId"].as_i64() == Some(run_id) {
-                    lines.push(payload["line"].as_str().unwrap_or("").to_string());
+                    let text = payload["line"].as_str().unwrap_or("").to_string();
+                    if payload["replace"].as_bool() == Some(true) && !lines.is_empty() {
+                        *lines.last_mut().unwrap() = text;
+                    } else {
+                        lines.push(text);
+                    }
+                    if lines.iter().any(|l| l.contains("PTY-HELLO")) {
+                        saw_hello = true;
+                        break;
+                    }
                 }
                 if topic == "command.run.finished" && payload["runId"].as_i64() == Some(run_id) {
                     finished = true;
@@ -2026,15 +2281,32 @@ mod tests {
                 }
             }
         }
-        assert!(finished, "pty run did not finish");
+        assert!(saw_hello, "pty output missing: {lines:?}");
         assert!(
-            lines.iter().any(|l| l.contains("PTY-HELLO")),
-            "pty output missing: {lines:?}"
+            String::from_utf8_lossy(&raw_live).contains("PTY-HELLO"),
+            "实时 command.run.pty 事件缺少输出：{:?}",
+            String::from_utf8_lossy(&raw_live)
         );
-        // 晚订阅也能通过 run_output 补拉已产生的输出
+        // 交互会话默认 -NoExit 常驻：验证完主动 stop 收尾
+        if !finished {
+            let _ = registry.call(&db, DomainId::Command, "stop", serde_json::json!({ "runId": run_id }));
+            let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while std::time::Instant::now() < deadline2 {
+                if let Ok((topic, payload)) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    if topic == "command.run.finished" && payload["runId"].as_i64() == Some(run_id) {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(finished, "pty run did not finish after stop");
+
+        // 晚订阅也能通过 run_output 补拉已产生的输出，并带出该次运行的模式
         let buffered = registry
             .call(&db, DomainId::Command, "run_output", serde_json::json!({ "runId": run_id }))
             .unwrap();
+        assert_eq!(buffered["mode"], "pty", "重进会话时前端要靠 mode 恢复 xterm 视图");
         let got: Vec<String> = buffered["lines"]
             .as_array()
             .unwrap()
@@ -2042,6 +2314,85 @@ mod tests {
             .map(|l| l["line"].as_str().unwrap_or("").to_string())
             .collect();
         assert!(got.iter().any(|l| l.contains("PTY-HELLO")), "buffered output missing: {got:?}");
+
+        // xterm 完整终端仿真依赖的原始字节流：pty_raw 快照必须保留 ANSI 彩色序列与未换行内容
+        let raw = registry
+            .call(&db, DomainId::Command, "pty_raw", serde_json::json!({ "runId": run_id }))
+            .unwrap();
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw["data"].as_str().unwrap_or(""))
+            .unwrap_or_default();
+        let raw_text = String::from_utf8_lossy(&bytes);
+        assert!(raw_text.contains("PTY-HELLO"), "pty_raw snapshot missing output: {raw_text:?}");
+        assert!(
+            raw_text.contains("\u{1b}["),
+            "pty_raw 应保留 ANSI 控制序列（颜色/光标），不能被 strip：{raw_text:?}"
+        );
+        let end_seq = raw["endSeq"].as_u64().unwrap_or(0);
+        assert!(end_seq > 0, "pty_raw snapshot seq 应从 1 递增：{}", raw);
+    }
+
+    /// PTY 交互：启动后的会话能接收输入，输入命令产生的输出要实时回到事件流
+    /// （Windows ConPTY 专项：-NoExit 交互会话常驻，脚本语法也按 PowerShell 写）
+    #[test]
+    #[cfg(windows)]
+    fn pty_input_reaches_shell_and_output_returns() {
+        let (db, bus, registry) = setup();
+        let (tx, rx) = mpsc::channel::<(String, serde_json::Value)>();
+        bus.subscribe_all(Box::new(move |topic, payload| {
+            let _ = tx.send((topic.to_string(), payload.clone()));
+        }));
+        let id = create(&registry, &db, "pty-input", None);
+        registry
+            .call(
+                &db,
+                DomainId::Command,
+                "upsert",
+                serde_json::json!({ "id": id, "name": "pty-input", "body": "Write-Output PTY-READY" }),
+            )
+            .unwrap();
+        let r = registry
+            .call(&db, DomainId::Command, "run", serde_json::json!({ "id": id, "pty": true }))
+            .unwrap();
+        let run_id = r["runId"].as_i64().unwrap();
+        let mut seen: Vec<String> = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if let Ok((topic, payload)) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                if topic == "command.run.output" && payload["runId"].as_i64() == Some(run_id) {
+                    seen.push(payload["line"].as_str().unwrap_or("").to_string());
+                    if seen.iter().any(|l| l.contains("PTY-READY")) {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().any(|l| l.contains("PTY-READY")), "pty shell not ready: {seen:?}");
+        let w = registry
+            .call(
+                &db,
+                DomainId::Command,
+                "pty_input",
+                serde_json::json!({ "runId": run_id, "data": "Write-Output FROM-INPUT\r" }),
+            )
+            .unwrap();
+        assert_eq!(w["written"], true, "pty_input not written: {w}");
+        let mut got = false;
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline2 {
+            if let Ok((topic, payload)) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                if topic == "command.run.output"
+                    && payload["runId"].as_i64() == Some(run_id)
+                    && payload["line"].as_str().unwrap_or("").contains("FROM-INPUT")
+                {
+                    got = true;
+                    break;
+                }
+            }
+        }
+        let _ = registry.call(&db, DomainId::Command, "stop", serde_json::json!({ "runId": run_id }));
+        assert!(got, "pty input produced no output");
     }
 
     /// 同一条命令允许并发多实例（如多个 claude）；停止只杀对应实例，全部停止互不影响
