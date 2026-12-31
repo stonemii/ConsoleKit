@@ -348,9 +348,14 @@ fn shell_open_url(url: String) -> Result<(), String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("只允许 http/https 链接".into());
     }
-    if cfg!(target_os = "macos") {
+    // 各平台分支用 #[cfg] 区分而不是 cfg!()：Windows 的 std::os::windows / windows crate
+    // 在 macOS 上不存在，写在运行期 if 里仍会被编译，会让 macOS 构建失败。
+    #[cfg(target_os = "macos")]
+    {
         std::process::Command::new("open").arg(&url).spawn().map_err(|e| e.to_string())?;
-    } else if cfg!(windows) {
+    }
+    #[cfg(windows)]
+    {
         // 走 ShellExecuteW 直接交给默认浏览器：不经过命令解释器，避免先闪出一个
         // 命令行窗口（书签 / 剪藏点击链接弹命令窗口的根因），也少一次进程启动。
         use std::ffi::OsStr;
@@ -376,7 +381,9 @@ fn shell_open_url(url: String) -> Result<(), String> {
         if (res.0 as usize) <= 32 {
             return Err(format!("打开链接失败（ShellExecuteW {}）", res.0 as usize));
         }
-    } else {
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
         std::process::Command::new("xdg-open").arg(&url).spawn().map_err(|e| e.to_string())?;
     }
     Ok(())
