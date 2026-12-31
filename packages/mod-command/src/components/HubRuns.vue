@@ -42,11 +42,12 @@ const failedRuns = computed(() =>
         v-for="r in runningRows"
         :key="r.runId"
         class="run-row"
-        @click="router.push('/command/runs')"
+        @click="router.push({ path: '/command/terminal', query: { runId: String(r.runId) } })"
       >
         <span class="dot running" />
         <span class="run-name">{{ r.name }}</span>
-        <button class="mini danger" type="button" @click.stop="store.stop(r.itemId)">停止</button>
+        <span v-if="store.runIdsOf(r.itemId).length > 1" class="run-count mono">×{{ store.runIdsOf(r.itemId).length }}</span>
+        <button class="mini danger" type="button" @click.stop="store.stopRun(r.runId)">停止</button>
       </div>
     </div>
     <div class="col">
@@ -136,5 +137,9 @@ const failedRuns = computed(() =>
 .run-code {
   font-size: 11px;
   color: var(--ck-danger, #d9534f);
+}
+.run-count {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
 }
 </style>

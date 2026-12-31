@@ -16,7 +16,18 @@ export interface CommandRow {
   shell: string | null
   /** 系统终端用哪个程序：'' 默认 / wt / cmd */
   terminal: string | null
+  /** 运行模式：'pipe' 管道只读 / 'pty' 交互式伪终端（可输入） */
+  runMode?: string | null
   envProfileId: number | null
+}
+
+export interface OrphanRun {
+  id: number
+  itemId: number
+  name: string
+  startedAt: number | null
+  pid: number | null
+  mode: string
 }
 
 export interface CmdCategory {
@@ -100,8 +111,10 @@ export const useCommandStore = defineStore('command', {
     outputs: {} as Record<number, string[]>,
     /** runId → 'pty' | 'pipe'：终端页据此决定是否显示输入行 */
     runModes: {} as Record<number, string>,
-    /** itemId → 运行中 runId */
-    running: {} as Record<number, number>,
+    /** itemId → 运行中 runId 列表（同一命令可并发多个实例） */
+    running: {} as Record<number, number[]>,
+    /** 上次退出遗留、尚未收尾的运行（可按 pid 手动停止） */
+    orphans: [] as OrphanRun[],
     /** 批量执行选择集 + 链进度（C-01 底部操作条） */
     batch: {
       selected: [] as number[],
@@ -112,10 +125,14 @@ export const useCommandStore = defineStore('command', {
 
   getters: {
     runningList(state): Array<{ itemId: number; runId: number }> {
-      return Object.entries(state.running).map(([itemId, runId]) => ({
-        itemId: Number(itemId),
-        runId,
-      }))
+      const out: Array<{ itemId: number; runId: number }> = []
+      for (const [itemId, ids] of Object.entries(state.running)) {
+        for (const runId of ids ?? []) out.push({ itemId: Number(itemId), runId })
+      }
+      return out
+    },
+    runIdsOf(state) {
+      return (itemId: number): number[] => state.running[itemId] ?? []
     },
     todayFailures(state): number {
       const today = new Date().setHours(0, 0, 0, 0)
@@ -136,7 +153,7 @@ export const useCommandStore = defineStore('command', {
         state.runs.find((r) => r.itemId === itemId)
     },
     isRunning(state) {
-      return (itemId: number): boolean => itemId in state.running
+      return (itemId: number): boolean => (state.running[itemId]?.length ?? 0) > 0
     },
   },
 
@@ -178,6 +195,7 @@ export const useCommandStore = defineStore('command', {
       dependsOn?: number
       shell?: string
       terminal?: string
+      runMode?: string
       envProfileId?: number
     }) {
       await ipc('command', 'upsert', payload as unknown as Record<string, unknown>)
@@ -228,23 +246,22 @@ export const useCommandStore = defineStore('command', {
       await this.load()
     },
 
-    async run(item: CommandRow, params?: Record<string, string>, pty = false) {
-      const existing = this.running[item.id]
-      if (existing != null) {
-        throw new Error(`命令「${item.name}」已在运行中（#${existing}）`)
-      }
+    async run(item: CommandRow, params?: Record<string, string>, pty?: boolean) {
+      // 允许同一命令并发多实例（如多个 claude 会话）；模式未指定时跟随命令配置
+      const usePty = pty ?? item.runMode === 'pty'
       // 先确保输出事件订阅完成，再启动进程：否则首几行输出会在订阅前发掉
       await this.ensureEvents()
       const r = await ipc<{ runId: number }>('command', 'run', {
         id: item.id,
         params: params ?? {},
-        pty,
+        pty: usePty,
       })
-      this.running[item.id] = r.runId
+      const list = (this.running[item.id] ??= [])
+      if (!list.includes(r.runId)) list.push(r.runId)
       // ??= 不能写成 = []：进程可能在 ipc 往返期间就吐了几行，
       // 直接覆盖会把先到的输出抹掉（表现就是「运行了但没有任何输出」）。
       this.outputs[r.runId] ??= []
-      this.runModes[r.runId] = pty ? 'pty' : 'pipe'
+      this.runModes[r.runId] = usePty ? 'pty' : 'pipe'
       return r.runId
     },
 
@@ -280,13 +297,59 @@ export const useCommandStore = defineStore('command', {
 
     async stopRun(runId: number): Promise<boolean> {
       const r = await ipc<{ stopped: boolean }>('command', 'stop', { runId })
+      if (r.stopped) this.dropRun(runId)
       return !!r.stopped
     },
 
+    /** 从本地运行态移除某个实例（后端 finished 事件与主动 stop 双保险） */
+    dropRun(runId: number) {
+      for (const [k, ids] of Object.entries(this.running)) {
+        const i = ids.indexOf(runId)
+        if (i >= 0) {
+          ids.splice(i, 1)
+          if (ids.length === 0) delete this.running[Number(k)]
+        }
+      }
+    },
+
+    /** 停止该命令的全部运行实例（列表行 ■ 按钮） */
     async stop(itemId: number): Promise<boolean> {
-      const runId = this.running[itemId]
-      if (runId == null) return false
-      return await this.stopRun(runId)
+      const ids = [...(this.running[itemId] ?? [])]
+      if (ids.length === 0) return false
+      let any = false
+      for (const id of ids) {
+        try {
+          if (await this.stopRun(id)) any = true
+        } catch {
+          // 单个实例已退出不影响继续停其余实例
+        }
+      }
+      return any
+    },
+
+    /** 停止所有正在运行的本会话实例（退出确认 / 运行中心清空） */
+    async stopAll(): Promise<number> {
+      const r = await ipc<{ stopped: number }>('command', 'stop_all', {})
+      this.running = {}
+      return r.stopped ?? 0
+    },
+
+    /** 拉取上次退出遗留的运行记录 */
+    async loadOrphans() {
+      try {
+        const r = await ipc<{ items: OrphanRun[] }>('command', 'orphan_runs', {})
+        this.orphans = r.items ?? []
+      } catch {
+        this.orphans = []
+      }
+      return this.orphans
+    },
+
+    /** 手动停止一条遗留运行（按持久化 pid 杀进程树） */
+    async stopOrphan(runId: number): Promise<boolean> {
+      const r = await ipc<{ stopped: boolean }>('command', 'stop_orphan', { runId })
+      this.orphans = this.orphans.filter((o) => o.id !== runId)
+      return !!r.stopped
     },
 
     async ptyInput(runId: number, data: string) {
@@ -315,7 +378,8 @@ export const useCommandStore = defineStore('command', {
 
     async subscribeEvents() {
       await listenTopic<RunPayload>('command.run.started', (p) => {
-        this.running[p.itemId] = p.runId
+        const list = (this.running[p.itemId] ??= [])
+        if (!list.includes(p.runId)) list.push(p.runId)
         this.outputs[p.runId] = this.outputs[p.runId] ?? []
         if (p.mode) this.runModes[p.runId] = p.mode
       })
@@ -325,7 +389,7 @@ export const useCommandStore = defineStore('command', {
         if (lines.length > 2000) lines.splice(0, lines.length - 2000)
       })
       await listenTopic<FinishedPayload>('command.run.finished', (p) => {
-        delete this.running[p.itemId]
+        this.dropRun(p.runId)
         const lines = (this.outputs[p.runId] ??= [])
         lines.push(p.exitCode === 0 ? '[退出 0]' : `[退出 ${p.exitCode}]`)
         void this.load()

@@ -351,11 +351,31 @@ fn shell_open_url(url: String) -> Result<(), String> {
     if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(&url).spawn().map_err(|e| e.to_string())?;
     } else if cfg!(windows) {
-        // start 的第一个引号参数是窗口标题，必须给空串
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        // 走 ShellExecuteW 直接交给默认浏览器：不经过命令解释器，避免先闪出一个
+        // 命令行窗口（书签 / 剪藏点击链接弹命令窗口的根因），也少一次进程启动。
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        fn to_wide(s: &str) -> Vec<u16> {
+            OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        }
+        let op = to_wide("open");
+        let file = to_wide(&url);
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR::from_raw(op.as_ptr()),
+                PCWSTR::from_raw(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as usize) <= 32 {
+            return Err(format!("打开链接失败（ShellExecuteW {}）", res.0 as usize));
+        }
     } else {
         std::process::Command::new("xdg-open").arg(&url).spawn().map_err(|e| e.to_string())?;
     }
@@ -664,6 +684,7 @@ async fn shell_capture_start(app: tauri::AppHandle) -> Result<serde_json::Value,
     }
     let geometry = prepared.get("geometry").cloned().unwrap_or(serde_json::json!({}));
     let windows = prepared.get("windows").cloned().unwrap_or(serde_json::json!([]));
+    let timings = prepared.get("timings").cloned().unwrap_or(serde_json::json!({}));
 
     let label = format!("shot_overlay_{:x}", std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -688,9 +709,10 @@ async fn shell_capture_start(app: tauri::AppHandle) -> Result<serde_json::Value,
         return Err(e);
     }
     shot_log(&format!(
-        "capture_start: overlay created label={label} in {}ms (grab {}ms)",
+        "capture_start: overlay created label={label} in {}ms (grab_total {}ms, timings {})",
         t0.elapsed().as_millis(),
-        t_grab
+        t_grab,
+        timings
     ));
     Ok(serde_json::json!({ "sessionId": session_id, "label": label }))
 }

@@ -70,12 +70,13 @@ function tileColor(name: string): string {
   letter-spacing: 0.2px;
 }
 .tiles {
-  /* 按卡片可用宽度自适应列数并撑满整行：图标少时单格最大 168px 并居中，
-     不会在右侧留下大片空白；图标多时自动换行 */
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
+  /* 等宽网格：所有行共用同一组列宽，第二行只有 1 个图标时也不会被拉伸/居中，
+     左对齐且与第一行大小完全一致；auto-fill + 1fr 按卡片宽度自适应列数 */
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
   gap: 10px;
+  align-content: start;
+  justify-items: stretch;
   /* 最多显示 3 行，超出在卡片内部滚动（96px 行高 + 2 个 10px 间距） */
   max-height: calc(96px * 3 + 10px * 2);
   overflow-y: auto;
@@ -94,7 +95,7 @@ function tileColor(name: string): string {
   background: transparent;
 }
 .tile {
-  flex: 1 1 104px;
+  width: 100%;
   min-width: 0;
   max-width: 168px;
   height: 96px;

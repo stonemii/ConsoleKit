@@ -1,6 +1,6 @@
 [package]
 name = "ck-mod-screenshot"
-version = "0.4.24"
+version = "0.4.25"
 edition = "2021"
 
 [dependencies]
@@ -13,6 +13,8 @@ base64 = "0.22"
 chrono = "0.4"
 # 跨平台屏幕捕获（Windows GDI/DXGI · macOS ScreenCaptureKit · Linux X11/Wayland）
 xcap = "0.10.1"
+# 冻结帧临时文件用 JPEG 编码（覆盖层显示用，不落库）；与 xcap 依赖同一 image 版本
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 # Windows：启用 WGC（Windows Graphics Capture）抓取 DWM 合成结果，
 # 否则 xcap 走 GDI BitBlt 且不带 CAPTUREBLT，资源管理器等分层/亚克力窗口会被抓成透明。

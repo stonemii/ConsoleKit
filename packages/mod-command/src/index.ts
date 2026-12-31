@@ -33,6 +33,9 @@ const routes: DomainRoute[] = [
   { name: 'command-terminal', path: 'terminal', component: TerminalPage },
 ]
 
+/** installStore 时缓存的 store：退出守卫在壳的窗口事件里调用 */
+let boundStore: ReturnType<typeof useCommandStore> | null = null
+
 export const commandModule: DomainModule = {
   id: 'command',
   title: '命令',
@@ -62,8 +65,33 @@ export const commandModule: DomainModule = {
   installStore({ pinia }) {
     // 提前实例化切片并预热数据（palette 缓存随之同步）
     const store = useCommandStore(pinia)
+    boundStore = store
     void store.load().then(() => syncPaletteCache(store.items))
   },
+
+  quitGuard: () => ({
+    prompt: () => {
+      const n = boundStore?.runningList.length ?? 0
+      if (!n) return null
+      const names = [
+        ...new Set(
+          (boundStore?.runningList ?? []).map(
+            (r) => boundStore?.items.find((it) => it.id === r.itemId)?.name ?? `#${r.itemId}`
+          )
+        ),
+      ]
+      return {
+        title: `有 ${n} 个命令正在运行`,
+        message:
+          '退出 ConsoleKit 时可以同时停止它们；若选择仅退出，下次打开仍可在「运行中心」手动停止遗留进程。',
+        detail: `运行中：${names.slice(0, 4).join('、')}${names.length > 4 ? ` 等 ${names.length} 条` : ''}`,
+        stopLabel: '停止并退出',
+      }
+    },
+    stopAll: async () => {
+      await boundStore?.stopAll()
+    },
+  }),
 
   async stats(): Promise<DomainStats> {
     try {

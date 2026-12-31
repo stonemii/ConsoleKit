@@ -271,6 +271,23 @@ impl ScreenshotModule {
     /// Fast 压缩 + Adaptive 过滤 + 直接写 raw 像素：既不 clone 整张图，又把冻结帧体积
     /// 控制在合理范围（NoFilter 会让真实桌面截图体积暴涨数倍，WebView2 解码/上传 GPU
     /// 纹理变慢，覆盖层交互明显卡顿）。
+    /// 冻结帧临时文件用 JPEG（只给覆盖层显示，不落库）：4K 下编码/写盘/解码都比 PNG 快一个量级
+    fn encode_jpeg(img: &RgbaImage) -> Result<Vec<u8>, KernelError> {
+        use image::codecs::jpeg::JpegEncoder;
+        use image::{DynamicImage, ExtendedColorType};
+        let mut buf = Vec::new();
+        let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        let mut enc = JpegEncoder::new_with_quality(&mut buf, 90);
+        enc.encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| KernelError::Module(format!("JPEG 编码失败: {e}")))?;
+        Ok(buf)
+    }
+
     fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, KernelError> {
         use xcap::image::codecs::png::{CompressionType, FilterType, PngEncoder};
         use xcap::image::{ImageEncoder, ExtendedColorType};
@@ -704,15 +721,30 @@ impl ScreenshotModule {
         if !session_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             return Err(KernelError::Module("非法的 sessionId".into()));
         }
+        let t_grab = std::time::Instant::now();
         let pf = self.capture_frame(want_display)?;
-        let png = Self::encode_png(&pf.img)?;
-        let image_path = std::path::Path::new(out_dir).join(format!("{session_id}.png"));
-        std::fs::write(&image_path, &png)
+        let grab_ms = t_grab.elapsed().as_millis();
+        let t_enc = std::time::Instant::now();
+        let encoded = Self::encode_jpeg(&pf.img)?;
+        let encode_ms = t_enc.elapsed().as_millis();
+        let t_write = std::time::Instant::now();
+        let image_path = std::path::Path::new(out_dir).join(format!("{session_id}.jpg"));
+        std::fs::write(&image_path, &encoded)
             .map_err(|e| KernelError::Module(format!("写入冻结帧失败: {e}")))?;
+        let write_ms = t_write.elapsed().as_millis();
         let res = Self::frame_json(&pf, session_id, Some((
             "imagePath",
             Value::String(image_path.to_string_lossy().to_string()),
         )));
+        let mut res = res;
+        res["timings"] = json!({
+            "grabMs": grab_ms,
+            "encodeMs": encode_ms,
+            "writeMs": write_ms,
+            "bytes": encoded.len(),
+            "width": pf.w,
+            "height": pf.h,
+        });
         self.store_session(session_id, pf.img);
         Ok(res)
     }

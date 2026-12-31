@@ -53,25 +53,11 @@ onUnmounted(() => {
 const folders = computed(() => store.folders)
 const items = computed(() => store.items)
 
-/** 永久根下所有后代文件夹 id（选父级时过滤用） */
-function descendantIds(id: string): string[] {
-  const out: string[] = []
-  const walk = (pid: string) => {
-    for (const f of folders.value) {
-      if (f.parentId === pid) {
-        out.push(f.id)
-        walk(f.id)
-      }
-    }
-  }
-  walk(id)
-  return out
-}
-
 const scoped = computed(() => {
   if (activeFolder.value === 'all') return items.value
-  const ids = new Set<string>([activeFolder.value, ...descendantIds(activeFolder.value)])
-  return items.value.filter((i) => ids.has(i.parentId))
+  // 只显示「直接属于」当前目录的书签：以前把后代目录的书签也并进来，
+  // 选父目录时子目录的书签会混在一起，看不出层级；子目录书签可在对应子目录查看
+  return items.value.filter((i) => i.parentId === activeFolder.value)
 })
 
 const visible = computed(() => {

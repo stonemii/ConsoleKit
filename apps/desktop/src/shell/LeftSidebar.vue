@@ -21,6 +21,34 @@ const router = useRouter()
 const settings = useSettingsStore()
 
 const open = ref(false)
+/** 抽屉宽度：拖动右缘调整并记住偏好 */
+const drawerWidth = ref(236)
+const LS_DRAWER_W = 'ck:shell:sidebarWidth'
+try {
+  const w = Number(localStorage.getItem(LS_DRAWER_W) ?? 0)
+  if (w >= 200 && w <= 480) drawerWidth.value = w
+} catch {
+  /* ignore */
+}
+function startDrawerResize(e: PointerEvent) {
+  e.preventDefault()
+  const startX = e.clientX
+  const startW = drawerWidth.value
+  const move = (ev: PointerEvent) => {
+    drawerWidth.value = Math.min(480, Math.max(200, startW + ev.clientX - startX))
+  }
+  const up = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    try {
+      localStorage.setItem(LS_DRAWER_W, String(drawerWidth.value))
+    } catch {
+      /* ignore */
+    }
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
 const moduleIds = registry.ids() as string[]
 
 const activeModule = computed(() => {
@@ -75,7 +103,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
     <div v-if="open" class="ls-scrim" aria-hidden="true" @click="open = false" />
 
     <transition name="ls-drawer">
-      <aside v-if="open" class="ls-drawer" aria-label="侧边栏">
+      <aside v-if="open" class="ls-drawer" :style="{ width: drawerWidth + 'px' }" aria-label="侧边栏">
         <button
           class="ls-collapse"
           type="button"
@@ -87,6 +115,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
             <path d="M9.8 3.8 5.6 8l4.2 4.2" />
           </svg>
         </button>
+
+        <div class="ls-resizer" title="拖动调整侧边栏宽度" @pointerdown="startDrawerResize" />
 
         <div class="ls-body">
           <!-- 模块 / 设置：复用模块身份组件 -->
@@ -190,6 +220,18 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   color: #f4f7ff;
+}
+.ls-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 4;
+}
+.ls-resizer:hover {
+  background: color-mix(in srgb, var(--m-accent, #a5c8ff) 45%, transparent);
 }
 .ls-collapse {
   position: absolute;

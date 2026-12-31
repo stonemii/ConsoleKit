@@ -24,6 +24,8 @@ export interface ClipRow {
   readCount: number
   /** 本地改过标签的时间（0 = 未改）；回写云端后清零 */
   editedAt: number
+  /** 本地审阅备注（ConsoleKit 里添加的说明，不随远端覆盖） */
+  note?: string
 }
 
 export interface TagRow {
@@ -205,6 +207,14 @@ export const useClippingsStore = defineStore('clippings', {
         { id }
       )
       await this.load()
+      return res
+    },
+
+    /** 保存本地审阅备注（不影响远端） */
+    async setNote(id: string, note: string) {
+      const res = await ipc<{ id: string; note: string }>('clippings', 'clip_note', { id, note })
+      const it = this.items.find((x) => x.id === id)
+      if (it) it.note = res.note
       return res
     },
 

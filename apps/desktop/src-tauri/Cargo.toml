@@ -1,6 +1,6 @@
 [package]
 name = "consolekit"
-version = "0.4.24"
+version = "0.4.25"
 edition = "2021"
 description = "ConsoleKit desktop shell"
 
@@ -36,6 +36,8 @@ objc2 = "0.6"
 winreg = "0.56"
 # 覆盖层强制前台激活（绕过 Windows 前台锁，确保 WebView2 渲染与键盘焦点）
 raw-window-handle = "0.6"
+# ShellExecuteW 打开外链（不经过 cmd，避免弹出黑窗）
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Shell"] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_System_LibraryLoader",

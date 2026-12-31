@@ -7,12 +7,11 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PageHeader, ConfirmDialog, ToastStack } from '@ck/ui'
 import { useCommandStore } from '../store'
-import type { CommandRow } from '../store'
 
 const router = useRouter()
 const route = useRoute()
 const store = useCommandStore()
-const confirmStop = ref<CommandRow | null>(null)
+const confirmStop = ref<{ runId: number; name: string; mode: string } | null>(null)
 const toasts = ref<InstanceType<typeof ToastStack> | null>(null)
 
 /**
@@ -43,6 +42,7 @@ function switchTab(t: RunTab) {
 onMounted(async () => {
   await store.init()
   for (const r of store.runningList) void store.syncRunOutput(r.runId)
+  await store.loadOrphans()
 })
 
 const runningCards = computed(() =>
@@ -50,6 +50,7 @@ const runningCards = computed(() =>
     item: store.items.find((it) => it.id === itemId),
     itemId,
     runId,
+    mode: store.runModes[runId] ?? 'pipe',
     lines: (store.outputs[runId] ?? []).slice(-3),
   })).filter((c) => c.item)
 )
@@ -69,14 +70,23 @@ async function confirmStopYes() {
   confirmStop.value = null
   if (!it) return
   try {
-    const ok = await store.stop(it.id)
+    const ok = await store.stopRun(it.runId)
     toasts.value?.pushToast(
       ok
         ? { tone: 'success', title: `已终止「${it.name}」`, subtitle: '已杀死整个进程树（含子进程）' }
-        : { tone: 'info', title: '该命令已不在运行' }
+        : { tone: 'info', title: '该会话已结束' }
     )
   } catch (e) {
     toasts.value?.pushToast({ tone: 'error', title: '终止失败', subtitle: String(e) })
+  }
+}
+
+async function stopOrphanRun(runId: number, name: string) {
+  try {
+    await store.stopOrphan(runId)
+    toasts.value?.pushToast({ tone: 'success', title: `已停止遗留进程「${name}」` })
+  } catch (e) {
+    toasts.value?.pushToast({ tone: 'error', title: '停止失败', subtitle: String(e) })
   }
 }
 
@@ -128,16 +138,43 @@ function fmtTime(ms: number | null): string {
         <span class="count">{{ store.runningList.length }}</span>
       </div>
       <div v-if="runningCards.length === 0" class="empty">当前没有任务在跑。去命令库启动一条。</div>
-      <div v-for="card in runningCards" :key="card.runId" class="run-card">
+      <div v-for="card in runningCards" :key="card.runId" class="run-card" @click="router.push({ path: '/command/terminal', query: { runId: String(card.runId) } })">
         <div class="card-head">
           <span class="dot" />
           <span class="name">{{ card.item!.name }}</span>
+          <span class="card-id mono">#{{ card.runId }} · {{ card.mode === 'pty' ? '交互' : '管道' }}</span>
         </div>
         <pre class="tail mono">{{ card.lines.join('\n') || '（等待输出…）' }}</pre>
         <div class="card-foot">
-          <button class="btn ghost" type="button" @click="router.push('/command')">查看</button>
-          <button class="btn danger" type="button" @click="confirmStop = card.item!">停止</button>
+          <button
+            class="btn ghost"
+            type="button"
+            @click.stop="router.push({ path: '/command/terminal', query: { runId: String(card.runId) } })"
+          >
+            进入会话
+          </button>
+          <button
+            class="btn danger"
+            type="button"
+            @click.stop="confirmStop = { runId: card.runId, name: card.item!.name, mode: card.mode }"
+          >
+            停止
+          </button>
         </div>
+      </div>
+    </section>
+
+    <!-- 上次退出遗留的运行：进程可能仍在跑，可按 pid 手动停止 -->
+    <section v-if="activeTab === 'running' && store.orphans.length > 0" class="section">
+      <div class="section-head">
+        <h3>上次退出遗留</h3>
+        <span class="count">{{ store.orphans.length }}</span>
+      </div>
+      <div v-for="o in store.orphans" :key="o.id" class="orphan-row">
+        <span class="dot warn" />
+        <span class="h-name">{{ o.name }}</span>
+        <span class="orphan-meta mono">#{{ o.id }} · pid {{ o.pid }} · {{ o.mode === 'pty' ? '交互' : '管道' }}</span>
+        <button class="mini danger" type="button" @click="stopOrphanRun(o.id, o.name)">停止进程</button>
       </div>
     </section>
 
@@ -190,7 +227,7 @@ function fmtTime(ms: number | null): string {
       :open="confirmStop !== null"
       :title="`停止 ${confirmStop?.name ?? ''}？`"
       :description="`这会终止「${confirmStop?.name ?? ''}」及其全部子进程。已写入磁盘的文件不会回滚。`"
-      :detail="[`任务：${confirmStop?.name ?? ''}`, '方式：终止进程树（pipe 模式，M1）']"
+      :detail="[`任务：${confirmStop?.name ?? ''}`, `会话：#${confirmStop?.runId ?? ''}`, `方式：终止进程树（${confirmStop?.mode === 'pty' ? 'PTY 交互' : '管道'}模式）`]"
       confirm-text="停止运行"
       danger
       @confirm="confirmStopYes"
@@ -326,6 +363,31 @@ function fmtTime(ms: number | null): string {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+.card-id {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.run-card {
+  cursor: pointer;
+}
+.orphan-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel);
+  font-size: 12px;
+}
+.orphan-meta {
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.dot.warn {
+  background: var(--ck-warning, #d99a2b);
 }
 .dot {
   width: 6px;

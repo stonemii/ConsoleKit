@@ -26,6 +26,34 @@ function errText(e: unknown): string {
 
 // ---------------- 视图状态 ----------------
 const activeCategory = ref<string>('全部')
+/** 分类侧边栏宽度：拖动右边缘调整并记住偏好 */
+const catSideWidth = ref(188)
+const LS_CAT_SIDE = 'ck:app:catSideWidth'
+try {
+  const w = Number(localStorage.getItem(LS_CAT_SIDE) ?? 0)
+  if (w >= 140 && w <= 360) catSideWidth.value = w
+} catch {
+  /* ignore */
+}
+function startCatSideResize(e: PointerEvent) {
+  e.preventDefault()
+  const startX = e.clientX
+  const startW = catSideWidth.value
+  const move = (ev: PointerEvent) => {
+    catSideWidth.value = Math.min(360, Math.max(140, startW + ev.clientX - startX))
+  }
+  const up = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    try {
+      localStorage.setItem(LS_CAT_SIDE, String(catSideWidth.value))
+    } catch {
+      /* ignore */
+    }
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
 const query = ref('')
 
 /** A1 图标尺寸三档（参考 AppMgr 的 --icon-size 方案），localStorage 持久化 */
@@ -658,6 +686,8 @@ function hitTest(x: number, y: number): {
 /** 按下即捕获指针：即便光标移出卡片（分类区/另一张卡）也能持续收到 move/up */
 function onCardPointerDown(e: PointerEvent, it: AppRow) {
   if (drawerOpen.value || e.button !== 0) return
+  // 卡片上的收藏星标等控件自己处理点击：不启动拖拽/长按手势，也不抢指针捕获
+  if ((e.target as HTMLElement | null)?.closest?.('button, .star')) return
   suppressClick = false
   press.onPointerDown(e)
   pressItem = it
@@ -1093,23 +1123,27 @@ function onAssignChange() {
       </template>
     </PageHeader>
 
-    <!-- 分类卡片区：不同纯色占位 + 分类名；拖图标到卡片上直接归类 -->
-    <div class="cat-cards">
-      <button
-        v-for="c in categoryPills"
-        :key="c.key"
-        class="cat-card"
-        :class="{ active: activeCategory === c.key, 'drop-hover': dropPill === c.key }"
-        :style="{ '--cat-color': c.color }"
-        :data-cat-key="c.key"
-        type="button"
-        @click="activeCategory = c.key"
-      >
-        <span class="cat-card-name">{{ c.label }}</span>
-        <span class="cat-card-count">{{ c.count }}</span>
-      </button>
-    </div>
+    <div class="app-body">
+      <!-- 分类侧边栏：不同纯色圆点 + 分类名；拖图标到条目上直接归类 -->
+      <aside class="cat-side" :style="{ width: catSideWidth + 'px' }" aria-label="应用分类">
+        <button
+          v-for="c in categoryPills"
+          :key="c.key"
+          class="cat-card"
+          :class="{ active: activeCategory === c.key, 'drop-hover': dropPill === c.key }"
+          :style="{ '--cat-color': c.color }"
+          :data-cat-key="c.key"
+          type="button"
+          @click="activeCategory = c.key"
+        >
+          <span class="cat-dot" />
+          <span class="cat-card-name">{{ c.label }}</span>
+          <span class="cat-card-count">{{ c.count }}</span>
+        </button>
+        <div class="cat-side-resizer" title="拖动调整分类栏宽度" @pointerdown="startCatSideResize" />
+      </aside>
 
+      <div class="app-main">
     <!-- 筛选条 -->
     <FilterBar
       placeholder="搜索应用"
@@ -1233,6 +1267,7 @@ function onAssignChange() {
             :class="{ on: n.item.favorite }"
             type="button"
             title="收藏"
+            @pointerdown.stop
             @click.stop="store.setFavorite(n.item.id, !n.item.favorite)"
           >
             ★
@@ -1263,6 +1298,8 @@ function onAssignChange() {
             <button class="btn ghost" type="button" @click="openEditor()">手动添加</button>
           </div>
         </div>
+      </div>
+    </div>
       </div>
     </div>
 
@@ -2675,46 +2712,79 @@ function onAssignChange() {
   gap: 8px;
   margin-top: 8px;
 }
-.cat-cards {
-  /* 自适应等宽：列宽 = 可用宽度均分（下限 156），一行放不下自动换行；
-     同一屏所有分类卡宽度一致，不再横向滚动挤压文字 */
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+.app-body {
+  display: flex;
+  gap: 16px;
+  flex: 1;
+  min-height: 0;
+}
+.cat-side {
+  width: 188px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  padding: 4px 8px 4px 0;
+  border-right: 1px solid var(--ck-line);
+  position: relative;
+}
+.cat-side-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 5;
+}
+.cat-side-resizer:hover {
+  background: color-mix(in srgb, var(--ck-accent) 45%, transparent);
+}
+.app-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
   gap: 12px;
-  padding: 0;
-  flex: 0 0 auto;
+  min-height: 0;
 }
 .cat-card {
   --cat-color: #5B7CFA;
   min-width: 0;
-  height: 64px;
-  padding: 0 14px;
+  width: 100%;
+  height: 38px;
+  padding: 0 10px;
   border: 1px solid transparent;
-  border-radius: var(--ck-radius-l);
-  background: var(--cat-color);
-  color: #fff;
+  border-radius: var(--ck-radius-m);
+  background: transparent;
+  color: var(--ck-on-surface-2);
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   cursor: pointer;
-  box-shadow: var(--ck-shadow-e1), inset 0 1px 0 rgba(255, 255, 255, 0.16);
-  /* 不设 outline：切换分类时描边色过渡会闪一下白线，选中态改用抬升 + 提亮表达 */
-  transition: transform var(--ck-dur) var(--ck-ease), box-shadow var(--ck-dur) var(--ck-ease),
-    filter var(--ck-dur) var(--ck-ease);
+  transition: background var(--ck-dur) var(--ck-ease), color var(--ck-dur) var(--ck-ease),
+    border-color var(--ck-dur) var(--ck-ease);
+}
+.cat-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 3px;
+  flex: none;
+  background: var(--cat-color);
 }
 .cat-card:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--ck-shadow-e2), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  background: var(--ck-panel-sunken);
+  color: var(--ck-on-surface);
 }
 .cat-card.active {
-  transform: translateY(-2px);
-  filter: brightness(1.07) saturate(1.05);
-  box-shadow: var(--ck-shadow-e3), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  background: var(--ck-accent-soft);
+  border-color: var(--ck-accent);
+  color: var(--ck-accent);
 }
 .cat-card.drop-hover {
-  box-shadow: 0 0 0 2px #fff, var(--ck-shadow-e2);
-  transform: scale(1.06);
+  background: color-mix(in srgb, var(--cat-color) 18%, transparent);
+  border-color: var(--cat-color);
 }
 /* 拖拽归类浮层（Teleport 到 body，固定定位跟随光标） */
 .drag-ghost {
@@ -2798,23 +2868,22 @@ function onAssignChange() {
 .cat-card-name {
   min-width: 0;
   flex: 1;
-  font-size: 13px;
+  text-align: left;
+  font-size: 12.5px;
   line-height: 18px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
 }
 .cat-card-count {
   flex: none;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.18);
   font-size: 11px;
-  line-height: 15px;
+  color: var(--ck-on-surface-3);
   font-variant-numeric: tabular-nums;
+}
+.cat-card.active .cat-card-count {
+  color: var(--ck-accent);
 }
 
 /* 弹窗与抽屉 */

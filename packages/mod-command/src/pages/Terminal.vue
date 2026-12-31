@@ -46,6 +46,16 @@ const lines = computed(() => store.outputs[runId.value] ?? [])
 /** PTY 会话才显示输入行；管道模式是只读输出 */
 const isPty = computed(() => store.runModes[runId.value] === 'pty')
 
+/** 当前所有活跃会话（用于多实例切换） */
+const sessions = computed(() =>
+  store.runningList.map((r) => ({
+    ...r,
+    name: store.items.find((it) => it.id === r.itemId)?.name ?? `#${r.itemId}`,
+    mode: store.runModes[r.runId] ?? 'pipe',
+  }))
+)
+const isActive = computed(() => sessions.value.some((s) => s.runId === runId.value))
+
 const input = ref('')
 const outEl = ref<HTMLElement | null>(null)
 const autoScroll = ref(true)
@@ -99,6 +109,16 @@ async function send() {
   input.value = ''
 }
 
+/** 发送控制键/转义序列（Ctrl+C 中断、Tab 补全、方向键等交互程序常用键） */
+async function sendKey(seq: string) {
+  if (!runId.value) return
+  await store.ptyInput(runId.value, seq)
+}
+
+function switchSession(id: number) {
+  void router.push({ path: '/command/terminal', query: { runId: String(id) } })
+}
+
 async function stopSession() {
   if (!runId.value) return
   try {
@@ -123,9 +143,24 @@ async function stopSession() {
     <PageHeader :title="title || `会话 #${runId}`" back-label="命令" @back="router.push('/command')">
       <template #actions>
         <button class="btn ghost" type="button" @click="void store.ptyResize(runId, 24, 100)">重排</button>
-        <button class="btn danger" type="button" @click="stopSession">停止</button>
+        <button class="btn danger" type="button" :disabled="!isActive" @click="stopSession">停止</button>
       </template>
     </PageHeader>
+
+    <div v-if="sessions.length > 1" class="sessions">
+      <button
+        v-for="s in sessions"
+        :key="s.runId"
+        class="session-tab"
+        :class="{ on: s.runId === runId }"
+        type="button"
+        @click="switchSession(s.runId)"
+      >
+        <span class="tab-dot" />
+        {{ s.name }}
+        <span class="tab-id mono">#{{ s.runId }}</span>
+      </button>
+    </div>
 
     <div class="term" data-theme="dark">
       <div ref="outEl" class="out mono" @scroll="onScroll">
@@ -134,16 +169,27 @@ async function stopSession() {
           {{ runId ? '（等待输出…）' : '还没有运行记录：回到命令库按 ▶ 运行一条' }}
         </div>
       </div>
-      <div v-if="isPty" class="input-row">
-        <span class="prompt">$</span>
-        <input
-          v-model="input"
-          class="mono"
-          type="text"
-          spellcheck="false"
-          placeholder="输入命令，Enter 发送"
-          @keydown.enter="send"
-        />
+      <div v-if="isPty" class="pty-bar">
+        <div v-if="isActive" class="key-row">
+          <button class="key-btn mono" type="button" title="中断（Ctrl+C）" @click="sendKey('\x03')">Ctrl+C</button>
+          <button class="key-btn mono" type="button" title="Esc" @click="sendKey('\x1b')">Esc</button>
+          <button class="key-btn mono" type="button" title="Tab 补全" @click="sendKey('\t')">Tab</button>
+          <button class="key-btn mono" type="button" title="上方向键" @click="sendKey('\x1b[A')">↑</button>
+          <button class="key-btn mono" type="button" title="下方向键" @click="sendKey('\x1b[B')">↓</button>
+        </div>
+        <div v-if="isActive" class="input-row">
+          <span class="prompt">$</span>
+          <input
+            v-model="input"
+            class="mono"
+            type="text"
+            spellcheck="false"
+            autofocus
+            placeholder="输入内容，Enter 发送到交互会话"
+            @keydown.enter="send"
+          />
+        </div>
+        <div v-else class="pty-hint">交互会话已结束。可回到命令库再开一个实例。</div>
       </div>
       <div v-else class="pipe-hint">
         管道模式：实时只读输出（已产生的输出会自动补拉，切页/重进不丢）
@@ -188,6 +234,37 @@ async function stopSession() {
 .line.muted {
   color: #6e7784;
 }
+.pty-bar {
+  flex: none;
+  background: #12151a;
+  border-top: 1px solid #232a33;
+}
+.key-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 16px 0;
+  flex-wrap: wrap;
+}
+.key-btn {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid #2a323d;
+  border-radius: 6px;
+  background: #171c23;
+  color: #9aa7b8;
+  font-size: 10px;
+  cursor: pointer;
+}
+.key-btn:hover {
+  border-color: #3d6ed8;
+  color: #e6edf3;
+}
+.pty-hint {
+  padding: 10px 16px;
+  color: #6e7784;
+  font-size: 11px;
+}
 .input-row {
   display: flex;
   align-items: center;
@@ -196,7 +273,6 @@ async function stopSession() {
   flex: none;
   padding: 0 16px;
   background: #12151a;
-  border-top: 1px solid #232a33;
 }
 .prompt {
   color: #7ee787;
@@ -220,6 +296,41 @@ async function stopSession() {
 }
 .input-row input::placeholder {
   color: #4e5663;
+}
+.sessions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-bottom: 8px;
+  flex: none;
+}
+.session-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--ck-line);
+  border-radius: 999px;
+  background: var(--ck-panel);
+  color: var(--ck-on-surface-2);
+  font-size: 11px;
+  cursor: pointer;
+}
+.session-tab.on {
+  border-color: var(--ck-accent);
+  background: var(--ck-accent-soft);
+  color: var(--ck-accent);
+}
+.tab-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #2f9e6b;
+}
+.tab-id {
+  color: var(--ck-on-surface-3);
+  font-size: 10px;
 }
 .mono {
   font-family: var(--ck-mono);

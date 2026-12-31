@@ -24,6 +24,9 @@ const activeStatus = ref<'' | 'pending' | 'processed'>('')
 /** 收藏日期（YYYY-MM-DD，与远端按日期拆分的文件对应） */
 const activeDate = ref('')
 const selectedId = ref('')
+/** 审阅备注草稿（只保存到本地库，不随远端刷新/合并覆盖） */
+const noteDraft = ref('')
+const noteSaved = ref(false)
 const confirmDelete = ref(false)
 const deleting = ref(false)
 
@@ -364,6 +367,33 @@ const selected = computed<ClipRow | null>(
   () => store.items.find((it) => it.id === selectedId.value) ?? null
 )
 
+watch(
+  () => selected.value?.id,
+  () => {
+    noteDraft.value = selected.value?.note ?? ''
+    noteSaved.value = false
+  },
+  { immediate: true }
+)
+
+async function saveNote() {
+  const it = selected.value
+  if (!it) return
+  const next = noteDraft.value.trim()
+  if ((it.note ?? '') === next) {
+    noteDraft.value = next
+    return
+  }
+  try {
+    await store.setNote(it.id, next)
+    noteDraft.value = next
+    noteSaved.value = true
+    window.setTimeout(() => (noteSaved.value = false), 1600)
+  } catch (e) {
+    store.flash('error', `备注保存失败：${String(e)}`)
+  }
+}
+
 /** 类型 chips 只显示有数据的那些（没有图片剪藏就别放个 0） */
 const kindChips = computed(() =>
   (['link', 'text', 'image'] as const).filter((k) => (store.byKind[k] ?? 0) > 0)
@@ -668,7 +698,8 @@ const syncLabel = computed(() => {
                 <span class="sep">·</span>
                 <span>{{ timeAgo(it.createdAt) }}</span>
               </span>
-              <span v-if="it.tags.length" class="row-tags">
+              <span v-if="it.tags.length || it.note" class="row-tags">
+                <span v-if="it.note" class="note-flag" title="有审阅备注">备注</span>
                 <span v-for="t in it.tags" :key="t" class="tag-dot">#{{ t }}</span>
               </span>
             </button>
@@ -765,6 +796,28 @@ const syncLabel = computed(() => {
           </div>
 
           <div class="detail-body">{{ selected.summary || '（这条剪藏没有摘要）' }}</div>
+
+          <!-- 审阅备注：本地保存的阅读说明/处理记录 -->
+          <div class="note-block">
+            <div class="note-head">
+              <span>审阅备注</span>
+              <em>仅保存到本地，不随云端刷新覆盖</em>
+            </div>
+            <textarea
+              v-model="noteDraft"
+              class="note-input"
+              rows="3"
+              placeholder="给这条剪藏写点说明、处理思路或待跟进事项…"
+              @blur="saveNote"
+              @keydown.ctrl.enter.prevent="saveNote"
+              @keydown.meta.enter.prevent="saveNote"
+            />
+            <div class="note-foot">
+              <button class="btn ghost sm" type="button" @click="saveNote">保存备注</button>
+              <span v-if="noteSaved" class="note-saved">已保存</span>
+            </div>
+          </div>
+
           <div class="detail-foot">
             <button
               v-if="selected.url"
@@ -1461,9 +1514,19 @@ const syncLabel = computed(() => {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
+  align-items: center;
 }
 .tag-dot {
-  font-size: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ck-accent);
+}
+.note-flag {
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ck-accent-soft);
   color: var(--ck-accent);
 }
 .empty-mini {
@@ -1509,6 +1572,17 @@ const syncLabel = computed(() => {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  align-items: center;
+}
+.detail-tags .tag-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--ck-accent-soft);
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 /* 标签可编辑：chip 上的 × 与「+ 标签」输入 */
 .tag-dot.done {
@@ -1533,9 +1607,9 @@ const syncLabel = computed(() => {
   border: 1px dashed var(--ck-line-strong);
   background: transparent;
   color: var(--ck-on-surface-3);
-  font-size: 10px;
-  height: 20px;
-  padding: 0 7px;
+  font-size: 12px;
+  height: 24px;
+  padding: 0 9px;
   border-radius: 999px;
   cursor: pointer;
   line-height: 1;
@@ -1546,15 +1620,66 @@ const syncLabel = computed(() => {
   color: var(--ck-accent);
 }
 .tag-input {
-  height: 20px;
-  width: 132px;
-  padding: 0 8px;
-  font-size: 11px;
+  height: 24px;
+  width: 148px;
+  padding: 0 9px;
+  font-size: 12px;
   border-radius: 999px;
   border: 1px solid var(--ck-accent);
   background: var(--ck-panel);
   color: var(--ck-on-surface);
   outline: none;
+}
+/* 审阅备注 */
+.note-block {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-m);
+  background: var(--ck-panel-sunken);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.note-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ck-on-surface-2);
+}
+.note-head em {
+  font-style: normal;
+  font-weight: 400;
+  font-size: 10.5px;
+  color: var(--ck-on-surface-3);
+}
+.note-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 70px;
+  padding: 8px 10px;
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-m);
+  background: var(--ck-panel);
+  color: var(--ck-on-surface);
+  font-family: var(--ck-font);
+  font-size: 12.5px;
+  line-height: 1.6;
+  outline: none;
+}
+.note-input:focus {
+  border-color: var(--ck-accent);
+}
+.note-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.note-saved {
+  font-size: 11px;
+  color: var(--ck-success, #2f9e6b);
 }
 /* 正文操作行 */
 .detail-actions {

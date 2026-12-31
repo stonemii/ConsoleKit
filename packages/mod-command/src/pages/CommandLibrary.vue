@@ -3,7 +3,7 @@
  * C-01 命令库 + C-02 参数表单（同屏，右栏 inspector 换表单态——brief 定稿：不新开页面）
  * 布局：页面头 + 筛选条（分类 pill + 搜索）+ 列表 640 | inspector 并列栏
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PageHeader, FilterBar, ConfirmDialog, CloseButton, ToastStack } from '@ck/ui'
 import { usePlatform } from '@ck/kernel'
@@ -46,8 +46,58 @@ const form = ref({
   dependsOn: undefined as number | undefined,
   shell: '',
   terminal: '',
+  runMode: 'pipe',
   envProfileId: undefined as number | undefined,
 })
+
+/** 左侧命令列表宽度：拖动分隔条调整，记住用户偏好 */
+const listWidth = ref(640)
+const LS_LIST_WIDTH = 'ck:command:listWidth'
+try {
+  const saved = Number(localStorage.getItem(LS_LIST_WIDTH) ?? 0)
+  if (saved >= 360 && saved <= 1100) listWidth.value = saved
+} catch {
+  /* localStorage 不可用时用默认宽度 */
+}
+function startResize(e: PointerEvent) {
+  e.preventDefault()
+  const startX = e.clientX
+  const startW = listWidth.value
+  const move = (ev: PointerEvent) => {
+    listWidth.value = Math.min(1100, Math.max(360, startW + ev.clientX - startX))
+  }
+  const up = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    try {
+      localStorage.setItem(LS_LIST_WIDTH, String(listWidth.value))
+    } catch {
+      /* 忽略持久化失败 */
+    }
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+onBeforeUnmount(() => {
+  // 组件卸载时若仍在拖动，监听随 window 自然释放；这里只做兜底清理无副作用
+})
+
+/** 顶部「运行中」下拉：列出所有运行实例，点击进入对应会话 */
+const runningOpen = ref(false)
+const runningItems = computed(() =>
+  store.runningList.map((r) => ({
+    ...r,
+    name: store.items.find((it) => it.id === r.itemId)?.name ?? `#${r.itemId}`,
+    mode: store.runModes[r.runId] ?? 'pipe',
+  }))
+)
+function openRun(runId: number) {
+  runningOpen.value = false
+  void router.push({ path: '/command/terminal', query: { runId: String(runId) } })
+}
+async function stopOne(runId: number) {
+  await store.stopRun(runId)
+}
 
 /** C1 环境管理弹窗 */
 const envOpen = ref(false)
@@ -337,9 +387,10 @@ const preview = computed(() =>
   selected.value ? store.preview(selected.value, paramValues.value) : ''
 )
 
+const selectedRunIds = computed(() => store.runIdsOf(selectedId.value ?? -1))
 const inspectorOutputs = computed(() => {
-  const runId = store.running[selectedId.value ?? -1]
-  const latest = runId ?? store.lastRunOf(selectedId.value ?? -1)?.id
+  const ids = selectedRunIds.value
+  const latest = ids.length ? ids[ids.length - 1] : store.lastRunOf(selectedId.value ?? -1)?.id
   return latest != null ? (store.outputs[latest] ?? []).slice(-6) : []
 })
 
@@ -367,32 +418,17 @@ async function runSelected() {
   await runInTerminal()
 }
 
-function toastAlreadyRunning(it: CommandRow) {
-  const rid = store.running[it.id]
-  toasts.value?.pushToast({
-    tone: 'info',
-    title: `「${it.name}」已在运行中`,
-    subtitle: rid ? `运行 #${rid} · 请先在终端或运行中心停止它，再重新运行` : '请先停止当前运行',
-  })
-}
-
-/** 应用内终端运行并跳转：统一走管道模式（实时输出、可终止整棵进程树、不依赖 ConPTY） */
+/** 应用内终端运行并跳转：按命令配置选择管道或 PTY 交互模式；允许同命令多实例 */
 
 async function runInTerminal() {
   const it = selected.value
   if (!it) return
-  if (store.isRunning(it.id)) {
-    toastAlreadyRunning(it)
-    return
-  }
   try {
-    // 命令执行统一走管道模式：输出实时可见、终止能杀干净进程树
-    const runId = await store.run(it, undefined, false)
+    const runId = await store.run(it)
     void router.push({ path: '/command/terminal', query: { runId: String(runId) } })
   } catch (e) {
     const msg = String((e as { message?: string })?.message ?? e)
-    if (msg.includes('已在运行中')) toastAlreadyRunning(it)
-    else toasts.value?.pushToast({ tone: 'error', title: '启动失败', subtitle: msg })
+    toasts.value?.pushToast({ tone: 'error', title: '启动失败', subtitle: msg })
   }
 }
 
@@ -448,6 +484,7 @@ function openEditor(item: CommandRow) {
     dependsOn: item.dependsOn ?? undefined,
     shell: item.shell ?? '',
     terminal: item.terminal ?? '',
+    runMode: item.runMode === 'pty' ? 'pty' : 'pipe',
     envProfileId: item.envProfileId ?? undefined,
   }
   paramValues.value = Object.fromEntries(store.paramsOf(item).map((k) => [k, '']))
@@ -456,7 +493,7 @@ function openEditor(item: CommandRow) {
 function newCommand() {
   editing.value = true
   selectedId.value = null
-  form.value = { id: undefined, name: '', body: '', category: '', workdir: '', dependsOn: undefined, shell: '', terminal: '', envProfileId: undefined }
+  form.value = { id: undefined, name: '', body: '', category: '', workdir: '', dependsOn: undefined, shell: '', terminal: '', runMode: 'pipe', envProfileId: undefined }
   paramValues.value = {}
 }
 
@@ -470,6 +507,7 @@ async function saveForm() {
     dependsOn: form.value.dependsOn,
     shell: form.value.shell || undefined,
     terminal: form.value.terminal || undefined,
+    runMode: form.value.runMode,
     envProfileId: form.value.envProfileId,
   })
   editing.value = false
@@ -482,17 +520,13 @@ async function saveForm() {
  * 事件流的，用户不主动打开终端页就「什么都看不到」，看着像没运行。
  */
 async function runAndShow(it: CommandRow, params?: Record<string, string>) {
-  if (store.isRunning(it.id)) {
-    toastAlreadyRunning(it)
-    return
-  }
   try {
-    const runId = await store.run(it, params, false)
+    // 同一命令可并发多个实例：每次运行都是新的 runId，运行中再次点 ▶ 会再开一个会话
+    const runId = await store.run(it, params)
     void router.push({ path: '/command/terminal', query: { runId: String(runId) } })
   } catch (e) {
     const msg = String((e as { message?: string })?.message ?? e)
-    if (msg.includes('已在运行中')) toastAlreadyRunning(it)
-    else toasts.value?.pushToast({ tone: 'error', title: '启动失败', subtitle: msg })
+    toasts.value?.pushToast({ tone: 'error', title: '启动失败', subtitle: msg })
   }
 }
 
@@ -528,6 +562,25 @@ function fmtTime(ms: number | null): string {
   <div class="cmd-page">
     <PageHeader title="命令" :count="`${store.items.length} 条`" back-label="工作台" @back="router.push('/')" >
       <template #actions>
+        <div class="run-entry">
+          <button class="btn ghost" type="button" @click="runningOpen = !runningOpen">
+            运行中
+            <span v-if="runningItems.length" class="badge-dot">{{ runningItems.length }}</span>
+          </button>
+          <div v-if="runningOpen" class="run-menu">
+            <div class="run-menu-head">
+              <b>运行中的会话</b>
+              <button class="link" type="button" @click="runningOpen = false; router.push('/command/runs')">运行中心 →</button>
+            </div>
+            <div v-if="runningItems.length === 0" class="run-menu-empty">当前没有运行中的命令</div>
+            <div v-for="r in runningItems" :key="r.runId" class="run-menu-row" @click="openRun(r.runId)">
+              <span class="dot running" />
+              <span class="run-menu-name">{{ r.name }}</span>
+              <span class="run-menu-meta mono">#{{ r.runId }} · {{ r.mode === 'pty' ? '交互' : '管道' }}</span>
+              <button class="mini danger" type="button" title="停止这个实例" @click.stop="stopOne(r.runId)">停止</button>
+            </div>
+          </div>
+        </div>
         <button class="btn ghost" type="button" @click="router.push('/command/runs')">
           运行中心
           <span v-if="store.runningList.length" class="badge-dot">{{ store.runningList.length }}</span>
@@ -557,7 +610,7 @@ function fmtTime(ms: number | null): string {
 
     <div class="main">
       <!-- 列表 640 -->
-      <div class="list">
+      <div class="list" :style="{ width: listWidth + 'px' }">
         <!-- F-04 加载骨架 -->
         <div v-if="store.loading && store.items.length === 0" class="skeletons">
           <Skeleton v-for="i in 6" :key="i" height="52px" radius="12px" />
@@ -581,7 +634,15 @@ function fmtTime(ms: number | null): string {
           </span>
           <span class="state">
             <template v-if="store.isRunning(it.id)">
-              <span class="dot running" /> 运行中
+              <span class="dot running" />
+              <button
+                class="state-link"
+                type="button"
+                title="进入最近一次运行的会话"
+                @click.stop="openRun(store.runIdsOf(it.id)[store.runIdsOf(it.id).length - 1])"
+              >
+                运行中{{ store.runIdsOf(it.id).length > 1 ? ` ×${store.runIdsOf(it.id).length}` : '' }}
+              </button>
             </template>
             <template v-else-if="it.dependsOn">
               <span class="dep-hint">依赖：{{ store.items.find(x => x.id === it.dependsOn)?.name ?? '#' + it.dependsOn }}</span>
@@ -595,12 +656,12 @@ function fmtTime(ms: number | null): string {
             v-if="store.isRunning(it.id)"
             class="btn icon sm danger"
             type="button"
-            title="停止运行（终止整个进程树）"
+            title="停止该命令的全部运行实例（终止进程树）"
             @click.stop="stopItem(it)"
           >
             ■
           </button>
-          <button v-else class="btn icon sm" type="button" title="运行并查看输出" @click.stop="runAndShow(it)">▶</button>
+          <button class="btn icon sm" type="button" title="运行并查看输出（可重复点击开多个实例）" @click.stop="runAndShow(it)">▶</button>
         </div>
 
         <!-- 批量执行底部操作条（brief A-03 范式：跟随内容区宽度，不写死偏移） -->
@@ -621,7 +682,7 @@ function fmtTime(ms: number | null): string {
         </div>
       </div>
 
-      <div class="divider" />
+      <div class="divider" title="拖动调整列表宽度" @pointerdown="startResize" />
 
       <!-- inspector 并列栏（浏览态）/ C-02 表单态 -->
       <div class="inspector">
@@ -633,6 +694,10 @@ function fmtTime(ms: number | null): string {
           <label class="field">
             <span>名称</span>
             <input v-model="form.name" type="text" placeholder="命令名称，如：启动开发服务器" />
+          </label>
+          <label class="field">
+            <span>工作目录</span>
+            <input v-model="form.workdir" type="text" class="mono" placeholder="~/Projects/demo（留空则用默认目录）" />
           </label>
           <label class="field">
             <span>
@@ -687,18 +752,30 @@ function fmtTime(ms: number | null): string {
               </select>
             </label>
             <label class="field">
-              <span>环境配置（注入子进程，不改系统环境）</span>
+              <span>
+                环境配置
+                <span class="tip-dot" title="注入子进程，不改系统环境">?</span>
+              </span>
               <select v-model="form.envProfileId">
                 <option :value="undefined">不使用</option>
                 <option v-for="p in store.envProfiles" :key="p.id" :value="p.id">{{ p.name }}</option>
               </select>
             </label>
             <label class="field">
-              <span>工作目录</span>
-              <input v-model="form.workdir" type="text" class="mono" placeholder="~/Projects/demo" />
+              <span>
+                运行模式
+                <span class="tip-dot" title="管道：只读实时输出；PTY 交互：可键盘输入，适合 claude 等交互程序">?</span>
+              </span>
+              <select v-model="form.runMode">
+                <option value="pipe">管道（只读输出）</option>
+                <option value="pty">PTY 交互（可输入）</option>
+              </select>
             </label>
             <label class="field">
-              <span>依赖（批量执行时先跑）</span>
+              <span>
+                依赖
+                <span class="tip-dot" title="批量执行时先跑这条命令">?</span>
+              </span>
               <select v-model="form.dependsOn">
                 <option :value="undefined">无</option>
                 <option v-for="it in store.items.filter(x => x.id !== form.id)" :key="it.id" :value="it.id">
@@ -733,7 +810,9 @@ function fmtTime(ms: number | null): string {
           <div class="insp-head">
             <h2>{{ selected.name }}</h2>
             <span class="badge">{{ selected.category || '未分类' }}</span>
-            <span v-if="store.isRunning(selected.id)" class="run-badge">● 运行中 #{{ store.running[selected.id] }}</span>
+            <span v-if="store.isRunning(selected.id)" class="run-badge">
+              ● 运行中{{ selectedRunIds.length > 1 ? ` ×${selectedRunIds.length}` : '' }}
+            </span>
             <span class="spacer" />
             <button class="link" type="button" @click="openEditor(selected)">编辑命令</button>
             <button class="link danger" type="button" @click="confirmDelete = selected.id">删除</button>
@@ -754,15 +833,24 @@ function fmtTime(ms: number | null): string {
           <div class="section-label">最近输出</div>
           <pre class="output mono">{{ inspectorOutputs.length ? inspectorOutputs.join('\n') : '（尚无输出）' }}</pre>
           <div class="spacer2" />
+          <div v-if="selectedRunIds.length" class="run-sessions">
+            <div v-for="rid in selectedRunIds" :key="rid" class="run-session-row">
+              <button class="run-session-link" type="button" @click="openRun(rid)">
+                ● 会话 #{{ rid }} · {{ store.runModes[rid] === 'pty' ? '交互' : '管道' }}
+              </button>
+              <button class="mini" type="button" @click="openRun(rid)">进入</button>
+              <button class="mini danger" type="button" @click="stopOne(rid)">停止</button>
+            </div>
+          </div>
           <div class="actions">
-            <button class="btn primary wide" type="button" @click="runSelected">
-              ▶ 运行
+            <button class="btn ghost" type="button" @click="runSelected" title="再开一个新实例并进入终端">
+              ▶ 运行{{ store.isRunning(selected.id) ? '（新实例）' : '' }}
             </button>
             <button
               v-if="store.isRunning(selected.id)"
               class="btn danger"
               type="button"
-              title="终止当前运行（杀死整个进程树）"
+              title="终止该命令的全部运行实例（杀死进程树）"
               @click="stopItem(selected)"
             >
               ■ 停止
@@ -772,7 +860,7 @@ function fmtTime(ms: number | null): string {
             </button>
           </div>
           <div class="hint run-explain">
-            运行 = 在应用内终端页执行并实时看输出（同一命令运行中会提示，不能重复启动；停止会杀死整个进程树）；
+            运行 = 在应用内终端页执行并实时看输出（同一命令可再开多个实例；PTY 交互命令可在终端输入）；
             系统终端 = 交给系统终端窗口，在应用外执行。
           </div>
         </template>
@@ -1164,6 +1252,16 @@ function fmtTime(ms: number | null): string {
   background: var(--ck-line);
   margin: 0 20px;
   flex: none;
+  cursor: col-resize;
+  position: relative;
+}
+.divider::after {
+  content: '';
+  position: absolute;
+  inset: 0 -8px;
+}
+.divider:hover {
+  background: var(--ck-accent);
 }
 .inspector {
   flex: 1;
@@ -1269,6 +1367,107 @@ function fmtTime(ms: number | null): string {
   color: var(--ck-accent);
   white-space: nowrap;
 }
+.run-entry {
+  position: relative;
+}
+.run-menu {
+  position: absolute;
+  top: 32px;
+  right: 0;
+  z-index: 60;
+  width: 320px;
+  max-height: 320px;
+  overflow: auto;
+  padding: 8px;
+  border-radius: var(--ck-radius-l);
+  border: 1px solid var(--ck-line-strong);
+  background: var(--ck-panel);
+  box-shadow: var(--ck-shadow-e3);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.run-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px 6px;
+  font-size: 11px;
+}
+.run-menu-head b {
+  color: var(--ck-on-surface-2);
+  font-weight: 600;
+}
+.run-menu-empty {
+  padding: 14px 4px;
+  font-size: 11px;
+  color: var(--ck-on-surface-3);
+  text-align: center;
+}
+.run-menu-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: var(--ck-radius-m);
+  cursor: pointer;
+  font-size: 12px;
+}
+.run-menu-row:hover {
+  background: var(--ck-panel-sunken);
+}
+.run-menu-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ck-on-surface);
+}
+.run-menu-meta {
+  flex: none;
+  font-size: 10px;
+  color: var(--ck-on-surface-3);
+}
+.state-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--ck-success);
+  font-size: 11px;
+  cursor: pointer;
+}
+.state-link:hover {
+  text-decoration: underline;
+}
+.run-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--ck-radius-m);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-panel-sunken);
+}
+.run-session-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.run-session-link {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  color: var(--ck-accent);
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .link {
   border: none;
   background: none;
@@ -1344,11 +1543,20 @@ function fmtTime(ms: number | null): string {
   resize: vertical;
 }
 .field-pair {
-  display: flex;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
 }
 .field-pair .field {
-  flex: 1;
+  min-width: 0;
+}
+.field-pair .field > span {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .row-field {
   flex-direction: row;

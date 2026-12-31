@@ -8,6 +8,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { isTauri, usePlatform } from '@ck/kernel'
 import { paletteState } from './paletteState'
+import { registry } from '../registry'
 
 const { isMac, chromeHeight, shortcut } = usePlatform()
 
@@ -19,6 +20,18 @@ const { isMac, chromeHeight, shortcut } = usePlatform()
 const maximized = ref(false)
 let stopResize: (() => void) | null = null
 let syncTimer: number | null = null
+let stopClose: (() => void) | null = null
+let closeByPass = false
+
+/** 退出确认：有模块报告后台任务仍在运行时弹出 */
+const closePrompt = ref<{
+  title: string
+  message: string
+  detail?: string
+  stopLabel?: string
+  guards: Array<{ stopAll: () => Promise<void> }>
+} | null>(null)
+const closeBusy = ref(false)
 
 async function win() {
   const { getCurrentWindow } = await import('@tauri-apps/api/window')
@@ -51,6 +64,57 @@ async function toggleMaximize() {
   await syncMaximized()
 }
 
+/** 真正的关闭动作（绕过守卫） */
+async function doClose() {
+  closeByPass = true
+  try {
+    await (await win()).close()
+  } catch {
+    /* 窗口已销毁 */
+  }
+}
+
+/** 关闭前询问各域退出守卫；无提示直接关窗 */
+async function handleCloseRequest() {
+  if (closePrompt.value || closeBusy.value) return
+  const guards = registry
+    .all()
+    .map((m) => m.quitGuard?.())
+    .filter((g): g is NonNullable<typeof g> => !!g)
+  const prompts = guards
+    .map((g) => ({ g, p: g.prompt() }))
+    .filter((x): x is { g: (typeof guards)[number]; p: NonNullable<ReturnType<(typeof guards)[number]['prompt']>> } => !!x.p)
+  if (prompts.length === 0) {
+    await doClose()
+    return
+  }
+  const first = prompts[0].p
+  closePrompt.value = {
+    title: first.title,
+    message: first.message,
+    detail: first.detail,
+    stopLabel: first.stopLabel,
+    guards: prompts.map((x) => x.g),
+  }
+}
+
+async function closeAndKeepRunning() {
+  closePrompt.value = null
+  await doClose()
+}
+
+async function closeAndStopAll() {
+  if (!closePrompt.value) return
+  closeBusy.value = true
+  try {
+    await Promise.allSettled(closePrompt.value.guards.map((g) => g.stopAll()))
+  } finally {
+    closeBusy.value = false
+  }
+  closePrompt.value = null
+  await doClose()
+}
+
 onMounted(async () => {
   if (!isTauri()) return
   await syncMaximized()
@@ -59,10 +123,20 @@ onMounted(async () => {
   } catch {
     /* 事件订阅失败不影响按钮 */
   }
+  try {
+    stopClose = await (await win()).onCloseRequested((event) => {
+      if (closeByPass) return
+      event.preventDefault()
+      void handleCloseRequest()
+    })
+  } catch {
+    /* 没有关闭事件 API 时退化为直接关闭 */
+  }
 })
 
 onBeforeUnmount(() => {
   stopResize?.()
+  stopClose?.()
   if (syncTimer !== null) window.clearTimeout(syncTimer)
 })
 
@@ -183,7 +257,98 @@ async function windowAction(action: 'minimize' | 'maximize' | 'close') {
       </button>
     </div>
   </header>
+
+  <!-- 退出确认：有命令在运行 -->
+  <Teleport to="body">
+    <div v-if="closePrompt" class="ck-close-scrim" @click.self="closePrompt = null">
+      <div class="ck-close-dialog" role="dialog" aria-modal="true">
+        <h3>{{ closePrompt.title }}</h3>
+        <p>{{ closePrompt.message }}</p>
+        <div v-if="closePrompt.detail" class="ck-close-detail mono">{{ closePrompt.detail }}</div>
+        <div class="ck-close-actions">
+          <button class="ck-btn ghost" type="button" :disabled="closeBusy" @click="closePrompt = null">取消</button>
+          <button class="ck-btn ghost" type="button" :disabled="closeBusy" @click="closeAndKeepRunning">
+            仅退出（保留运行）
+          </button>
+          <button class="ck-btn danger" type="button" :disabled="closeBusy" @click="closeAndStopAll">
+            {{ closeBusy ? '正在停止…' : closePrompt.stopLabel || '停止并退出' }}
+          </button>
+        </div>
+      </div>
+    </div>
+  </Teleport>
 </template>
+
+<style>
+.ck-close-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: grid;
+  place-items: center;
+  background: rgba(3, 6, 12, 0.6);
+  backdrop-filter: blur(3px);
+}
+.ck-close-dialog {
+  width: min(440px, calc(100vw - 48px));
+  padding: 20px 22px 18px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #141b28;
+  color: #f4f7ff;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  font-family: var(--ck-font, system-ui, sans-serif);
+}
+.ck-close-dialog h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.ck-close-dialog p {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: rgba(236, 242, 253, 0.78);
+}
+.ck-close-detail {
+  margin-bottom: 16px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11px;
+  color: rgba(236, 242, 253, 0.72);
+  word-break: break-all;
+}
+.ck-close-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ck-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: #eaf1ff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ck-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+.ck-btn.danger {
+  border-color: rgba(255, 125, 149, 0.55);
+  background: rgba(255, 125, 149, 0.16);
+  color: #ffb3c2;
+}
+.ck-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+</style>
 
 <style scoped>
 .chrome {

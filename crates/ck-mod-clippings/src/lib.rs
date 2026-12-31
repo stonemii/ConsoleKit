@@ -100,6 +100,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
             v TEXT NOT NULL
         );",
     ),
+    (
+        5,
+        // 本地审阅备注：用户在 ConsoleKit 里给剪藏补的说明（只存本地库，不参与远端覆盖）
+        "ALTER TABLE clip_items ADD COLUMN note TEXT NOT NULL DEFAULT '';",
+    ),
 ];
 
 /// 同步目录：兼容旧配置里写的 `clippings/backup.json`（整份单文件），自动取其所在目录
@@ -1265,6 +1270,32 @@ impl ClippingsHandle {
     }
 
     /// 每条剪藏的日期归属（`YYYY-MM-DD`，取 createdAt 的日期部分；缺失/异常归到 1970-01-01）
+    /// 保存本地审阅备注（只改 ConsoleKit 本地库，不参与回写；内容刷新/合并不会覆盖它）
+    fn clip_note(&self, args: &serde_json::Value) -> Result<serde_json::Value, KernelError> {
+        let id = str_arg(args, "id")?;
+        let note = args
+            .get("note")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(4000)
+            .collect::<String>();
+        self.db.with_conn(|conn| {
+            let n = conn
+                .execute(
+                    "UPDATE clip_items SET note=?1 WHERE id=?2",
+                    rusqlite::params![note, id],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            if n == 0 {
+                return Err(KernelError::Module(format!("没有这条剪藏：{id}")));
+            }
+            Ok(())
+        })?;
+        Ok(serde_json::json!({ "id": id, "note": note }))
+    }
+
     fn clip_day_of(clip: &serde_json::Value) -> String {
         let raw = clip.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
         day_of_created(raw)
@@ -1657,7 +1688,7 @@ impl ClippingsHandle {
             .with_conn(|conn| {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, kind, title, summary, source, url, domain, tags, created_at, image_file, read_count, edited_at
+                        "SELECT id, kind, title, summary, source, url, domain, tags, created_at, image_file, read_count, edited_at, note
                          FROM clip_items ORDER BY created_at DESC",
                     )
                     .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -1679,6 +1710,7 @@ impl ClippingsHandle {
                             "imageFileName": r.get::<_, Option<String>>(9)?,
                             "readCount": r.get::<_, i64>(10)?,
                             "editedAt": r.get::<_, i64>(11)?,
+                            "note": r.get::<_, String>(12)?,
                         }))
                     })
                     .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -1774,7 +1806,7 @@ impl ClippingsHandle {
         let id = str_arg(args, "id")?;
         self.db.with_conn(|conn| {
             conn.query_row(
-                "SELECT id, kind, title, summary, source, url, domain, tags, created_at, image_file, read_count, synced_at
+                "SELECT id, kind, title, summary, source, url, domain, tags, created_at, image_file, read_count, synced_at, note
                  FROM clip_items WHERE id=?1",
                 [id],
                 |r| {
@@ -1792,6 +1824,7 @@ impl ClippingsHandle {
                         "imageFileName": r.get::<_, Option<String>>(9)?,
                         "readCount": r.get::<_, i64>(10)?,
                         "syncedAt": r.get::<_, i64>(11)?,
+                        "note": r.get::<_, String>(12)?,
                     }))
                 },
             )
@@ -1918,6 +1951,10 @@ impl DomainModule for ClippingsModule {
             wrap("tag_set", {
                 let h = self.handle.clone();
                 move |args| h.tag_set(&args)
+            }),
+            wrap("clip_note", {
+                let h = self.handle.clone();
+                move |args| h.clip_note(&args)
             }),
             wrap("push_remote", {
                 let h = self.handle.clone();

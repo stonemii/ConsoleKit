@@ -87,4 +87,13 @@ export interface DomainModule {
   /** 生命周期：进入 / 离开域视图 */
   onActivate?: () => void | Promise<void>
   onDeactivate?: () => void
+
+  /**
+   * 退出守卫（可选）：应用关闭前壳会依次询问各域。
+   * prompt 返回提示表示「现在退出有未完成的后台任务」；用户选择「同时停止并退出」时壳调用 stopAll()。
+   */
+  quitGuard?: () => {
+    prompt: () => { title: string; message: string; detail?: string; stopLabel?: string } | null
+    stopAll: () => Promise<void>
+  }
 }

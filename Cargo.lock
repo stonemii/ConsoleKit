@@ -686,7 +686,7 @@ checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
 
 [[package]]
 name = "ck-kernel"
-version = "0.4.24"
+version = "0.4.25"
 dependencies = [
  "base64 0.22.1",
  "parking_lot",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-app"
-version = "0.4.24"
+version = "0.4.25"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-bookmark"
-version = "0.4.24"
+version = "0.4.25"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-clippings"
-version = "0.4.24"
+version = "0.4.25"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-command"
-version = "0.4.24"
+version = "0.4.25"
 dependencies = [
  "ck-kernel",
  "libc",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-mods"
-version = "0.4.24"
+version = "0.4.25"
 dependencies = [
  "ck-kernel",
  "md5",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-notes"
-version = "0.4.24"
+version = "0.4.25"
 dependencies = [
  "ck-kernel",
  "rusqlite",
@@ -774,11 +774,12 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-screenshot"
-version = "0.4.24"
+version = "0.4.25"
 dependencies = [
  "base64 0.22.1",
  "chrono",
  "ck-kernel",
+ "image",
  "parking_lot",
  "rusqlite",
  "serde",
@@ -789,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "ck-mod-skill"
-version = "0.4.24"
+version = "0.4.25"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -831,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "consolekit"
-version = "0.4.24"
+version = "0.4.25"
 dependencies = [
  "base64 0.22.1",
  "ck-kernel",
@@ -854,6 +855,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-single-instance",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "winreg 0.56.0",
 ]
@@ -2471,6 +2473,8 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -7124,6 +7128,21 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
  "zocket",
+]
+
+[[package]]
+name = "zune-core"
+version = "0.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a0c9618cb48dd637f299644aee840956c4e0a4c758e53740bed4f0a780c595a"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e39092388c778273591853da532df6a144145767ed5e4f7ab7c909e1bd59ca15"
+dependencies = [
+ "zune-core",
 ]
 
 [[package]]

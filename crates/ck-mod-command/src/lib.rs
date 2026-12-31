@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 
 use ck_kernel::{CommandEntry, DomainId, DomainModule, DomainStats, EventBus, KernelDb, KernelError};
@@ -30,8 +31,8 @@ struct PtyEntry {
 struct RunRegistry {
     pipe: Mutex<HashMap<u64, Arc<Mutex<Child>>>>,
     pty: Mutex<HashMap<u64, Arc<Mutex<PtyEntry>>>>,
-    /// item_id → 当前正在运行的 run_id（同一条命令不允许并发启动两份）
-    active: Mutex<HashMap<i64, i64>>,
+    /// item_id → 当前正在运行的 run_id 列表（同一条命令允许开多个实例，如多个 claude）
+    active: Mutex<HashMap<i64, Vec<i64>>>,
     /// 已被 stop 请求的 run：spawn 前后都检查，避免「刚点运行就点停止」漏杀
     cancelled: Mutex<HashSet<u64>>,
 }
@@ -39,24 +40,46 @@ struct RunRegistry {
 impl RunRegistry {
     fn insert_pipe(&self, run_id: u64, item_id: i64, child: Arc<Mutex<Child>>) {
         self.pipe.lock().unwrap().insert(run_id, child);
-        self.active.lock().unwrap().insert(item_id, run_id as i64);
+        self.mark_active(item_id, run_id as i64);
     }
     fn insert_pty(&self, run_id: u64, item_id: i64, entry: PtyEntry) {
         self.pty.lock().unwrap().insert(run_id, Arc::new(Mutex::new(entry)));
-        self.active.lock().unwrap().insert(item_id, run_id as i64);
+        self.mark_active(item_id, run_id as i64);
     }
     fn mark_active(&self, item_id: i64, run_id: i64) {
-        self.active.lock().unwrap().insert(item_id, run_id);
-    }
-    fn active_run_of(&self, item_id: i64) -> Option<i64> {
-        self.active.lock().unwrap().get(&item_id).copied()
+        let mut map = self.active.lock().unwrap();
+        let list = map.entry(item_id).or_default();
+        if !list.contains(&run_id) {
+            list.push(run_id);
+        }
     }
     fn remove(&self, run_id: u64) {
         self.pipe.lock().unwrap().remove(&run_id);
         self.pty.lock().unwrap().remove(&run_id);
         self.cancelled.lock().unwrap().remove(&run_id);
         // active 表按 run_id 反查清理（不依赖调用方是否记得 item_id）
-        self.active.lock().unwrap().retain(|_, v| *v != run_id as i64);
+        let mut map = self.active.lock().unwrap();
+        map.retain(|_, v| {
+            v.retain(|x| *x != run_id as i64);
+            !v.is_empty()
+        });
+    }
+    /// 当前模块内还活着的 run id（pipe + pty），用于区分「本次会话的活跃运行」与「上次退出遗留」
+    fn live_ids(&self) -> HashSet<i64> {
+        let mut out = HashSet::new();
+        out.extend(self.pipe.lock().unwrap().keys().map(|k| *k as i64));
+        out.extend(self.pty.lock().unwrap().keys().map(|k| *k as i64));
+        out
+    }
+    fn kill_all(&self) -> usize {
+        let ids = self.live_ids();
+        let mut n = 0usize;
+        for id in ids {
+            if id > 0 && self.kill(id as u64) {
+                n += 1;
+            }
+        }
+        n
     }
     fn is_cancelled(&self, run_id: u64) -> bool {
         self.cancelled.lock().unwrap().contains(&run_id)
@@ -70,7 +93,7 @@ impl RunRegistry {
             .lock()
             .unwrap()
             .values()
-            .any(|v| *v == run_id as i64);
+            .any(|v| v.contains(&(run_id as i64)));
         if pipe.is_none() && pty.is_none() && !active {
             return false;
         }
@@ -318,10 +341,11 @@ fn resolve_env_name(
     ambient(name).unwrap_or_else(|| format!("%{name}%"))
 }
 
-/// fetch_item 的返回：name / body / workdir / shell / envProfileId / terminal
-type ItemTuple = (String, String, String, String, Option<i64>, String);
+/// fetch_item 的返回：name / body / workdir / shell / envProfileId / terminal / runMode
+type ItemTuple = (String, String, String, String, Option<i64>, String, String);
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CommandRow {
     id: i64,
     name: String,
@@ -333,6 +357,8 @@ struct CommandRow {
     shell: Option<String>,
     env_profile_id: Option<i64>,
     terminal: Option<String>,
+    /// 'pipe' 只读管道 / 'pty' 交互式伪终端（可输入，适合 claude 等交互程序）
+    run_mode: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -402,8 +428,9 @@ fn shell_parts_for(body: &str, shell: &str) -> (String, Vec<String>) {
     };
     // Windows 下 PowerShell / cmd 默认按系统代码页（中文 Windows 为 GBK）输出，
     // 终端按 UTF-8 解码会乱码；统一在启动脚本前切到 UTF-8 再执行用户命令。
+    // 输出重定向/无控制台时直接给控制台编码赋值可能抛异常并中断脚本（表现为启动后没有任何输出），包一层 try/catch 兜底
     let ps_utf8 = format!(
-        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; $OutputEncoding = [Console]::OutputEncoding; {body}"
+        "$ProgressPreference='SilentlyContinue'; try {{ [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; $OutputEncoding = [Console]::OutputEncoding }} catch {{}}; {body}"
     );
     let cmd_utf8 = format!("chcp 65001>nul & {body}");
     match pick {
@@ -411,8 +438,13 @@ fn shell_parts_for(body: &str, shell: &str) -> (String, Vec<String>) {
         "powershell" | "pwsh" => (
             if pick == "pwsh" { "pwsh".into() } else { "powershell".into() },
             vec![
+                "-NoLogo".into(),
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
+                "-InputFormat".into(),
+                "None".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
                 "-Command".into(),
                 ps_utf8.clone(),
             ],
@@ -424,8 +456,13 @@ fn shell_parts_for(body: &str, shell: &str) -> (String, Vec<String>) {
                 (
                     "powershell".into(),
                     vec![
+                        "-NoLogo".into(),
                         "-NoProfile".into(),
                         "-NonInteractive".into(),
+                        "-InputFormat".into(),
+                        "None".into(),
+                        "-ExecutionPolicy".into(),
+                        "Bypass".into(),
                         "-Command".into(),
                         ps_utf8,
                     ],
@@ -452,7 +489,7 @@ impl CommandHandle {
         let items: Vec<CommandRow> = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, name, body, category, workdir, depends_on, shell, env_profile_id, COALESCE(terminal, '')
+                    "SELECT id, name, body, category, workdir, depends_on, shell, env_profile_id, COALESCE(terminal, ''), COALESCE(run_mode, 'pipe')
                      FROM cmd_items ORDER BY name",
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -468,6 +505,7 @@ impl CommandHandle {
                         shell: row.get(6)?,
                         env_profile_id: row.get(7)?,
                         terminal: row.get(8)?,
+                        run_mode: row.get(9)?,
                     })
                 })
                 .map_err(|e| KernelError::Db(e.to_string()))?;
@@ -694,7 +732,7 @@ impl CommandHandle {
     fn run_external(&self, args: &serde_json::Value) -> Result<serde_json::Value, KernelError> {
         let id = opt_i64(args, "id")
             .ok_or_else(|| KernelError::Module("run_external: missing id".into()))?;
-        let (_, body, workdir, shell, _, terminal) = self.fetch_item(id)?;
+        let (_, body, workdir, shell, _, terminal, _) = self.fetch_item(id)?;
         // shell / terminal 只在 windows 分支用得到；macOS 上 clippy 会报 unused
         #[cfg(not(windows))]
         let _ = (&body, &shell, &terminal);
@@ -712,7 +750,7 @@ impl CommandHandle {
                 if !workdir.is_empty() {
                     c.args(["-d", workdir.as_str()]);
                 }
-                c.args(["powershell", "-NoExit", "-Command", body.as_str()]);
+                c.args(["powershell", "-NoLogo", "-NoProfile", "-NoExit", "-Command", body.as_str()]);
                 c
             } else if term == "cmd" {
                 let mut c = std::process::Command::new("cmd");
@@ -732,7 +770,7 @@ impl CommandHandle {
                 let inner = if probe.eq_ignore_ascii_case("cmd") {
                     format!("cmd /k {}", body)
                 } else {
-                    format!("powershell -NoExit -Command \"{}\"", body.replace('"', "'"))
+                    format!("powershell -NoLogo -NoProfile -NoExit -Command \"{}\"", body.replace('"', "'"))
                 };
                 let mut c = std::process::Command::new("cmd");
                 c.raw_arg(format!("/C start \"\" {}", inner));
@@ -787,22 +825,26 @@ impl CommandHandle {
         let shell = opt_str(args, "shell");
         let env_profile_id = opt_i64(args, "envProfileId");
         let terminal = opt_str(args, "terminal");
+        let run_mode = match opt_str(args, "runMode").as_deref() {
+            Some("pty") => "pty",
+            _ => "pipe",
+        };
         let id = opt_i64(args, "id");
         self.db.with_conn(|conn| match id {
             Some(id) => {
                 conn.execute(
                     "UPDATE cmd_items SET name=?1, body=?2, category=?3, workdir=?4, depends_on=?5,
-                        shell=?6, env_profile_id=?7, terminal=?8 WHERE id=?9",
-                    rusqlite::params![name, body, category, workdir, depends_on, shell, env_profile_id, terminal, id],
+                        shell=?6, env_profile_id=?7, terminal=?8, run_mode=?9 WHERE id=?10",
+                    rusqlite::params![name, body, category, workdir, depends_on, shell, env_profile_id, terminal, run_mode, id],
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
                 Ok(serde_json::json!({ "id": id }))
             }
             None => {
                 conn.execute(
-                    "INSERT INTO cmd_items (name, body, category, workdir, depends_on, shell, env_profile_id, terminal)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    rusqlite::params![name, body, category, workdir, depends_on, shell, env_profile_id, terminal],
+                    "INSERT INTO cmd_items (name, body, category, workdir, depends_on, shell, env_profile_id, terminal, run_mode)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    rusqlite::params![name, body, category, workdir, depends_on, shell, env_profile_id, terminal, run_mode],
                 )
                 .map_err(|e| KernelError::Db(e.to_string()))?;
                 Ok(serde_json::json!({ "id": conn.last_insert_rowid() }))
@@ -830,7 +872,7 @@ impl CommandHandle {
     fn fetch_item(&self, id: i64) -> Result<ItemTuple, KernelError> {
         self.db.with_conn(|conn| {
             conn.query_row(
-                "SELECT name, body, COALESCE(workdir, ''), COALESCE(shell, ''), env_profile_id, COALESCE(terminal, '')
+                "SELECT name, body, COALESCE(workdir, ''), COALESCE(shell, ''), env_profile_id, COALESCE(terminal, ''), COALESCE(run_mode, 'pipe')
                  FROM cmd_items WHERE id=?1",
                 [id],
                 |row| {
@@ -841,6 +883,7 @@ impl CommandHandle {
                         row.get::<_, String>(3)?,
                         row.get::<_, Option<i64>>(4)?,
                         row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
                     ))
                 },
             )
@@ -860,6 +903,20 @@ impl CommandHandle {
         })
     }
 
+    /// 记录本次运行的根进程 pid 与模式：应用异常退出后，下次打开可按 pid 终止遗留进程
+    fn record_run_proc(&self, run_id: i64, pid: Option<i64>, mode: &str) {
+        if pid.is_none() && mode == "pipe" {
+            return;
+        }
+        let _ = self.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE cmd_runs SET pid=?1, mode=?2 WHERE id=?3",
+                rusqlite::params![pid, mode, run_id],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))
+        });
+    }
+
     /// 单次执行：spawn → 事件流 → 落库 → finished 事件。pty=true 走伪终端（ConPTY / Unix PTY）。
     fn execute(
         &self,
@@ -868,10 +925,23 @@ impl CommandHandle {
         params: &serde_json::Value,
         pty: bool,
     ) -> Result<Option<i64>, KernelError> {
-        let (name, body, workdir, shell, env_profile_id, _terminal) = self.fetch_item(item_id)?;
+        let (name, body, workdir, shell, env_profile_id, _terminal, _run_mode) = self.fetch_item(item_id)?;
         let body = substitute(&body, params);
-        // C2：按命令配置的 shell 包装；空 = 平台默认（win→powershell / unix→zsh）
-        let (prog, prog_args) = shell_parts_for(&body, &shell);
+        // C2：按命令配置的 shell 包装；空 = 平台默认（win→powershell / unix→zsh）。
+        // PTY 交互模式：Windows PowerShell 走 -NoLogo -NoProfile -Command（不加 -NonInteractive，
+        // 让 claude 这类交互程序能正常读键盘；同时用 -NoExit 保持会话可继续输入）。
+        let (prog, prog_args) = if pty && cfg!(windows) {
+            let s = shell.trim().to_lowercase();
+            if s == "cmd" {
+                ("cmd".to_string(), vec!["/Q".to_string(), "/K".to_string(), body.clone()])
+            } else if s == "pwsh" {
+                ("pwsh".to_string(), vec!["-NoLogo".to_string(), "-NoProfile".to_string(), "-NoExit".to_string(), "-Command".to_string(), body.clone()])
+            } else {
+                ("powershell".to_string(), vec!["-NoLogo".to_string(), "-NoProfile".to_string(), "-NoExit".to_string(), "-Command".to_string(), body.clone()])
+            }
+        } else {
+            shell_parts_for(&body, &shell)
+        };
         // C1：注入环境配置（只进子进程，与系统环境隔离）
         let env_pairs = self.env_pairs(env_profile_id);
 
@@ -911,6 +981,7 @@ impl CommandHandle {
                 item_id,
                 PtyEntry { master: pair.master, killer, writer, pid },
             );
+            self.record_run_proc(run_id, pid.map(|p| p as i64), "pty");
             drop(pair.slave);
             if self.runs.is_cancelled(run_id as u64) {
                 // spawn 与 stop 相撞：落地后立刻补杀
@@ -980,6 +1051,7 @@ impl CommandHandle {
             let mut command = Command::new(&prog);
             command
                 .args(&prog_args)
+                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             // Windows：不设这个标志，控制台程序会各自分配一个窗口（列表点播放时
@@ -1007,8 +1079,10 @@ impl CommandHandle {
                 .map_err(|e| KernelError::Module(format!("spawn \"{name}\": {e}")))?;
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
+            let pid_now = child.id();
             let child = Arc::new(Mutex::new(child));
             self.runs.insert_pipe(run_id as u64, item_id, child.clone());
+            self.record_run_proc(run_id, Some(pid_now as i64), "pipe");
             if self.runs.is_cancelled(run_id as u64) {
                 // spawn 与 stop 相撞：落地后立刻补杀
                 let pid = child.lock().ok().map(|c| c.id());
@@ -1148,6 +1222,88 @@ impl CommandHandle {
         Ok(order)
     }
 
+    /// 上次退出遗留的运行（finished_at 为空、不是本次会话活跃 run）：进程可能还在跑
+    fn orphan_runs(&self) -> Result<serde_json::Value, KernelError> {
+        let live = self.runs.live_ids();
+        let rows: Vec<serde_json::Value> = self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT r.id, r.item_id, i.name, r.started_at, r.pid, COALESCE(r.mode, 'pipe')
+                     FROM cmd_runs r JOIN cmd_items i ON i.id = r.item_id
+                     WHERE r.finished_at IS NULL AND r.pid IS NOT NULL
+                     ORDER BY r.id DESC LIMIT 30",
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(|e| KernelError::Db(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in mapped.flatten() {
+                let (id, item_id, name, started_at, pid, mode) = row;
+                if live.contains(&id) {
+                    continue;
+                }
+                out.push(serde_json::json!({
+                    "id": id,
+                    "itemId": item_id,
+                    "name": name,
+                    "startedAt": started_at,
+                    "pid": pid,
+                    "mode": mode,
+                }));
+            }
+            Ok(out)
+        })?;
+        Ok(serde_json::json!({ "items": rows }))
+    }
+
+    /// 手动停止一条遗留运行：按持久化的 pid 杀进程树，并把运行记录收尾
+    fn stop_orphan(&self, args: &serde_json::Value) -> Result<serde_json::Value, KernelError> {
+        let run_id = args
+            .get("runId")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| KernelError::Module("stop_orphan: missing runId".into()))?;
+        let info: Option<(Option<i64>, Option<i64>)> = self
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT pid, finished_at FROM cmd_runs WHERE id=?1",
+                    [run_id],
+                    |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
+                )
+                .optional()
+                .map_err(|e| KernelError::Db(e.to_string()))
+            })?;
+        let Some((pid, finished_at)) = info else {
+            return Err(KernelError::Module(format!("没有这条运行记录：{run_id}")));
+        };
+        let live = self.runs.live_ids().contains(&run_id);
+        if let Some(p) = pid {
+            if p > 0 && !live {
+                kill_process_tree(p as u32);
+            }
+        }
+        if finished_at.is_none() {
+            let _ = self.db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE cmd_runs SET exit_code=NULL, finished_at=?1 WHERE id=?2",
+                    rusqlite::params![now_millis(), run_id],
+                )
+                .map_err(|e| KernelError::Db(e.to_string()))
+            });
+        }
+        Ok(serde_json::json!({ "runId": run_id, "stopped": !live }))
+    }
+
     /// 批量执行：拓扑序逐个跑（依赖先行）；failFast 时首个非零退出即中止。
     fn batch(&self, args: &serde_json::Value) -> Result<serde_json::Value, KernelError> {
         let ids: Vec<i64> = args
@@ -1167,7 +1323,7 @@ impl CommandHandle {
             let total = order2.len();
             let mut aborted = false;
             for (idx, &id) in order2.iter().enumerate() {
-                let name = handle.fetch_item(id).map(|(n, _, _, _, _, _)| n).unwrap_or_default();
+                let name = handle.fetch_item(id).map(|(n, _, _, _, _, _, _)| n).unwrap_or_default();
                 bus2.publish(
                     "command.chain.progress",
                     &serde_json::json!({
@@ -1218,14 +1374,16 @@ impl CommandHandle {
             .and_then(|v| v.as_i64())
             .ok_or_else(|| KernelError::Module("run: missing id".into()))?;
         let params = args.get("params").cloned().unwrap_or(serde_json::json!({}));
-        let pty = args.get("pty").and_then(|v| v.as_bool()).unwrap_or(false);
+        let want_pty = args.get("pty").and_then(|v| v.as_bool());
+        let pty = match want_pty {
+            Some(v) => v,
+            None => self
+                .fetch_item(id)
+                .map(|(_, _, _, _, _, _, rm)| rm == "pty")
+                .unwrap_or(false),
+        };
 
-        // 同一条命令已在运行：拒绝并发启动（避免悄悄多跑一份、前一份还停不掉）
-        if let Some(existing) = self.runs.active_run_of(id) {
-            return Err(KernelError::Module(format!(
-                "命令已在运行中（运行 #{existing}），请先停止或打开它的终端"
-            )));
-        }
+        // 允许同一条命令同时跑多个实例（例如开多个 claude 会话），每次运行都是独立 runId
         let run_id = self.start_run(id)?;
         self.runs.mark_active(id, run_id);
         let handle = self.clone();
@@ -1346,6 +1504,13 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     // v5：系统终端用哪个终端程序（空 = 平台默认）
     (5, "ALTER TABLE cmd_items ADD COLUMN terminal TEXT;"),
+    // v6：运行模式（pipe / pty 交互终端）+ 运行记录保存进程 pid / 模式，退出后可清理遗留
+    (
+        6,
+        "ALTER TABLE cmd_items ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'pipe';
+         ALTER TABLE cmd_runs ADD COLUMN pid INTEGER;
+         ALTER TABLE cmd_runs ADD COLUMN mode TEXT NOT NULL DEFAULT 'pipe';",
+    ),
 ];
 
 impl DomainModule for CommandModule {
@@ -1433,6 +1598,21 @@ impl DomainModule for CommandModule {
                         .ok_or_else(|| KernelError::Module("stop: missing runId".into()))?;
                     Ok(serde_json::json!({ "stopped": m.runs.kill(run_id), "runId": run_id }))
                 }
+            }),
+            wrap("stop_all", {
+                let m = self.handle.clone();
+                move |_args| {
+                    let n = m.runs.kill_all();
+                    Ok(serde_json::json!({ "stopped": n }))
+                }
+            }),
+            wrap("orphan_runs", {
+                let m = self.handle.clone();
+                move |_args| m.orphan_runs()
+            }),
+            wrap("stop_orphan", {
+                let m = self.handle.clone();
+                move |args| m.stop_orphan(&args)
             }),
             wrap("run_output", {
                 let m = self.handle.clone();
@@ -1864,9 +2044,9 @@ mod tests {
         assert!(got.iter().any(|l| l.contains("PTY-HELLO")), "buffered output missing: {got:?}");
     }
 
-    /// 同一条命令运行中再次运行要明确拒绝；stop 要能立刻杀干净进程树并释放运行态
+    /// 同一条命令允许并发多实例（如多个 claude）；停止只杀对应实例，全部停止互不影响
     #[test]
-    fn duplicate_run_rejected_and_stop_kills_cleanly() {
+    fn multi_instance_and_stop_kills_cleanly() {
         let (db, bus, registry) = setup();
         let (tx, rx) = mpsc::channel::<(String, serde_json::Value)>();
         bus.subscribe_all(Box::new(move |topic, payload| {
@@ -1886,55 +2066,93 @@ mod tests {
             )
             .unwrap();
 
-        let r = registry
+        let r1 = registry
             .call(&db, DomainId::Command, "run", serde_json::json!({ "id": id, "pty": false }))
             .unwrap();
-        let run_id = r["runId"].as_i64().unwrap();
-        // 等它真的启动
-        let mut started = false;
+        let run1 = r1["runId"].as_i64().unwrap();
+        let r2 = registry
+            .call(&db, DomainId::Command, "run", serde_json::json!({ "id": id, "pty": false }))
+            .unwrap();
+        let run2 = r2["runId"].as_i64().unwrap();
+        assert_ne!(run1, run2, "两次运行应得到独立 runId");
+
+        let mut started_ids = HashSet::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
+        while std::time::Instant::now() < deadline && started_ids.len() < 2 {
             if let Ok((topic, payload)) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                if topic == "command.run.started" && payload["runId"].as_i64() == Some(run_id) {
-                    started = true;
-                    break;
+                if topic == "command.run.started" {
+                    if let Some(rid) = payload["runId"].as_i64() {
+                        started_ids.insert(rid);
+                    }
                 }
             }
         }
-        assert!(started, "run did not start");
+        assert!(started_ids.contains(&run1) && started_ids.contains(&run2), "两个实例都应启动：{started_ids:?}");
 
-        // 运行中再次点运行 → 明确拒绝，不再悄悄多跑一份
-        let dup = registry.call(&db, DomainId::Command, "run", serde_json::json!({ "id": id, "pty": false }));
-        assert!(dup.is_err(), "重复运行应被拒绝");
-        let msg = dup.unwrap_err().to_string();
-        assert!(msg.contains("已在运行中"), "报错应提示已在运行中：{msg}");
-
+        // 只停第一个，第二个仍在跑
         let stop = registry
-            .call(&db, DomainId::Command, "stop", serde_json::json!({ "runId": run_id }))
+            .call(&db, DomainId::Command, "stop", serde_json::json!({ "runId": run1 }))
             .unwrap();
         assert_eq!(stop["stopped"], true, "{stop}");
-
-        // wait 线程不能被锁卡住：finished 事件必须很快到来
-        let mut finished = false;
+        let mut finished1 = false;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         while std::time::Instant::now() < deadline {
             if let Ok((topic, payload)) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                if topic == "command.run.finished" && payload["runId"].as_i64() == Some(run_id) {
-                    finished = true;
+                if topic == "command.run.finished" && payload["runId"].as_i64() == Some(run1) {
+                    finished1 = true;
                     break;
                 }
             }
         }
-        assert!(finished, "stop 后 wait 线程没有收尾（可能死锁或进程未退出）");
+        assert!(finished1, "stop 后 wait 线程没有收尾（可能死锁或进程未退出）");
+        let second_stop = registry
+            .call(&db, DomainId::Command, "stop", serde_json::json!({ "runId": run2 }))
+            .unwrap();
+        assert_eq!(second_stop["stopped"], true, "第二个实例不应被第一个的 stop 误杀：{second_stop}");
 
-        // 运行态已释放：同一条命令可以再次启动
-        let again = registry
-            .call(&db, DomainId::Command, "run", serde_json::json!({ "id": id, "pty": false }));
-        assert!(again.is_ok(), "结束后应允许重新运行：{again:?}");
-        if let Ok(v) = again {
-            let rid2 = v["runId"].as_i64().unwrap();
-            let _ = registry.call(&db, DomainId::Command, "stop", serde_json::json!({ "runId": rid2 }));
-        }
+        // stop_all 能一次清空剩余实例
+        let r3 = registry
+            .call(&db, DomainId::Command, "run", serde_json::json!({ "id": id, "pty": false }))
+            .unwrap();
+        let run3 = r3["runId"].as_i64().unwrap();
+        let stopped = registry.call(&db, DomainId::Command, "stop_all", serde_json::json!({})).unwrap();
+        assert!(stopped["stopped"].as_u64().unwrap() >= 1, "stop_all 应停止至少一个实例：{stopped}");
+        let _ = run3;
     }
 
+    /// 上次退出遗留的运行（有 pid、未收尾、非本会话活跃）能被列出并手动停止
+    #[test]
+    fn orphan_runs_can_be_listed_and_stopped() {
+        let (db, _bus, registry) = setup();
+        let id = create(&registry, &db, "claude", None);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO cmd_runs (item_id, started_at, finished_at, exit_code, pid, mode)
+                 VALUES (?1, 1000, NULL, NULL, 424242, 'pty')",
+                rusqlite::params![id],
+            )
+            .map_err(|e| KernelError::Db(e.to_string()))
+        })
+        .unwrap();
+        let run_row = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT id FROM cmd_runs WHERE item_id=?1", [id], |r| r.get::<_, i64>(0))
+                    .map_err(|e| KernelError::Db(e.to_string()))
+            })
+            .unwrap();
+
+        let list = registry.call(&db, DomainId::Command, "orphan_runs", serde_json::json!({})).unwrap();
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "应列出遗留运行：{list}");
+        assert_eq!(items[0]["id"].as_i64(), Some(run_row));
+        assert_eq!(items[0]["name"], "claude");
+        assert_eq!(items[0]["mode"], "pty");
+
+        let stopped = registry
+            .call(&db, DomainId::Command, "stop_orphan", serde_json::json!({ "runId": run_row }))
+            .unwrap();
+        assert_eq!(stopped["stopped"], true, "{stopped}");
+        let after = registry.call(&db, DomainId::Command, "orphan_runs", serde_json::json!({})).unwrap();
+        assert!(after["items"].as_array().unwrap().is_empty(), "停止后不应再列出：{after}");
+    }
 }

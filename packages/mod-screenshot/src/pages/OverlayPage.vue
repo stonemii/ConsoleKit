@@ -118,6 +118,8 @@ const selectedAnn = computed(
   () => anns.value.find((a) => a.id === selectedId.value) ?? null
 )
 const selectedBox = computed(() => {
+  // 只有选择工具才展示选中框与控制点；绘制工具下隐藏，避免控制点挡住绘制或误触发缩放
+  if (tool.value !== 'select') return null
   const a = selectedAnn.value
   if (!a) return null
   const b = annBounds(a)
@@ -559,6 +561,8 @@ function redo() {
 function chooseTool(id: ToolId) {
   tool.value = id
   textInput.value = null
+  // 只有选择工具保留选中态；切到绘制工具时清掉选中框/控制点，避免和绘制事件冲突
+  if (id !== 'select') selectedId.value = null
   syncTextEditing()
   render()
 }
@@ -646,7 +650,7 @@ function focusTextInput() {
 
 /** 拖动选中标注的控制点：调整箭头端点、矩形/马赛克/画笔大小、序号半径、文字字号 */
 function onAnnHandleDown(e: PointerEvent, handle: AnnHandleId) {
-  if (busy.value || e.button !== 0 || textInput.value || !selectedAnn.value) return
+  if (busy.value || e.button !== 0 || textInput.value || tool.value !== 'select' || !selectedAnn.value) return
   e.stopPropagation()
   e.preventDefault()
   error.value = ''
@@ -677,19 +681,22 @@ function onAnnDown(e: PointerEvent) {
     return
   }
 
-  const tol = 8 * dpr.value
-  // 1) 命中选中标注的控制点 → 缩放
-  if (!e.altKey && selectedAnn.value) {
-    const handle = hitTestAnnHandle(selectedAnn.value, p.x, p.y, tol)
-    if (handle) {
-      captureAnnPointer(e)
-      pushUndo()
-      annDrag = { mode: 'resize', id: selectedAnn.value.id, handle, start: p, orig: selectedAnn.value }
-      return
+  // 只有选择工具才做命中测试（选已有标注 / 拖控制点）。
+  // 绘制工具（框选 / 箭头 / 马赛克 / 画笔 / 序号）一律直接画新标注，
+  // 这样在已有方框内部再画一个方框不会误触发移动已有标注。
+  if (tool.value === 'select') {
+    const tol = 8 * dpr.value
+    // 1) 命中选中标注的控制点 → 缩放
+    if (selectedAnn.value) {
+      const handle = hitTestAnnHandle(selectedAnn.value, p.x, p.y, tol)
+      if (handle) {
+        captureAnnPointer(e)
+        pushUndo()
+        annDrag = { mode: 'resize', id: selectedAnn.value.id, handle, start: p, orig: selectedAnn.value }
+        return
+      }
     }
-  }
-  // 2) 命中已有标注 → 随时选中并拖动移动（Alt + 点击可强制在已有标注上叠加新标注）
-  if (!e.altKey) {
+    // 2) 命中已有标注 → 选中并拖动移动
     const hit = hitTest(anns.value, p.x, p.y, tol)
     if (hit) {
       captureAnnPointer(e)
@@ -699,9 +706,7 @@ function onAnnDown(e: PointerEvent) {
       render()
       return
     }
-  }
-
-  if (tool.value === 'select') {
+    // 点空白处：取消选中
     selectedId.value = null
     render()
     return
@@ -1095,7 +1100,7 @@ onBeforeUnmount(() => {
           :style="h.css" :title="`拖动调整 (${h.id})`" @pointerdown="onAnnHandleDown($event, h.id)" />
       </div>
 
-      <div class="ann-bar" :style="annBarStyle" :title="`${toolHint} · 点已有标注可拖动/缩放 · Alt+点击叠加 · Del 删除 · Esc 退出`" @pointerdown.stop>
+      <div class="ann-bar" :style="annBarStyle" :title="`${toolHint} · 选择工具下点已有标注可拖动/缩放 · 绘制工具可直接在已有图案上叠加 · Del 删除 · Esc 退出`" @pointerdown.stop>
         <button v-for="t in annTools" :key="t.id" type="button" class="tool-btn ico-btn"
           :class="{ active: tool === t.id }" :title="`${t.label} (${t.key})：${t.hint}`"
           :aria-label="t.label" @click="chooseTool(t.id)">
